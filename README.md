@@ -19,6 +19,7 @@ It is a single executable with no runtime to install. Settings live in `HKEY_CUR
 7. Using it as your default shell
 8. Settings, logs and troubleshooting
 9. Files in this folder
+10. License
 
 ## 1. Requirements
 
@@ -195,5 +196,18 @@ If a window goes missing after using virtual desktops, set the number of desktop
 | `assets\`                                             | icon (`StarDesktop.ico`, PNGs), installer images and `make_icon.py`, which draws them |
 | `installer\`                                          | Inno Setup script, `install.bat`, Paquet Builder notes                                |
 | `CHANGELOG.md`                                        | every release and what is unverified                                                  |
+| `LICENSE`                                             | the MIT license                                                                       |
 
 StarDesktop is made by Nossy Drelich. The voidtools Everything program and SDK are the property of voidtools and are not part of this package.
+
+## 10. License
+
+StarDesktop is open source under the **MIT license** - see `LICENSE`. In short: use it, change it, ship it, sell it, as long as the copyright notice and the permission notice stay with it, and with no warranty of any kind.
+
+Two things that license does not cover:
+
+- **The voidtools Everything program and SDK** (`Everything64.dll` / `Everything32.dll`). They are not part of this package and keep their own license; StarDesktop only loads them when they sit next to the exe.
+- **The name and the icon**, if you publish a modified build. Fork the code freely, but call your fork something else so people do not report its bugs here.
+
+If you would rather have a copyleft license (GPL-3.0) or one with an explicit patent grant (Apache-2.0), say so - swapping the file is a one-commit change.
+

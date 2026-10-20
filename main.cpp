@@ -1,5 +1,6 @@
 // StarDesktop - a Windows shell (desktop + taskbar + start menu + launcher) in C++/Win32/GDI+
 // Version: see version.h (MS_VER_STR)
+// License: MIT (see LICENSE) - Copyright (c) 2026 Nossy Drelich
 // Dark/orange theme after FModModern.
 //
 // Features
