@@ -1,0 +1,2 @@
+# Keep every file byte-for-byte: the .bat scripts are CRLF, the C++ sources are LF.
+* -text

@@ -1,0 +1,40 @@
+# Build output - rebuilt from main.cpp by build.bat / build32.bat / build-all.bat
+*.exe
+*.dll
+*.obj
+*.lib
+*.exp
+*.pdb
+*.ilk
+*.map
+*.res
+*.zip
+
+# Installer output
+dist/
+
+# Old packaging folder and archives
+ModernShell4.3/
+
+# Self-test and diagnostic output
+selftest.log
+st.txt
+*.log
+
+# Build / test scratch state written by the build scripts
+RC
+RUNS
+
+# A third-party installer that was unpacked here for reference - not part of this source
+StartMenuX_Setup_7_77_PRO/
+
+# Local editor / tooling
+.vs/
+*.user
+*.suo
+*.swp
+Thumbs.db
+desktop.ini
+
+# Agent workspace data (local notes, not part of the source)
+.workbuddy-ai/

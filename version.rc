@@ -1,0 +1,33 @@
+#include <winver.h>
+#include "version.h"
+
+1 24 "app.manifest"
+1 ICON "assets\\StarDesktop.ico"
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION MS_VER_MAJOR,MS_VER_MINOR,MS_VER_PATCH,MS_VER_BUILD
+ PRODUCTVERSION MS_VER_MAJOR,MS_VER_MINOR,MS_VER_PATCH,MS_VER_BUILD
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x1L
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904b0"
+        BEGIN
+            VALUE "CompanyName", MS_COMPANY
+            VALUE "FileDescription", "StarDesktop - desktop shell, taskbar, start menu and launcher"
+            VALUE "FileVersion", MS_VER_STR
+            VALUE "InternalName", "StarDesktop"
+            VALUE "OriginalFilename", "StarDesktop.exe"
+            VALUE "ProductName", MS_PRODUCT
+            VALUE "ProductVersion", MS_VER_STR
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x409, 1200
+    END
+END
