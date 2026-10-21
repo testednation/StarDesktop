@@ -4451,9 +4451,12 @@ static void GripDragTick(int& w, int& h, int minW, int minH, int maxW, int maxH)
     if (g_fg.mode == 1 || g_fg.mode == 2) h = imin(maxH, imax(minH, g_fg.top ? g_fg.h + dy : g_fg.h - dy));
 }
 static void GripDragEnd() { g_fg.on = false; }
-static void GripCursor(int x, int y, int w, int h) {                          // the sizing cursor while over the grip
-    int m = 0;
+// 4.25.0: the sizing cursor over the grip, the arrow everywhere else, and no DefWindowProc to overwrite it
+// (the sticky note always did it this way; the panels used to leave the last cursor to DefWindowProc).
+static void GripCursorOrArrow(int x, int y, int w, int h) {
+    int m = 2;
     if (GripAt(x, y, w, h, m)) SetCursor(LoadCursorW(nullptr, m == 0 ? IDC_SIZEWE : m == 1 ? IDC_SIZENS : IDC_SIZENWSE));
+    else SetCursor(LoadCursorW(nullptr, IDC_ARROW));
 }
 // 4.18.0: footer icon glyphs. Gear = settings; a 2x2 screen grid = the UI / Metro layout switch.
 static void DrawGearGlyph(HDC dc, const RECT& r, COLORREF c, COLORREF hole) {
@@ -6267,6 +6270,7 @@ struct CwWidget {
 };
 static std::vector<CwWidget> g_cws;
 static std::map<std::wstring, std::pair<int, int>> g_cwPos;   // 4.24.0: where each floating skin sits (registry CwPos)
+static std::map<std::wstring, std::pair<int, int>> g_cwSize;  // 4.25.0: how big a floating skin was dragged to (registry CwSize)
 static std::vector<std::wstring> g_cwOff;    // file names switched off by hand (registry CwOff)
 static bool CwIsOff(const std::wstring& f) {
     for (auto& o : g_cwOff) if (_wcsicmp(o.c_str(), f.c_str()) == 0) return true;
@@ -6892,8 +6896,9 @@ static void CwSeed(const std::wstring& dir) {                    // the two skin
             L"  x, y      where a floating skin opens (default: near the top left of the main screen)\n"
             L"  text      one line of the card; repeat the key for more lines. \\n also breaks a line.\n\n"
             L"A floating skin is dragged with the left button to wherever you want it, on any screen. Where you\n"
-            L"leave it is remembered, in the registry - this file is never rewritten. Right-click it for the\n"
-            L"same menu a card has. Set float=0 again to put it back in the panel.\n\n"
+            L"leave it is remembered, in the registry - this file is never rewritten. Drag its bottom-right\n"
+            L"corner to make it bigger or smaller (also remembered). Right-click it for the same menu a card\n"
+            L"has. Set float=0 again to put it back in the panel.\n\n"
             L"Values you can use in text\n"
             L"  %time% %time12% %hm% %hm12% %date% %short% %weekday% %day% %month% %mon% %year%\n"
             L"  %hour% %min% %sec%   the clock\n"
@@ -6921,9 +6926,25 @@ static void CwLoadPos() {
         g_cwPos[e.substr(0, a)] = std::make_pair(_wtoi(e.substr(a + 1, b - a - 1).c_str()), _wtoi(e.substr(b + 1).c_str()));
     }
 }
+// 4.25.0: a floating skin's size, when the user dragged its corner. Same shape as CwPos (file|w|h) and the
+// same rule: the registry wins over the .ini, so resizing never rewrites the file the user wrote.
+static void CwSaveSize() {
+    std::vector<std::wstring> v;
+    for (auto& kv : g_cwSize) v.push_back(kv.first + L"|" + std::to_wstring(kv.second.first) + L"|" + std::to_wstring(kv.second.second));
+    RegSetMulti(L"CwSize", v);
+}
+static void CwLoadSize() {
+    g_cwSize.clear();
+    for (auto& e : RegGetMulti(L"CwSize")) {
+        size_t b = e.rfind(L'|'); if (b == std::wstring::npos || b == 0) continue;
+        size_t a = e.rfind(L'|', b - 1); if (a == std::wstring::npos || a == 0) continue;
+        g_cwSize[e.substr(0, a)] = std::make_pair(_wtoi(e.substr(a + 1, b - a - 1).c_str()), _wtoi(e.substr(b + 1).c_str()));
+    }
+}
 static void CwLoad() {
     g_cwOff = RegGetMulti(L"CwOff");
     CwLoadPos();
+    CwLoadSize();
     CwLoadDir(CwDir(), true);
 }
 static void CwLoadDir(const std::wstring& dir, bool seed) {
@@ -6948,6 +6969,8 @@ static void CwLoadDir(const std::wstring& dir, bool seed) {
             if (GetFileAttributesExW(full.c_str(), GetFileExInfoStandard, &fa)) w.stamp = fa.ftLastWriteTime;
             auto it = g_cwPos.find(n);                          // a position the user dragged it to wins over x= / y=
             if (it != g_cwPos.end()) { w.x = it->second.first; w.y = it->second.second; }
+            auto it2 = g_cwSize.find(n);                        // ...and a size it was dragged to wins over width= / height=
+            if (it2 != g_cwSize.end()) { w.width = it2->second.first; w.height = it2->second.second; CwClamp(w); }
             built.push_back(w);
         }
     }
@@ -7279,6 +7302,7 @@ static void CwNew(HWND h) {
 // never written into the skin, so the file stays exactly what the user wrote.
 static const wchar_t* CLS_SKIN = L"StarDesktopSkin";
 static bool g_skinMove = false, g_skinMoved = false;
+static bool g_skinResize = false;                              // 4.25.0: the corner grip is being dragged
 static POINT g_skinOff = { 0, 0 };
 
 static void SkinRender(HWND h) {
@@ -7326,6 +7350,14 @@ static void SkinSavePos(HWND h, int idx) {
     RECT wr; GetWindowRect(h, &wr);
     g_cwPos[g_cws[(size_t)idx].file] = std::make_pair((int)wr.left, (int)wr.top);
     CwSavePos();
+}
+static void SkinSaveSize(HWND h, int idx) {                    // 4.25.0: remember the size in logical units, like the .ini keys
+    if (idx < 0 || idx >= (int)g_cws.size()) return;
+    RECT cr; GetClientRect(h, &cr);
+    int lw = g_dpiY > 0 ? MulDiv(cr.right, 96, g_dpiY) : cr.right;
+    int lh = g_dpiY > 0 ? MulDiv(cr.bottom, 96, g_dpiY) : cr.bottom;
+    g_cwSize[g_cws[(size_t)idx].file] = std::make_pair(lw, lh);
+    CwSaveSize();
 }
 static HWND SkinMakeWindow(int i) {
     if (!g_inst) return nullptr;
@@ -7378,26 +7410,57 @@ static LRESULT CALLBACK SkinProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); SkinRender(h); return 0; }
     case WM_TIMER: if (w == 1) SkinRender(h); return 0;
     case WM_SETCURSOR:
-        if (LOWORD(l) == HTCLIENT) { SetCursor(LoadCursorW(nullptr, IDC_SIZEALL)); return TRUE; }
+        if (LOWORD(l) == HTCLIENT) {
+            POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
+            RECT cr; GetClientRect(h, &cr);
+            int gm = 2;
+            if (GripAt(p.x, p.y, cr.right, cr.bottom, gm))             // 4.25.0: the corner sizes, the rest moves
+                SetCursor(LoadCursorW(nullptr, gm == 0 ? IDC_SIZEWE : gm == 1 ? IDC_SIZENS : IDC_SIZENWSE));
+            else SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+            return TRUE;
+        }
         break;
     case WM_LBUTTONDOWN: {
         POINT cp; GetCursorPos(&cp); RECT wr; GetWindowRect(h, &wr);
+        RECT cr; GetClientRect(h, &cr);
+        int gm = 2;
+        if (GripAt(cp.x - wr.left, cp.y - wr.top, cr.right, cr.bottom, gm)) {
+            g_skinResize = true; g_skinMove = false;
+            GripDragBegin(cp.x - wr.left, cp.y - wr.top, cr.right, cr.bottom, gm, false);
+            SetCapture(h);
+            return 0;
+        }
         g_skinMove = true; g_skinMoved = false;
         g_skinOff.x = cp.x - wr.left; g_skinOff.y = cp.y - wr.top;
         SetCapture(h);
         return 0; }
     case WM_MOUSEMOVE:
+        if (g_skinResize) {
+            RECT cr; GetClientRect(h, &cr);
+            int nw = cr.right, nh = cr.bottom;
+            GripDragTick(nw, nh, Sc(100), Sc(34), Sc(800), Sc(400));   // the same range the .ini keys accept
+            if (nw != cr.right || nh != cr.bottom) {
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE);
+                SkinRender(h);
+            }
+            return 0;
+        }
         if (g_skinMove) {
             POINT cp; GetCursorPos(&cp);
             SetWindowPos(h, HWND_TOPMOST, cp.x - g_skinOff.x, cp.y - g_skinOff.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             g_skinMoved = true;
         }
         return 0;
+    case WM_CAPTURECHANGED:
+        if (g_skinResize) { g_skinResize = false; GripDragEnd(); SkinSaveSize(h, idx); }
+        g_skinMove = false; g_skinMoved = false;
+        return 0;
     case WM_LBUTTONUP: {
         // read the drag state first: ReleaseCapture() sends WM_CAPTURECHANGED, which clears it
-        bool was = g_skinMove, moved = g_skinMoved;
-        g_skinMove = false; g_skinMoved = false;
+        bool wasR = g_skinResize, was = g_skinMove, moved = g_skinMoved;
+        g_skinResize = false; g_skinMove = false; g_skinMoved = false;
         ReleaseCapture();
+        if (wasR) { SkinSaveSize(h, idx); return 0; }
         if (was && moved) { SkinSavePos(h, idx); return 0; }
         if (idx >= 0 && idx < (int)g_cws.size()) CwClick(h, idx);
         return 0; }
@@ -8351,6 +8414,13 @@ static const wchar_t* CLS_QL = L"StarDesktopQuickLook";
 static const UINT WM_APP_QL = WM_APP + 45;
 static HWND g_qlWnd = nullptr;
 static const int QL_HDR = 52, QL_INFO = 112, QL_FOOT = 28, QL_LINE = 15;
+// 4.25.0: Quick Look is resizable too. It already lays itself out from the client rect, so this only adds
+// the corner grip and a remembered size; 0 means "the size it picks for the screen it opens on".
+static const int QL_W_MIN = 420, QL_H_MIN = 300, QL_W_MAX = 2000, QL_H_MAX = 1400;
+static int g_qlUserW = 0, g_qlUserH = 0;
+static int QlClampW(int w, int avail) { return imin(avail, imax(QL_W_MIN, w)); }
+static int QlClampH(int h, int avail) { return imin(avail, imax(QL_H_MIN, h)); }
+static void QlSizeSave() { RegSetDword(L"QlW", (DWORD)g_qlUserW); RegSetDword(L"QlH", (DWORD)g_qlUserH); }
 struct QlResult { int gen; HBITMAP hbm; int iw, ih; std::wstring kind, info; std::vector<std::wstring> lines; std::vector<QlIc> icons; };
 
 struct QlJob { std::wstring path; int gen; };
@@ -8591,6 +8661,8 @@ static void QlShowWindow() {
         int W = imin(920, aw * 7 / 10), H = imin(720, ah * 8 / 10);
         if (W < 480) W = imin(480, aw);
         if (H < 360) H = imin(360, ah);
+        if (g_qlUserW > 0) W = QlClampW(g_qlUserW, aw);      // 4.25.0: the size it was dragged to wins
+        if (g_qlUserH > 0) H = QlClampH(g_qlUserH, ah);
         HideMenu();
         SetWindowPos(g_qlWnd, HWND_TOPMOST, wa.left + (aw - W) / 2, wa.top + (ah - H) / 2, W, H, SWP_SHOWWINDOW);
         ForceForeground(g_qlWnd);
@@ -8700,6 +8772,28 @@ static LRESULT CALLBACK QlProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == VK_END) QlScrollBy(100000);
         return 0;
     case WM_MOUSEWHEEL: QlScrollBy((short)HIWORD(w) > 0 ? -3 : 3); return 0;
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); RECT cr; GetClientRect(h, &cr); GripCursorOrArrow(p.x, p.y, cr.right, cr.bottom); return TRUE; }
+    case WM_LBUTTONDOWN: {                                      // 4.25.0: the corner grip resizes the preview
+        int x = (short)LOWORD(l), y = (short)HIWORD(l), gm = 2; RECT cr; GetClientRect(h, &cr);
+        if (GripAt(x, y, cr.right, cr.bottom, gm)) { GripDragBegin(x, y, cr.right, cr.bottom, gm, false); SetCapture(h); }
+        return 0; }
+    case WM_MOUSEMOVE:
+        if (g_fg.on) {
+            RECT cr; GetClientRect(h, &cr);
+            int nw = cr.right, nh = cr.bottom;
+            GripDragTick(nw, nh, QL_W_MIN, QL_H_MIN, QL_W_MAX, QL_H_MAX);
+            if (nw != cr.right || nh != cr.bottom) {
+                g_qlUserW = nw; g_qlUserH = nh;
+                SetWindowPos(h, HWND_TOPMOST, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE);
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        }
+        return 0;
+    case WM_CAPTURECHANGED: if (g_fg.on) { GripDragEnd(); QlSizeSave(); } return 0;
+    case WM_LBUTTONUP:
+        if (g_fg.on) { GripDragEnd(); ReleaseCapture(); QlSizeSave(); InvalidateRect(h, nullptr, FALSE); return 0; }
+        return 0;
     case WM_LBUTTONDBLCLK: if (!g_ql.cap) QlOpen(); return 0;
     case WM_APP_QL: {
         QlResult* r = (QlResult*)l;
@@ -8762,6 +8856,7 @@ static LRESULT CALLBACK QlProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                       C_MUTED, RectF(18.f, (REAL)(H - QL_FOOT + 4), (REAL)(W - 36), 18.f), 8.f);
         }
         if (g_ql.hdrIcon) DrawIconEx(mem, 14, 10, g_ql.hdrIcon, 32, 32, 0, nullptr, DI_NORMAL);
+        DrawGrip(mem, r.right - GRIP, r.bottom - GRIP, GRIP, C_MUTED);    // 4.25.0: resize handle
         if (g_ql.ready && !g_ql.icons.empty()) {                           // GDI part of the gallery (after the GDI+ block, so the tiles are already down)
             int mh2 = r.bottom - QL_HDR - QL_INFO - QL_FOOT, mw2 = r.right - 28;
             std::vector<QlCell> cells; QlIconLayout(g_ql.icons, mw2, mh2, cells);
@@ -10544,7 +10639,7 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         InvalidateRect(h, nullptr, FALSE);
         return 0; }
     case WM_MOUSEWHEEL: LookAdjust((short)HIWORD(w) > 0 ? 5 : -5); return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursor(p.x, p.y, LkW(), LkH()); break; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, LkW(), LkH()); return TRUE; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l), hit = LookHit(x, y), gm = 0;
         if (GripAt(x, y, LkW(), LkH(), gm)) {                                        // 4.20.0: corner grip resizes the panel
@@ -10978,7 +11073,7 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_fg.on) { if (g_hkCapture >= 0) { g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); } HideSettings(); } return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursor(p.x, p.y, StW(), StH()); break; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, StW(), StH()); return TRUE; }
     case WM_KEYDOWN: {
         if (g_hkCapture >= 0) { g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); return 0; }     // Esc while binding: cancel (the hook swallows it too)
         if (g_setSearchFocus || !g_setQuery.empty()) {                        // 4.20.0: typing edits the search
@@ -11227,6 +11322,31 @@ static HWND g_calWnd = nullptr;
 static int g_calY = 2026, g_calM = 1, g_calHot = -1;       // hot: 0..41 a day, 100 previous, 101 next, 102 month title (back to today), 103 settings
 static ULONGLONG g_calHiddenAt = 0;
 static const int CAL_W = 332, CAL_H = 446, CAL_NAV_Y = 104, CAL_GRID_X = 16, CAL_GRID_Y = 176, CAL_CELL_W = 43, CAL_CELL_H = 38, CAL_FOOT_Y = 406;
+// 4.25.0: the calendar flyout is resizable like every other panel. The day grid is *derived* from the
+// window - a bigger window means bigger cells, not a stretched picture - while the untouched size keeps
+// the original 43x38 cells exactly. 0 in the registry means "the size the flyout derives for itself".
+static const int CAL_W_MIN = 268, CAL_W_MAX = 720, CAL_H_MIN = 388, CAL_H_MAX = 900;
+static int g_calUserW = 0, g_calUserH = 0;
+static int CalW() { return g_calUserW > 0 ? imin(CAL_W_MAX, imax(CAL_W_MIN, g_calUserW)) : CAL_W; }
+static int CalH() { return g_calUserH > 0 ? imin(CAL_H_MAX, imax(CAL_H_MIN, g_calUserH)) : CAL_H; }
+struct CalGeo { int w, h, gx, gy, cw, ch, navY, footY; };
+static CalGeo CalGeom() {
+    CalGeo g = {};
+    g.w = CalW(); g.h = CalH();
+    g.navY = CAL_NAV_Y; g.gy = CAL_GRID_Y;
+    g.gx = CAL_GRID_X; g.cw = CAL_CELL_W; g.ch = CAL_CELL_H; g.footY = CAL_FOOT_Y;
+    if (g_calUserW > 0) {                                  // the width the user dragged it to: seven even columns
+        g.cw = (g.w - 2 * CAL_GRID_X) / 7;
+        if (g.cw < 26) g.cw = 26;
+        g.gx = (g.w - g.cw * 7) / 2;
+    }
+    if (g_calUserH > 0) {                                  // the height: the footer stays put, the rows share the rest
+        g.footY = g.h - (CAL_H - CAL_FOOT_Y);
+        g.ch = (g.footY - CAL_GRID_Y) / 6;
+        if (g.ch < 24) g.ch = 24;
+    }
+    return g;
+}
 
 static int CalDaysIn(int y, int m) {
     static const int d[12] = { 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31 };
@@ -11259,25 +11379,91 @@ static void CalMove(int delta) {
 }
 static void CalToday() { SYSTEMTIME n; GetLocalTime(&n); g_calY = n.wYear; g_calM = n.wMonth; }
 static int CalHit(int x, int y) {
-    if (y >= CAL_NAV_Y && y < CAL_NAV_Y + 34) { if (x < 56) return 100; if (x >= CAL_W - 56) return 101; return 102; }
-    if (y >= CAL_GRID_Y && y < CAL_GRID_Y + 6 * CAL_CELL_H && x >= CAL_GRID_X && x < CAL_GRID_X + 7 * CAL_CELL_W)
-        return ((y - CAL_GRID_Y) / CAL_CELL_H) * 7 + (x - CAL_GRID_X) / CAL_CELL_W;
-    if (y >= CAL_FOOT_Y) return 103;
+    CalGeo g = CalGeom();
+    if (y >= g.navY && y < g.navY + 34) { if (x < 56) return 100; if (x >= g.w - 56) return 101; return 102; }
+    if (y >= g.gy && y < g.gy + 6 * g.ch && x >= g.gx && x < g.gx + 7 * g.cw)
+        return ((y - g.gy) / g.ch) * 7 + (x - g.gx) / g.cw;
+    if (y >= g.footY) return 103;
     return -1;
 }
 static void HideCalendar() { if (g_calWnd && IsWindowVisible(g_calWnd)) { KillTimer(g_calWnd, 1); ShowWindow(g_calWnd, SW_HIDE); g_calHiddenAt = GetTickCount64(); } }
+static void CalPlace(bool show) {                             // 4.25.0: bottom-right anchored, so resizing keeps that corner
+    if (!g_calWnd) return;
+    int W = CalW(), H = CalH();
+    int x = g_scrW - W - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - H - 8;
+    if (g_flyOn) { x = g_flyRect.right - W - 8; y = g_barTop ? g_flyRect.top + TASKBAR_H + 8 : g_flyRect.bottom - TASKBAR_H - H - 8; }      // opened from the taskbar of another monitor
+    SetWindowPos(g_calWnd, HWND_TOPMOST, x, y, W, H, (show ? SWP_SHOWWINDOW : SWP_NOACTIVATE));
+}
+static void CalSizeSave() {
+    RegSetDword(L"CalW", (DWORD)g_calUserW); RegSetDword(L"CalH", (DWORD)g_calUserH);
+}
 static void ShowCalendar() {
     if (!g_calWnd) return;
     if (IsWindowVisible(g_calWnd)) { HideCalendar(); return; }
     if (GetTickCount64() - g_calHiddenAt < 250) return;        // the click that deactivated it
     CalToday(); g_calHot = -1;
     HideMenu();
-    int x = g_scrW - CAL_W - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - CAL_H - 8;
-    if (g_flyOn) { x = g_flyRect.right - CAL_W - 8; y = g_barTop ? g_flyRect.top + TASKBAR_H + 8 : g_flyRect.bottom - TASKBAR_H - CAL_H - 8; }      // opened from the taskbar of another monitor
-    SetWindowPos(g_calWnd, HWND_TOPMOST, x, y, CAL_W, CAL_H, SWP_SHOWWINDOW);
+    CalPlace(true);
     ForceForeground(g_calWnd);
     SetTimer(g_calWnd, 1, 1000, nullptr);
     InvalidateRect(g_calWnd, nullptr, FALSE);
+}
+// 4.25.0: the calendar paints into any DC at any size. WM_PAINT uses this, and so does the self-test, which
+// renders it into a bitmap - a hidden window keeps no pixels worth copying.
+static void CalPaint(HDC dc, int W, int H) {
+    if (W <= 0 || H <= 0) return;
+    HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    {
+        Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        FillRectC(g, C_PANEL, 0, 0, W, H);
+        FillRectC(g, C_ACCENT, 0, 0, W, 3);
+        { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, (INT)0, (INT)0, (INT)(W - 1), (INT)(H - 1)); }
+        CalGeo cg = CalGeom();
+        SYSTEMTIME now; GetLocalTime(&now);
+        wchar_t tb[16], sb[8], db[96] = {}, mt[64] = {};
+        swprintf_s(tb, L"%02d:%02d", now.wHour, now.wMinute); swprintf_s(sb, L":%02d", now.wSecond);
+        GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &now, nullptr, db, 96);
+        DrawTextC(g, tb, C_TEXT, RectF(20.f, 12.f, 150.f, 54.f), 30.f, false, StringAlignmentNear, false, L"Segoe UI Light");
+        DrawTextC(g, sb, C_MUTED, RectF(158.f, 22.f, 60.f, 40.f), 15.f, false, StringAlignmentNear, false, L"Segoe UI Light");
+        DrawTextC(g, db, C_MUTED, RectF(20.f, 62.f, (REAL)(cg.w - 40), 26.f), 10.5f);
+        FillRectC(g, C_BORDER, 16, cg.navY - 8, cg.w - 32, 1);
+        // month navigation
+        SYSTEMTIME ms = {}; ms.wYear = (WORD)g_calY; ms.wMonth = (WORD)g_calM; ms.wDay = 1;
+        GetDateFormatW(LOCALE_USER_DEFAULT, 0, &ms, L"MMMM yyyy", mt, 64);
+        if (g_calHot == 100) FillRectC(g, C_HOVER, 12, cg.navY, 44, 34);
+        if (g_calHot == 101) FillRectC(g, C_HOVER, cg.w - 56, cg.navY, 44, 34);
+        if (g_calHot == 102) FillRectC(g, C_HOVER, 62, cg.navY, cg.w - 124, 34);
+        DrawTextC(g, L"\uE76B", C_TEXT, RectF(12.f, (REAL)cg.navY, 44.f, 34.f), 10.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+        DrawTextC(g, L"\uE76C", C_TEXT, RectF((REAL)(cg.w - 56), (REAL)cg.navY, 44.f, 34.f), 10.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+        DrawTextC(g, mt, C_TEXT, RectF(62.f, (REAL)cg.navY, (REAL)(cg.w - 124), 34.f), 12.f, true, StringAlignmentCenter);
+        // weekday names and the days
+        static const wchar_t* wd[7] = { L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa", L"Su" };
+        int ws = CalWeekStart();
+        for (int c = 0; c < 7; ++c)
+            DrawTextC(g, wd[(ws + c) % 7], C_MUTED, RectF((REAL)(cg.gx + c * cg.cw), (REAL)(cg.gy - 30), (REAL)cg.cw, 26.f), 9.f, false, StringAlignmentCenter);
+        int cellMin = imin(cg.cw, cg.ch);
+        REAL dayFont = 10.f + (REAL)(cellMin - 38) * 0.14f;                // 10 pt at the default 38 px cell
+        if (dayFont < 10.f) dayFont = 10.f; if (dayFont > 15.f) dayFont = 15.f;
+        int dot = cellMin - 4; if (dot < 20) dot = 20; if (dot > 46) dot = 46;   // the today / hover circle follows the cell
+        for (int i = 0; i < 42; ++i) {
+            int yy, mm, dd; CalCellDate(i, &yy, &mm, &dd);
+            int cx = cg.gx + (i % 7) * cg.cw, cy = cg.gy + (i / 7) * cg.ch;
+            bool today = yy == now.wYear && mm == now.wMonth && dd == now.wDay, other = mm != g_calM;
+            if (today || g_calHot == i) {
+                SolidBrush b(ToColor(today ? C_ACCENT : C_HOVER));
+                g.FillEllipse(&b, (INT)(cx + (cg.cw - dot) / 2), (INT)(cy + (cg.ch - dot) / 2), (INT)dot, (INT)dot);
+            }
+            wchar_t nb[8]; swprintf_s(nb, L"%d", dd);
+            DrawTextC(g, nb, today ? RGB(0x20, 0x20, 0x20) : (other ? C_MUTED : C_TEXT), RectF((REAL)cx, (REAL)cy, (REAL)cg.cw, (REAL)cg.ch), dayFont, today, StringAlignmentCenter);
+        }
+        // footer
+        FillRectC(g, g_calHot == 103 ? C_HOVER : C_BG, 0, cg.footY, W, H - cg.footY);
+        DrawTextC(g, L"Date and time settings", g_calHot == 103 ? C_ACCENT : C_TEXT, RectF(20.f, (REAL)cg.footY, (REAL)(cg.w - 40), (REAL)(cg.h - cg.footY)), 10.f);
+        DrawGrip(mem, cg.w - GRIP, cg.h - GRIP, GRIP, C_MUTED);
+    }
+    BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
 }
 static LRESULT CALLBACK CalProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -11291,13 +11477,32 @@ static LRESULT CALLBACK CalProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == VK_HOME) { CalToday(); InvalidateRect(h, nullptr, FALSE); }
         return 0;
     case WM_MOUSEWHEEL: CalMove((short)HIWORD(w) > 0 ? -1 : 1); InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, CalW(), CalH()); return TRUE; }
     case WM_MOUSEMOVE: {
+        if (g_fg.on) {                                             // 4.25.0: the corner grip is being dragged
+            int nw = CalW(), nh = CalH();
+            GripDragTick(nw, nh, CAL_W_MIN, CAL_H_MIN, CAL_W_MAX, CAL_H_MAX);
+            g_calUserW = nw; g_calUserH = nh;
+            CalPlace(false);                                       // bottom-right anchored: the corner stays put
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
         int hot = CalHit((short)LOWORD(l), (short)HIWORD(l));
         if (hot != g_calHot) { g_calHot = hot; InvalidateRect(h, nullptr, FALSE); }
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
         return 0; }
     case WM_MOUSELEAVE: if (g_calHot != -1) { g_calHot = -1; InvalidateRect(h, nullptr, FALSE); } return 0;
+    case WM_LBUTTONDOWN: {
+        int x = (short)LOWORD(l), y = (short)HIWORD(l), gm = 2;
+        if (GripAt(x, y, CalW(), CalH(), gm)) { GripDragBegin(x, y, CalW(), CalH(), gm, g_barTop); SetCapture(h); }
+        return 0; }
+    case WM_CAPTURECHANGED: if (g_fg.on) { GripDragEnd(); CalSizeSave(); } return 0;
     case WM_LBUTTONUP: {
+        if (g_fg.on) {                                             // the grip was let go: remember the size
+            GripDragEnd(); ReleaseCapture(); CalSizeSave();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
         int hit = CalHit((short)LOWORD(l), (short)HIWORD(l));
         if (hit == 100) CalMove(-1); else if (hit == 101) CalMove(1); else if (hit == 102) CalToday();
         else if (hit == 103) { HideCalendar(); ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime", nullptr, nullptr, SW_SHOWNORMAL); return 0; }
@@ -11305,50 +11510,7 @@ static LRESULT CALLBACK CalProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
-        HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
-        {
-            Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-            FillRectC(g, C_PANEL, 0, 0, r.right, r.bottom);
-            FillRectC(g, C_ACCENT, 0, 0, r.right, 3);
-            { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, (INT)0, (INT)0, (INT)(r.right - 1), (INT)(r.bottom - 1)); }
-            SYSTEMTIME now; GetLocalTime(&now);
-            wchar_t tb[16], sb[8], db[96] = {}, mt[64] = {};
-            swprintf_s(tb, L"%02d:%02d", now.wHour, now.wMinute); swprintf_s(sb, L":%02d", now.wSecond);
-            GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &now, nullptr, db, 96);
-            DrawTextC(g, tb, C_TEXT, RectF(20.f, 12.f, 150.f, 54.f), 30.f, false, StringAlignmentNear, false, L"Segoe UI Light");
-            DrawTextC(g, sb, C_MUTED, RectF(158.f, 22.f, 60.f, 40.f), 15.f, false, StringAlignmentNear, false, L"Segoe UI Light");
-            DrawTextC(g, db, C_MUTED, RectF(20.f, 62.f, (REAL)(CAL_W - 40), 26.f), 10.5f);
-            FillRectC(g, C_BORDER, 16, CAL_NAV_Y - 8, CAL_W - 32, 1);
-            // month navigation
-            SYSTEMTIME ms = {}; ms.wYear = (WORD)g_calY; ms.wMonth = (WORD)g_calM; ms.wDay = 1;
-            GetDateFormatW(LOCALE_USER_DEFAULT, 0, &ms, L"MMMM yyyy", mt, 64);
-            if (g_calHot == 100) FillRectC(g, C_HOVER, 12, CAL_NAV_Y, 44, 34);
-            if (g_calHot == 101) FillRectC(g, C_HOVER, CAL_W - 56, CAL_NAV_Y, 44, 34);
-            if (g_calHot == 102) FillRectC(g, C_HOVER, 62, CAL_NAV_Y, CAL_W - 124, 34);
-            DrawTextC(g, L"\uE76B", C_TEXT, RectF(12.f, (REAL)CAL_NAV_Y, 44.f, 34.f), 10.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
-            DrawTextC(g, L"\uE76C", C_TEXT, RectF((REAL)(CAL_W - 56), (REAL)CAL_NAV_Y, 44.f, 34.f), 10.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
-            DrawTextC(g, mt, C_TEXT, RectF(62.f, (REAL)CAL_NAV_Y, (REAL)(CAL_W - 124), 34.f), 12.f, true, StringAlignmentCenter);
-            // weekday names and the days
-            static const wchar_t* wd[7] = { L"Mo", L"Tu", L"We", L"Th", L"Fr", L"Sa", L"Su" };
-            int ws = CalWeekStart();
-            for (int c = 0; c < 7; ++c)
-                DrawTextC(g, wd[(ws + c) % 7], C_MUTED, RectF((REAL)(CAL_GRID_X + c * CAL_CELL_W), (REAL)(CAL_GRID_Y - 30), (REAL)CAL_CELL_W, 26.f), 9.f, false, StringAlignmentCenter);
-            for (int i = 0; i < 42; ++i) {
-                int yy, mm, dd; CalCellDate(i, &yy, &mm, &dd);
-                int cx = CAL_GRID_X + (i % 7) * CAL_CELL_W, cy = CAL_GRID_Y + (i / 7) * CAL_CELL_H;
-                bool today = yy == now.wYear && mm == now.wMonth && dd == now.wDay, other = mm != g_calM;
-                if (today) { SolidBrush b(ToColor(C_ACCENT)); g.FillEllipse(&b, (INT)(cx + (CAL_CELL_W - 34) / 2), (INT)(cy + 2), (INT)34, (INT)34); }
-                else if (g_calHot == i) { SolidBrush b(ToColor(C_HOVER)); g.FillEllipse(&b, (INT)(cx + (CAL_CELL_W - 34) / 2), (INT)(cy + 2), (INT)34, (INT)34); }
-                wchar_t nb[8]; swprintf_s(nb, L"%d", dd);
-                DrawTextC(g, nb, today ? RGB(0x20, 0x20, 0x20) : (other ? C_MUTED : C_TEXT), RectF((REAL)cx, (REAL)cy, (REAL)CAL_CELL_W, (REAL)CAL_CELL_H), 10.f, today, StringAlignmentCenter);
-            }
-            // footer
-            FillRectC(g, g_calHot == 103 ? C_HOVER : C_BG, 0, CAL_FOOT_Y, r.right, r.bottom - CAL_FOOT_Y);
-            DrawTextC(g, L"Date and time settings", g_calHot == 103 ? C_ACCENT : C_TEXT, RectF(20.f, (REAL)CAL_FOOT_Y, (REAL)(CAL_W - 40), (REAL)(CAL_H - CAL_FOOT_Y)), 10.f);
-        }
-        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        CalPaint(dc, r.right, r.bottom);
         EndPaint(h, &ps); return 0; }
     }
     return DefWindowProcW(h, m, w, l);
@@ -11788,7 +11950,7 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_qsDrag && !g_fg.on) HideQuickSettings(); return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursor(p.x, p.y, QsW(), QsWinH()); break; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, QsW(), QsWinH()); return TRUE; }
     case WM_TIMER: if (w == 1) { static int tk = 0; PollIndicators(false); if (++tk % 6 == 0) { WifiRefresh(); QsFit(h); } InvalidateRect(h, nullptr, FALSE); } return 0;
     case WM_APP_BRIGHT:
         if (w == 0) g_brState = 2; else { g_brState = 1; if (g_qsDrag != 31 && !g_brTouched) g_brPct = (int)w - 1; }
@@ -12276,7 +12438,7 @@ static LRESULT CALLBACK NotifPanelProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_ncKey = nav[(size_t)cur];
         InvalidateRect(h, nullptr, FALSE);
         return 0; }
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursor(p.x, p.y, NcW(), NotifOutH()); break; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, NcW(), NotifOutH()); return TRUE; }
     case WM_LBUTTONDOWN: {                                   // 4.20.0: the corner grip resizes the panel
         int x = (short)LOWORD(l), y = (short)HIWORD(l), gm = 0;
         if (GripAt(x, y, NcW(), NotifOutH(), gm)) { GripDragBegin(x, y, NcW(), NotifOutH(), gm, g_barTop); SetCapture(h); return 0; }
@@ -15457,6 +15619,18 @@ static bool STRenderSkin(HWND h) {          // 4.24.0: a floating skin paints in
     __try { SkinProcImpl(h, WM_PAINT, 0, 0); return true; }
     __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+static bool STRenderCal(HWND h) {           // 4.25.0: the calendar paints at whatever size it was dragged to
+    __try { CalProcImpl(h, WM_PAINT, 0, 0); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool STCalBitmap(HDC dc, int w, int h) {   // the same paint, into a bitmap, so a shot has pixels to save
+    __try { CalPaint(dc, w, h); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool STRenderQl(HWND h) {            // 4.25.0: Quick Look, including the resize handle
+    __try { QlProcImpl(h, WM_PAINT, 0, 0); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 static void RunSelfTestRender() {
     STAdd(L""); STAdd(L"Visual render (Aero Glass + Metro tablet mode)");
     ULONG_PTR tok = 0; GdiplusStartupInput gi; GdiplusStartup(&tok, &gi, nullptr);
@@ -15586,6 +15760,51 @@ static void RunSelfTestRender() {
         STCheck(oks, L"render pass: a floating skin paints its own layered window",
                 oks ? L"" : (hs ? L"crashed" : L"no window"));
         if (oks) ++pass; else ++fail;
+    }
+    // 4.25.0: the calendar flyout paints at its own size and at two dragged sizes - the day grid is derived from the window
+    {
+        WNDCLASSEXW cc = {}; cc.cbSize = sizeof(cc); cc.lpfnWndProc = CalProc; cc.hInstance = g_inst;
+        cc.hCursor = LoadCursorW(nullptr, IDC_ARROW); cc.lpszClassName = CLS_CAL;
+        RegisterClassExW(&cc);
+        int sw = g_calUserW, sh = g_calUserH;
+        static const int sz[3][2] = { { 0, 0 }, { 520, 700 }, { CAL_W_MIN, CAL_H_MIN } };
+        static const wchar_t* nm[3] = { L"default size", L"dragged wider and taller", L"the smallest it goes" };
+        for (int i = 0; i < 3; ++i) {
+            g_calUserW = sz[i][0]; g_calUserH = sz[i][1];
+            bool okc = false;
+            HWND hc = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_CAL, L"", WS_POPUP, 0, 0, CalW(), CalH(), nullptr, nullptr, g_inst, nullptr);
+            if (hc) {
+                okc = STRenderCal(hc);
+                wchar_t shot[MAX_PATH] = {};                        // ST_CAL_SHOT=<file.png>: eyeball a resized calendar, once
+                static bool dumped = false;
+                if (!dumped && i == 1 && GetEnvironmentVariableW(L"ST_CAL_SHOT", shot, MAX_PATH) > 0) {
+                    dumped = true;                                  // a hidden window keeps no pixels, so paint into a bitmap
+                    int W = CalW(), H = CalH();
+                    HDC sdc = GetDC(nullptr), mdc = CreateCompatibleDC(sdc);
+                    HBITMAP bmp = CreateCompatibleBitmap(sdc, W, H);
+                    HGDIOBJ ob = SelectObject(mdc, bmp);
+                    STCalBitmap(mdc, W, H);
+                    SelectObject(mdc, ob);
+                    { Bitmap gb(bmp, nullptr); SavePng(&gb, shot); }
+                    DeleteObject(bmp); DeleteDC(mdc); ReleaseDC(nullptr, sdc);
+                }
+                DestroyWindow(hc);
+            }
+            STCheck(okc, std::wstring(L"render pass: the calendar flyout (") + nm[i] + L")", okc ? L"" : L"crashed");
+            if (okc) ++pass; else ++fail;
+        }
+        g_calUserW = sw; g_calUserH = sh;
+    }
+    // 4.25.0: Quick Look paints at a dragged size as well
+    {
+        WNDCLASSEXW qc = {}; qc.cbSize = sizeof(qc); qc.lpfnWndProc = QlProc; qc.hInstance = g_inst;
+        qc.hCursor = LoadCursorW(nullptr, IDC_ARROW); qc.lpszClassName = CLS_QL;
+        RegisterClassExW(&qc);
+        bool okq = false;
+        HWND hq = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_QL, L"", WS_POPUP, 0, 0, 760, 560, nullptr, nullptr, g_inst, nullptr);
+        if (hq) { okq = STRenderQl(hq); DestroyWindow(hq); }
+        STCheck(okq, L"render pass: Quick Look at a dragged size", okq ? L"" : L"crashed");
+        if (okq) ++pass; else ++fail;
     }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
     g_metro = true; BuildWallCache(1920, 1080);
@@ -16510,6 +16729,71 @@ static int RunSelfTest() {
         g_cws = savedCws; g_cwOff = savedOff;
     }
 
+    // ---- 4.25.0: every window resizes, including the flyouts that used to be fixed
+    STAdd(L"Resizing (4.25.0)");
+    {
+        int sw = g_calUserW, sh = g_calUserH;
+        DWORD rCalW = RegGetDword(L"CalW", 0), rCalH = RegGetDword(L"CalH", 0);
+        auto putDword = [](const wchar_t* name, DWORD v) {          // leave no value behind that was not there before
+            if (v != 0) { RegSetDword(name, v); return; }
+            HKEY k;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, REGKEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, name); RegCloseKey(k); }
+        };
+        g_calUserW = 0; g_calUserH = 0;
+        CalGeo g0 = CalGeom();
+        bool base = g0.w == CAL_W && g0.h == CAL_H && g0.cw == CAL_CELL_W && g0.ch == CAL_CELL_H && g0.gx == CAL_GRID_X && g0.footY == CAL_FOOT_Y;
+        STCheck(base, L"the calendar keeps its original grid until it is resized", base ? L"" : L"the default layout moved");
+        g_calUserW = 520; g_calUserH = 700;
+        CalGeo g1 = CalGeom();
+        bool fits = g1.w == 520 && g1.h == 700 && g1.cw > g0.cw && g1.ch > g0.ch &&
+                    g1.gx + 7 * g1.cw <= g1.w && g1.gy + 6 * g1.ch <= g1.footY;
+        STCheck(fits, L"a dragged calendar gets bigger cells that still fit inside it",
+                std::to_wstring(g1.cw) + L"x" + std::to_wstring(g1.ch) + L" cells");
+        int chit = CalHit(g1.gx + 3 * g1.cw + g1.cw / 2, g1.gy + 2 * g1.ch + g1.ch / 2);
+        STCheck(chit == 17, L"the calendar's day hit test follows the resized grid", L"cell " + std::to_wstring(chit));
+        g_calUserW = 1; g_calUserH = 1;
+        CalGeo g2 = CalGeom();
+        g_calUserW = 99999; g_calUserH = 99999;
+        CalGeo g3 = CalGeom();
+        bool lim = g2.w == CAL_W_MIN && g2.h == CAL_H_MIN && g3.w == CAL_W_MAX && g3.h == CAL_H_MAX;
+        STCheck(lim, L"the calendar stops at its smallest and its largest size",
+                std::to_wstring(g2.w) + L"x" + std::to_wstring(g2.h) + L" .. " + std::to_wstring(g3.w) + L"x" + std::to_wstring(g3.h));
+        g_calUserW = 500; g_calUserH = 640; CalSizeSave();
+        g_calUserW = 0; g_calUserH = 0;
+        int lw = (int)RegGetDword(L"CalW", 0), lh = (int)RegGetDword(L"CalH", 0);
+        STCheck(lw == 500 && lh == 640, L"the calendar's size is remembered",
+                std::to_wstring(lw) + L"x" + std::to_wstring(lh));
+        putDword(L"CalW", rCalW); putDword(L"CalH", rCalH);
+        g_calUserW = sw; g_calUserH = sh;
+        int gm = 0;
+        bool grip = GripAt(CalW() - 6, CalH() - 6, CalW(), CalH(), gm) && gm == 2;
+        STCheck(grip, L"the calendar's bottom corner is a resize grip", grip ? L"" : L"no grip there");
+        // Quick Look: the same clamp the window applies when it opens
+        bool qlim = QlClampW(10, 1600) == QL_W_MIN && QlClampW(9999, 1600) == 1600 &&
+                    QlClampH(10, 900) == QL_H_MIN && QlClampH(9999, 900) == 900;
+        STCheck(qlim, L"Quick Look's size is clamped to its minimum and to the screen",
+                std::to_wstring(QlClampW(10, 1600)) + L".." + std::to_wstring(QlClampW(9999, 1600)));
+        int qm = 0;
+        bool qgrip = GripAt(700 - 6, 520 - 6, 700, 520, qm) && qm == 2;
+        STCheck(qgrip, L"Quick Look's bottom corner is a resize grip", qgrip ? L"" : L"no grip there");
+    }
+    {   // a floating skin's dragged size lives in the registry, next to its position
+        std::vector<std::wstring> rSize = RegGetMulti(L"CwSize");
+        std::map<std::wstring, std::pair<int, int>> savedSz = g_cwSize;
+        g_cwSize.clear();
+        g_cwSize[L"big.ini"] = std::make_pair(420, 180);
+        CwSaveSize();
+        g_cwSize.clear();
+        CwLoadSize();
+        bool rt = g_cwSize.size() == 1 && g_cwSize[L"big.ini"] == std::make_pair(420, 180);
+        STCheck(rt, L"a floating skin's size survives a round trip", rt ? L"" : L"lost");
+        g_cwSize = savedSz;
+        if (rSize.empty()) {
+            HKEY k;
+            if (RegOpenKeyExW(HKEY_CURRENT_USER, REGKEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, L"CwSize"); RegCloseKey(k); }
+        } else RegSetMulti(L"CwSize", rSize);
+    }
+
     // ---- hotkeys
     STAdd(L"");
     STAdd(L"Hotkeys");
@@ -16655,6 +16939,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_ncUserW = (int)RegGetDword(L"NcW", 0); g_ncUserH = (int)RegGetDword(L"NcH", 0);                  // 4.20.0: notification-center size
     g_lkUserW = (int)RegGetDword(L"LookW", 0); g_lkUserH = (int)RegGetDword(L"LookH", 0);              // 4.20.0: appearance-panel size
     g_setUserW = (int)RegGetDword(L"StW", 0); g_setUserH = (int)RegGetDword(L"StH", 0);                 // 4.20.0: settings window size
+    g_calUserW = (int)RegGetDword(L"CalW", 0); g_calUserH = (int)RegGetDword(L"CalH", 0);               // 4.25.0: calendar flyout size
+    g_qlUserW = (int)RegGetDword(L"QlW", 0); g_qlUserH = (int)RegGetDword(L"QlH", 0);                    // 4.25.0: quick-look size
 
     const wchar_t* barClass = CLS_BAR;
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { barClass = L"Shell_TrayWnd"; g_trayOwner = true; }     // taskbar class programs look for to add tray icons
