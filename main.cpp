@@ -181,6 +181,10 @@ static void JLNoteOpen(const std::wstring& path);     // jump lists: remember an
 static bool PickFolderPath(HWND owner, std::wstring& out, const wchar_t* title);   // "choose a folder" dialog
 static void ToggleNotifCenter();
 static void ToggleDock();                                 // 4.22.0: the second dock (see "dock" further down)
+static HWND g_lpWnd;                                      // 4.26.0: the launchpad window (created in wWinMain, laid out when it opens)
+static void ToggleLaunchpad();                            // 4.26.0: the full-screen app grid (see "launchpad" further down)
+static void ShowLaunchpad();
+static void HideLaunchpad();
 static HMENU BuildDockMenu();                             // 4.22.0: the Dock submenu of the taskbar menu
 static bool DockProfCmd(HWND h, int cmd);                 // 4.22.0: profiles: 5090 save, 5091 delete, 5100+ use
 static void DockUseProfile(const std::wstring& name);     // 4.22.0: ":dock <profile>" - the launcher's way to a saved layout
@@ -1105,7 +1109,7 @@ static void SetUIMode(int m) {
     if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
     if (g_menuWnd && IsWindowVisible(g_menuWnd)) PlaceMenu(false);
 }
-static void CycleUI() { SetUIMode((UIMode() + 1) % 3); }            // the footer button and Win+Shift+B
+static void CycleUI() { SetUIMode((UIMode() + 1) % 3); }            // the footer button and Win+Shift+U
 
 // ------------------------------------------------------------------ notification area (Shell_TrayWnd protocol) and indicators
 struct TrayIcon { HWND hwnd; UINT uid; UINT cb; HICON icon; std::wstring tip; bool hidden; int ver; RECT rc; GUID guid; bool hasGuid; bool showTip; };
@@ -3847,6 +3851,7 @@ static const LCmd g_lcmds[] = {
     { L"dark", L"", L"Switch Windows apps and the shell to dark mode", LC_ACT },
     { L"light", L"", L"Switch Windows apps and the shell to light mode", LC_ACT },
     { L"qs", L"", L"Open quick settings", LC_ACT },
+    { L"launchpad", L"", L"Open the launchpad: every app at once (Win+Shift+B)", LC_ACT },   // 4.26.0
     { L"desk", L"<1-9>", L"Switch to a virtual desktop", LC_NUM },
     { L"desktop", L"", L"Show / restore the desktop", LC_ACT },
     { L"empty", L"", L"Empty the Recycle Bin", LC_ACT },
@@ -4334,16 +4339,17 @@ static RECT Win7IdleRect(int v)  { int y = ColTop() + v * MenuRowH();           
 static RECT Win7JumpRect(int i)  { int y = ColTop() + (i - g_jumpTop) * MenuRowH(); RECT r = { Win7Split() + 6, y, MenuBaseW() - 6, y + MenuRowH() }; return r; }
 static RECT Win7UserRect()       { int s = MenuHdrH() - 14; RECT r = { MenuBaseW() - 12 - s, 7, MenuBaseW() - 12, 7 + s }; return r; }
 // 4.18.0: two icon buttons at the right of the footer - the settings gear and the UI (Metro) toggle.
+// 4.26.0: a third one - the launchpad grid.
 static const int FOOT_ICON = 34;
-static RECT FootIconRect(int i) {                       // i=0 settings gear, i=1 UI / Metro toggle
+static RECT FootIconRect(int i) {                       // i=0 settings gear, i=1 UI / Metro toggle, i=2 launchpad
     int top = MenuHeight() - MenuFootH() + (MenuFootH() - FOOT_ICON) / 2;
     int right = MenuBaseW() - 6;
-    int x = right - (2 - i) * (FOOT_ICON + 4);
+    int x = right - (3 - i) * (FOOT_ICON + 4);
     RECT r = { x, top, x + FOOT_ICON, top + FOOT_ICON }; return r;
 }
 static RECT PowerRect(int i) {
     int top = MenuHeight() - MenuFootH() + 10;
-    int rightP = MenuBaseW() - 6 - 2 * (FOOT_ICON + 4) - 8;   // power buttons stop before the two footer icons
+    int rightP = MenuBaseW() - 6 - 3 * (FOOT_ICON + 4) - 8;   // power buttons stop before the three footer icons
     int w = imax((rightP - 8) / 4, 60);
     RECT r = { 8 + i * w, top, 8 + (i + 1) * w - 4, top + MenuFootH() - 20 }; return r;
 }
@@ -4401,7 +4407,7 @@ static int MenuHit(int x, int y) {
         }
         for (int i = 0; i < imin((int)g_places.size(), vis); ++i) { RECT r = PlaceRect(i); if (PtInRect(&r, p)) return 1000 + i; }
     }
-    if (!g_launch) for (int i = 0; i < 2; ++i) { RECT r = FootIconRect(i); if (PtInRect(&r, p)) return 7000 + i; }   // 4.18.0: settings gear + UI toggle
+    if (!g_launch) for (int i = 0; i < 3; ++i) { RECT r = FootIconRect(i); if (PtInRect(&r, p)) return 7000 + i; }   // 4.18.0: settings gear + UI toggle, 4.26.0: launchpad
     if (!g_launch) for (int i = 0; i < 4; ++i) { RECT r = PowerRect(i); if (PtInRect(&r, p)) return 2000 + i; }
     return -1;
 }
@@ -4511,6 +4517,19 @@ static void DrawScreenGlyph(HDC dc, const RECT& r, COLORREF c, int mode) {
         SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(p);
     }
 }
+// 4.26.0: the launchpad glyph - a 3x3 grid of tiles, which is what a launchpad reads as at a glance.
+static void DrawGridGlyph(HDC dc, const RECT& r, COLORREF c) {
+    int w = r.right - r.left, h = r.bottom - r.top;
+    int m = imax(2, w / 9), gap = imax(2, w / 12);
+    int cell = imax(2, (imin(w, h) - 2 * m - 2 * gap) / 3);
+    HBRUSH b = CreateSolidBrush(c); HGDIOBJ o = SelectObject(dc, b);
+    SelectObject(dc, GetStockObject(NULL_PEN));
+    for (int yy = 0; yy < 3; ++yy) for (int xx = 0; xx < 3; ++xx) {
+        int x0 = r.left + m + xx * (cell + gap), y0 = r.top + m + yy * (cell + gap);
+        Rectangle(dc, x0, y0, x0 + cell, y0 + cell);
+    }
+    SelectObject(dc, o); DeleteObject(b);
+}
 // 4.19.0: the account picture in the Windows 7 menu header - a head over shoulders inside a round badge.
 static void DrawUserGlyph(HDC dc, const RECT& r, COLORREF ink, COLORREF badge, COLORREF edge) {
     int w = r.right - r.left, h = r.bottom - r.top;
@@ -4588,6 +4607,7 @@ static void HideMenu() {
     FreePreview();
 }
 static void OpenMenu(bool launcher) {
+    if (g_lpWnd && IsWindowVisible(g_lpWnd)) HideLaunchpad();     // 4.26.0: the launchpad and the menu never stack
     g_launch = launcher;
     g_query.clear(); g_resSel = g_resTop = 0; g_hotMenu = -1; g_idleTop = 0; g_metroTop = 0; BuildIdleRows();
     if (g_edit) SetWindowTextW(g_edit, L"");
@@ -4641,6 +4661,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     else if (n == L"dark") { SetWindowsAppMode(false); RefreshTheme(); }
     else if (n == L"light") { SetWindowsAppMode(true); RefreshTheme(); }
     else if (n == L"qs") ShowQuickSettings();
+    else if (n == L"launchpad" || n == L"lp" || n == L"apps") ToggleLaunchpad();   // 4.26.0
     else if (n == L"desk") { int d = _wtoi(a.c_str()) - 1; if (g_vdCount > 1 && d >= 0 && d < g_vdCount) VdSwitch(d); }
     else if (n == L"desktop") ToggleDesktop();
     else if (n == L"settings") ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL);
@@ -4993,8 +5014,9 @@ enum {
     T_J_TITLE, T_J_FREQ, T_J_RECENT, T_J_OPEN, T_J_RUNAS, T_J_SELECT, T_J_CLEAR,
     T_G_MENUSIZE, T_G_MENUSIZE_H,
     T_G_UIMODE, T_G_UIMODE_H,
+    T_LP_NAME, T_LP_SEARCH, T_LP_EMPTY, T_LP_HINT,      // 4.26.0: the launchpad
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
-    T_N = T_HK_BASE + 36
+    T_N = T_HK_BASE + 37
 };
 struct TrStr { const wchar_t* en; const wchar_t* zh; };
 static const TrStr TR_TABLE[T_N] = {
@@ -5088,7 +5110,11 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_G_MENUSIZE      */ { L"Start menu size", L"\u5f00\u59cb\u83dc\u5355\u5927\u5c0f" },
     /* T_G_MENUSIZE_H    */ { L"drag its bottom-right corner", L"\u62d6\u52a8\u53f3\u4e0b\u89d2\u5373\u53ef\u8c03\u6574" },
     /* T_G_UIMODE        */ { L"Start menu layout", L"\u5f00\u59cb\u83dc\u5355\u5e03\u5c40" },
-    /* T_G_UIMODE_H      */ { L"Win+Shift+B cycles the three", L"Win+Shift+B \u5faa\u73af\u5207\u6362" },
+    /* T_G_UIMODE_H      */ { L"Win+Shift+U cycles the three", L"Win+Shift+U \u5faa\u73af\u5207\u6362" },
+    /* T_LP_NAME         */ { L"Launchpad", L"\u542f\u52a8\u53f0" },
+    /* T_LP_SEARCH       */ { L"Search apps", L"\u641c\u7d22\u5e94\u7528" },
+    /* T_LP_EMPTY        */ { L"No app matches that", L"\u6ca1\u6709\u5339\u914d\u7684\u5e94\u7528" },
+    /* T_LP_HINT         */ { L"Type to filter   \u00b7   arrows to move   \u00b7   Enter to open   \u00b7   Esc to close", L"\u8f93\u5165\u5373\u7b5b\u9009   \u00b7   \u65b9\u5411\u952e\u79fb\u52a8   \u00b7   Enter \u6253\u5f00   \u00b7   Esc \u5173\u95ed" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -5126,6 +5152,7 @@ static const TrStr TR_TABLE[T_N] = {
     { L"More opaque (this window)", L"\u63d0\u9ad8\u900f\u660e\u5ea6\uff08\u5f53\u524d\u7a97\u53e3\uff09" },
     { L"Less opaque (this window)", L"\u964d\u4f4e\u900f\u660e\u5ea6\uff08\u5f53\u524d\u7a97\u53e3\uff09" },
     { L"Show or hide the dock", L"\u663e\u793a/\u9690\u85cf\u96c6\u5408\u680f" },
+    { L"Launchpad (all apps)", L"\u542f\u52a8\u53f0\uff08\u5168\u90e8\u5e94\u7528\uff09" },
 };
 static int g_lang = 0;                                        // 0 = English, 1 = Chinese (simplified)
 static const int LANG_COUNT = 2;
@@ -5153,7 +5180,7 @@ enum {
     HK_OPACITY_UP, HK_OPACITY_DOWN, HK_RUN, HK_SHOWDESKTOP, HK_MINIMIZE_ALL, HK_RESTORE_ALL,
     HK_NOTIFS, HK_WIN_SETTINGS, HK_POWERUSER, HK_DISPLAYSWITCH, HK_LAUNCHER_S, HK_LAUNCHER_Q,
     HK_SCREENCLIP, HK_SYSPROPS, HK_SNAP_TOP, HK_SNAP_BOTTOM, HK_SNAP_LEFT, HK_SNAP_RIGHT,
-    HK_AERO, HK_METRO, HK_NOTES, HK_AOT, HK_WIN_OP_UP, HK_WIN_OP_DOWN, HK_DOCK,
+    HK_AERO, HK_METRO, HK_NOTES, HK_AOT, HK_WIN_OP_UP, HK_WIN_OP_DOWN, HK_DOCK, HK_LAUNCHPAD,
     HK_N
 };
 static const int HK_SHIFT = 1, HK_CTRL = 2;
@@ -5190,12 +5217,13 @@ static const HKDef HK_TABLE[HK_N] = {
     { L"HkSnapLeft",      VK_LEFT,    0        },
     { L"HkSnapRight",     VK_RIGHT,   0        },
     { L"HkAero",          'A',        HK_SHIFT },
-    { L"HkMetro",         'B',        HK_SHIFT },   // B for a Bigger UI; M is taken by "restore all"
+    { L"HkMetro",         'U',        HK_SHIFT },   // 4.26.0: U for the UI layout - B belongs to the launchpad now
     { L"HkNotes",         'G',        HK_SHIFT },   // 4.20.0: G for a note - S is the launcher / screen clip
     { L"HkAot",           'T',        HK_CTRL  },   // 4.20.0: Win+Ctrl+T pins the foreground window on top
     { L"HkWinOpacityUp",  VK_PRIOR,   HK_CTRL  },   // 4.20.0: Win+Ctrl+PgUp / PgDn fade the foreground window
     { L"HkWinOpacityDown",VK_NEXT,    HK_CTRL  },
     { L"HkDock",          'D',        HK_SHIFT },   // 4.22.0: Win+Shift+D shows / hides the dock
+    { L"HkLaunchpad",     'B',        HK_SHIFT },   // 4.26.0: Win+Shift+B - the app grid, the way a Mac opens it
 };
 static DWORD g_hk[HK_N];              // (mods << 16) | vk; HK_UNSET = the default in the table, 0 = off
 static int g_hkCapture = -1;          // row the settings window is waiting for a key to bind (-1 = not capturing)
@@ -5285,7 +5313,9 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false) {
         return;
     }
     if (!ctrl && vk >= '1' && vk <= '9') { RefreshTasks(); ActivateBtn((int)(vk - '1')); InvalidateBar(); return; }   // Win+1..9 the taskbar buttons (fixed)
-    switch (HKMatch(vk, shift, ctrl)) {                                                               // everything else is a rebindable row
+    int hkRow = HKMatch(vk, shift, ctrl);
+    if (hkRow != HK_LAUNCHPAD && g_lpWnd && IsWindowVisible(g_lpWnd)) HideLaunchpad();   // 4.26.0: another shortcut acts on something else - the grid goes away
+    switch (hkRow) {                                                                                   // everything else is a rebindable row
     case HK_FILEMANAGER:    LaunchFileManager(L""); break;
     case HK_EXPLORER:       LaunchExplorerWindow(); break;
     case HK_CLIPBOARD:
@@ -5305,6 +5335,7 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false) {
     case HK_WIN_OP_UP:      WinFxStep(+20); break;     // 4.20.0: fade the foreground window
     case HK_WIN_OP_DOWN:    WinFxStep(-20); break;
     case HK_DOCK:           ToggleDock(); break;       // 4.22.0: the second dock
+    case HK_LAUNCHPAD:      ToggleLaunchpad(); break;  // 4.26.0: the full-screen app grid
     case HK_SCHEME_NEXT:    NextBarScheme(1); break;
     case HK_SCHEME_PREV:    NextBarScheme(-1); break;
     case HK_OPACITY_UP:     SetBarOpacity(g_barOpacity + 10, true); break;
@@ -7933,7 +7964,7 @@ static HMENU BuildPersonalizeMenu() {
     AppendMenuW(am, MF_SEPARATOR, 0, nullptr);
     for (int i = 0; i < 5; ++i) AppendMenuW(am, MF_STRING | (g_aeroTint == i ? MF_CHECKED : 0), ID_AERO_TINT0 + i, g_aeroTints[i].name);
     AppendMenuW(p, MF_POPUP, (UINT_PTR)am, L"Aero Glass");
-    AppendMenuW(p, MF_STRING | (MetroOn() ? MF_CHECKED : 0), ID_METRO, L"Start menu layout\tWin+Shift+B");
+    AppendMenuW(p, MF_STRING | (MetroOn() ? MF_CHECKED : 0), ID_METRO, L"Start menu layout\tWin+Shift+U");
     return p;
 }
 
@@ -7997,7 +8028,7 @@ static void SetDeskGroup(HWND h, int m) {
 
 enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, ID_WP_SYSTEM = 31, ID_WP_CLEAR = 32,
        ID_GROUP0 = 50, ID_STACKS_CLOSE = 54, ID_STACKS_OPEN = 55, ID_REFRESH = 40, ID_PIN_APP = 41, ID_TASKMGR = 42, ID_FM = 43, ID_ARRANGE = 44, ID_RESTART = 45,
-       ID_WIDGETS = 76, ID_ABOUT = 98, ID_EXIT = 99, ID_SHELL_BASE = 1000 };
+       ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_ABOUT = 98, ID_EXIT = 99, ID_SHELL_BASE = 1000 };
 static const int g_slideOpts[5] = { 0, 1, 5, 15, 30 };
 
 static void DesktopMenu(HWND h, POINT pt) {
@@ -8033,6 +8064,7 @@ static void DesktopMenu(HWND h, POINT pt) {
         }
         AppendMenuW(m, MF_POPUP, (UINT_PTR)gm, L"Group icons into stacks");
     }
+    AppendMenuW(m, MF_STRING, ID_LAUNCHPAD, L"Launchpad\tWin+Shift+B");
     AppendMenuW(m, MF_STRING | (g_widgetsOn ? MF_CHECKED : 0), ID_WIDGETS, L"Widgets and applets...");
     {
         HMENU fm = CreatePopupMenu();                       // 4.20.0: the two window effects, for the active window
@@ -8090,6 +8122,7 @@ static void DesktopMenu(HWND h, POINT pt) {
     else if (id == ID_STACKS_CLOSE) SetAllStacks(h, true);
     else if (id == ID_STACKS_OPEN) SetAllStacks(h, false);
     else if (id == ID_WIDGETS) WidgetMenu(h, pt);
+    else if (id == ID_LAUNCHPAD) ShowLaunchpad();     // 4.26.0
     else if (id == ID_FX_AOT) ToggleAOT();
     else if (id == ID_FX_OP_UP) WinFxStep(+20);
     else if (id == ID_FX_OP_DOWN) WinFxStep(-20);
@@ -10342,6 +10375,7 @@ static void BarContextMenu(HWND h) {
     AppendMenuW(pm, MF_POPUP, (UINT_PTR)BuildHotCornerMenu(), L"Hot corners");
     AppendMenuW(pm, MF_POPUP, (UINT_PTR)BuildSecMenu(), L"Other monitors");
     AppendMenuW(pm, MF_POPUP, (UINT_PTR)BuildPersonalizeMenu(), L"Personalize (Windows themes, colors)");
+    AppendMenuW(pm, MF_STRING, 249, L"Launchpad\tWin+Shift+B");   // 4.26.0: every app at once
 
     std::wstring fmExe = FindFModExe();
     AppendMenuW(fm, MF_STRING | (g_fmMode == 0 ? MF_CHECKED : 0), 10, (L"FModModern" + std::wstring(fmExe.empty() ? L" (not found)" : L"")).c_str());
@@ -10379,6 +10413,7 @@ static void BarContextMenu(HWND h) {
     g_barModal = false;
     if (c == 1) ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOW);
     else if (c == 2) ToggleDesktop();
+    else if (c == 249) ShowLaunchpad();                          // 4.26.0: the launchpad
     else if (c == 53) ShowSettings();
     else if (c == 54) ToggleNotifCenter();
     else if (c == 55) UpdateOpenPage();
@@ -10739,7 +10774,7 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawTextC(g, L"Win+T", C_MUTED, RectF((REAL)(LkW() - 90), (REAL)LkBotY(), 72.f, (REAL)LK_BOT_H), 9.f, false, StringAlignmentFar);
                 LookSwitchRow(g, LkBotY() + LK_BOT_H, g_barThemeOn, g_lookHot == 22, L"Use the chosen taskbar color", L"Win+Shift+C");
                 DrawTextC(g, L"Win+PgUp / PgDn opacity    Win+Y next color", C_MUTED, RectF(20.f, (REAL)(LkBotY() + 3 * LK_BOT_H + 4), (REAL)(LkW() - 40), 18.f), 8.f);
-                DrawTextC(g, L"Win+Shift+C colors on / off   Win+Shift+L light / dark   Win+Shift+A aero   Win+Shift+B metro", C_MUTED, RectF(20.f, (REAL)(LkBotY() + 3 * LK_BOT_H + 20), (REAL)(LkW() - 40), 18.f), 8.f);
+                DrawTextC(g, L"Win+Shift+C colors on / off   Win+Shift+L light / dark   Win+Shift+A aero   Win+Shift+U layout   Win+Shift+B launchpad", C_MUTED, RectF(20.f, (REAL)(LkBotY() + 3 * LK_BOT_H + 20), (REAL)(LkW() - 40), 18.f), 8.f);
             } else {
                 // a small sample of the start menu in the chosen colours (opacity approximated against this panel)
                 BarCols mc = GetMenuCols(); int op = MenuOpacityPct();
@@ -10775,7 +10810,7 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int uy = LkMetroY();
                 if (g_lookHot == 25) FillRectC(g, C_HOVER, 12, uy, LkW() - 24, LK_BOT_H);
                 DrawTextC(g, L"Start menu layout", C_TEXT, RectF(64.f, (REAL)uy, (REAL)imax(40, LookUIPillX(0) - 72), (REAL)LK_BOT_H), 10.f);
-                DrawTextC(g, L"Win+Shift+B cycles", C_MUTED, RectF(64.f, (REAL)(uy + 17), (REAL)imax(40, LookUIPillX(0) - 72), 16.f), 8.f);
+                DrawTextC(g, L"Win+Shift+U cycles", C_MUTED, RectF(64.f, (REAL)(uy + 17), (REAL)imax(40, LookUIPillX(0) - 72), 16.f), 8.f);
                 static const wchar_t* uiNames[3] = { L"Classic", L"Metro", L"Win7" };
                 for (int i = 0; i < 3; ++i) {
                     int px = LookUIPillX(i), pw = LkUIPillW();
@@ -12527,6 +12562,351 @@ static LRESULT CALLBACK NotifPanelProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         (void)g_notifSaveHot;
         BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        EndPaint(h, &ps); return 0; }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+// ------------------------------------------------------------------ launchpad (4.26.0)
+// A full-screen grid of every app in the start-menu index, the way a Mac opens one: Win+Shift+B, the grid
+// icon in the menu footer, the desktop menu, or ":launchpad" in the launcher. The backdrop is the desktop
+// itself, captured and blurred once when it opens, so the grid reads as a layer over the desktop rather
+// than as another panel. Like every other surface here the layout is derived from the window size, so it
+// fills whatever screen it opens on and survives a resolution change without a hardcoded coordinate.
+static const wchar_t* CLS_LP = L"StarDesktopLaunchpad";
+static int  g_lpHot = -1;                 // cell under the cursor on the current page (-1 = none)
+static int  g_lpSel = -1;                 // cell the keyboard is on
+static int  g_lpPage = 0;
+static std::wstring g_lpQuery;
+static std::vector<int> g_lpIdx;          // the apps on show, in grid order
+static Bitmap* g_lpBack = nullptr;        // the blurred desktop behind the grid
+static bool g_lpAnim = false;
+static ULONGLONG g_lpAnimT0 = 0, g_lpHiddenAt = 0;
+
+struct LpGeo { int w, h, pad, cols, rows, per, cellW, cellH, icon, gridTop, gridH; RECT search; };
+static LpGeo LpCalc(int w, int h) {
+    LpGeo g = {};
+    g.w = w; g.h = h;
+    g.pad = imax(Sc(20), imin(w / 14, Sc(72)));
+    g.search = { g.pad, g.pad, w - g.pad, g.pad + Sc(50) };
+    g.gridTop = g.search.bottom + Sc(22);
+    g.gridH = imax(Sc(96), h - g.gridTop - Sc(40));                 // the last 40 px belong to the page dots
+    g.cols = imax(3, imin(8, (w - 2 * g.pad) / imax(1, Sc(170))));   // a cell is never narrower than ~170 px
+    g.rows = imax(2, imin(5, g.gridH / imax(1, Sc(170))));
+    g.per = g.cols * g.rows;
+    g.cellW = imax(1, (w - 2 * g.pad) / g.cols);
+    g.cellH = imax(1, g.gridH / g.rows);
+    g.icon = imin(Sc(112), imin(g.cellW - Sc(24), g.cellH - Sc(52)));
+    if (g.icon < Sc(24)) g.icon = Sc(24);
+    return g;
+}
+static LpGeo LpGeoNow() {
+    RECT r = { 0, 0, 1280, 800 };
+    if (g_lpWnd) GetClientRect(g_lpWnd, &r);
+    return LpCalc(r.right, r.bottom);
+}
+static int LpPages(const LpGeo& g) { int n = (int)g_lpIdx.size(); return imax(1, (n + g.per - 1) / g.per); }
+static RECT LpCellRect(const LpGeo& g, int slot) {                  // slot 0..per-1, on the current page
+    int c = slot % g.cols, r = slot / g.cols;
+    RECT q = { g.pad + c * g.cellW, g.gridTop + r * g.cellH,
+               g.pad + (c + 1) * g.cellW, g.gridTop + (r + 1) * g.cellH };
+    return q;
+}
+static int LpSlotToIdx(const LpGeo& g, int slot) {                  // slot on this page -> index into g_lpIdx
+    int i = g_lpPage * g.per + slot;
+    return (i >= 0 && i < (int)g_lpIdx.size()) ? i : -1;
+}
+static int LpHit(int x, int y) {                                    // cell slot on this page, or -1
+    LpGeo g = LpGeoNow();
+    if (x < g.pad || y < g.gridTop || y >= g.gridTop + g.gridH) return -1;
+    int c = (x - g.pad) / imax(1, g.cellW), r = (y - g.gridTop) / imax(1, g.cellH);
+    if (c < 0 || c >= g.cols || r < 0 || r >= g.rows) return -1;
+    int slot = r * g.cols + c;
+    return LpSlotToIdx(g, slot) >= 0 ? slot : -1;
+}
+// alphabetical, the way a launchpad reads; the start menu keeps its own usage order
+static void LpFilter() {
+    std::wstring q = Lower(g_lpQuery);
+    std::vector<int> v;
+    for (int i = 0; i < (int)g_apps.size(); ++i) {
+        if (!q.empty() && Lower(g_apps[i].label).find(q) == std::wstring::npos) continue;
+        v.push_back(i);
+    }
+    std::stable_sort(v.begin(), v.end(), [](int a, int b) { return Lower(g_apps[a].label) < Lower(g_apps[b].label); });
+    g_lpIdx.swap(v);
+}
+static bool LpRunning(const Entry& e) {                             // the same dot the dock draws
+    std::wstring f = Lower(FileNameOf(e.kind == 0 ? e.path : e.target));
+    if (f.empty()) return false;
+    for (auto& r : g_runExes) if (FileNameOf(r) == f) return true;
+    return false;
+}
+static void LpRefresh() {                                           // the query changed
+    LpFilter();
+    g_lpPage = 0; g_lpSel = g_lpIdx.empty() ? -1 : 0; g_lpHot = -1;
+    if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
+}
+static void LpTurn(int d) {                                         // another page
+    LpGeo g = LpGeoNow();
+    int pg = LpPages(g), np = imin(pg - 1, imax(0, g_lpPage + d));
+    if (np == g_lpPage) return;
+    g_lpPage = np; g_lpSel = -1; g_lpHot = -1;
+    if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
+}
+static void LpLaunch(int idx) {
+    if (idx < 0 || idx >= (int)g_lpIdx.size()) return;
+    Entry e = g_apps[g_lpIdx[idx]];                                 // copy: hiding may rebuild the list
+    HideLaunchpad();
+    BumpAppUsage(AppKey(e));
+    RunEntry(e);
+}
+// ---- the blurred backdrop: the desktop at 1/14 scale and back up, which is a box blur for two draws
+static void LpFreeBack() { delete g_lpBack; g_lpBack = nullptr; }
+static void LpCapture(int w, int h, int sx, int sy) {   // the screen rectangle the launchpad will cover
+    LpFreeBack();
+    if (w < 32 || h < 32) return;
+    Bitmap shot(w, h, PixelFormat32bppRGB);
+    if (shot.GetLastStatus() != Ok) return;
+    {
+        Graphics g(&shot);
+        HDC dc = g.GetHDC();
+        HDC sdc = GetDC(nullptr);
+        if (dc && sdc) BitBlt(dc, 0, 0, w, h, sdc, sx, sy, SRCCOPY);
+        if (sdc) ReleaseDC(nullptr, sdc);
+        g.ReleaseHDC(dc);
+    }
+    int sw = imax(2, w / 14), sh = imax(2, h / 14);
+    Bitmap tiny(sw, sh, PixelFormat32bppRGB);       // 'small' is a Windows macro (rpcndr.h): never name a variable that
+    {
+        Graphics g(&tiny);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        g.DrawImage(&shot, 0, 0, sw, sh);
+    }
+    Bitmap* out = new Bitmap(w, h, PixelFormat32bppRGB);
+    {
+        Graphics g(out);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        g.DrawImage(&tiny, 0, 0, w, h);
+    }
+    if (out->GetLastStatus() != Ok) { delete out; return; }
+    g_lpBack = out;
+}
+// ---- paint: one pass of GDI+ (backdrop, field, tiles, labels, dots), then the icons with GDI on top
+static void LpPaint(HDC dc, int w, int h) {
+    if (w < 8 || h < 8) return;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
+    if (!mem || !bmp) { if (bmp) DeleteObject(bmp); if (mem) DeleteDC(mem); return; }
+    HGDIOBJ old = SelectObject(mem, bmp);
+    LpGeo geo = LpCalc(w, h);
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        if (g_lpBack && g_lpBack->GetWidth() > 0) g.DrawImage(g_lpBack, 0, 0, w, h);
+        else {
+            LinearGradientBrush br(Point(0, 0), Point(0, h), ToColor(RGB(0x22, 0x35, 0x44)), ToColor(RGB(0x07, 0x0C, 0x12)));
+            g.FillRectangle(&br, 0, 0, w, h);
+        }
+        {   // the tint: the blur alone leaves a light desktop too bright for white labels
+            SolidBrush tint(Color(202, 10, 14, 22)); g.FillRectangle(&tint, 0, 0, w, h);
+            LinearGradientBrush shade(Point(0, 0), Point(0, h), Color(70, 0, 0, 0), Color(150, 0, 0, 0));
+            g.FillRectangle(&shade, 0, 0, w, h);
+        }
+        {   // the search field
+            GraphicsPath p;
+            RoundRectPath(p, (REAL)geo.search.left, (REAL)geo.search.top,
+                          (REAL)(geo.search.right - geo.search.left), (REAL)(geo.search.bottom - geo.search.top), (REAL)Sc(12));
+            SolidBrush fill(Color(66, 255, 255, 255)); g.FillPath(&fill, &p);
+            Pen edge(Color(54, 255, 255, 255), 1.f); g.DrawPath(&edge, &p);
+        }
+        {   // magnifier
+            int cy = (geo.search.top + geo.search.bottom) / 2, cx = geo.search.left + Sc(26), rr = Sc(7);
+            Pen p(Color(190, 255, 255, 255), 2.f);
+            g.DrawEllipse(&p, cx - rr, cy - rr, rr * 2, rr * 2);
+            g.DrawLine(&p, cx + rr - 1, cy + rr - 1, cx + rr + 5, cy + rr + 5);
+        }
+        DrawTextC(g, g_lpQuery.empty() ? Tr(T_LP_SEARCH) : g_lpQuery,
+                  g_lpQuery.empty() ? RGB(0x9A, 0xA4, 0xB2) : RGB(255, 255, 255),
+                  RectF((REAL)(geo.search.left + Sc(46)), (REAL)geo.search.top,
+                        (REAL)(geo.search.right - geo.search.left) - Sc(62), (REAL)(geo.search.bottom - geo.search.top)), 15.f);
+        DrawTextC(g, Tr(T_LP_NAME), RGB(235, 240, 246),
+                  RectF((REAL)(geo.search.right - Sc(240)), (REAL)geo.search.top, (REAL)Sc(224), (REAL)(geo.search.bottom - geo.search.top)),
+                  10.f, true, StringAlignmentFar);
+        int n = (int)g_lpIdx.size();
+        if (n == 0) {
+            DrawTextC(g, Tr(T_LP_EMPTY), RGB(210, 216, 226),
+                      RectF(0, (REAL)geo.gridTop, (REAL)w, (REAL)geo.gridH), 16.f, false, StringAlignmentCenter);
+        }
+        for (int s = 0; s < geo.per; ++s) {
+            int idx = LpSlotToIdx(geo, s);
+            if (idx < 0 || g_lpIdx[idx] >= (int)g_apps.size()) break;    // the index was rebuilt under us
+            RECT q = LpCellRect(geo, s);
+            bool hot = (s == g_lpHot), sel = (s == g_lpSel);
+            if (hot || sel) {
+                GraphicsPath p;
+                RoundRectPath(p, (REAL)q.left + 6, (REAL)q.top + 4,
+                              (REAL)(q.right - q.left) - 12, (REAL)(q.bottom - q.top) - 8, (REAL)Sc(14));
+                SolidBrush fill(Color(sel ? 48 : 26, 255, 255, 255));
+                g.FillPath(&fill, &p);
+                if (sel) { Pen pen(ToColor(C_ACCENT, 200), 2.f); g.DrawPath(&pen, &p); }
+            }
+            const Entry& e = g_apps[g_lpIdx[idx]];
+            int ic = geo.icon, ix = q.left + (q.right - q.left - ic) / 2;
+            int labelH = Sc(38);                 // two lines of a wrapped label
+            int iy = q.top + imax(Sc(4), (q.bottom - q.top - ic - labelH) / 2);
+            if (!e.icon) {                                   // no icon: the first letter on a rounded tile
+                GraphicsPath p;
+                RoundRectPath(p, (REAL)ix, (REAL)iy, (REAL)ic, (REAL)ic, (REAL)Sc(10));
+                SolidBrush fill(Color(70, 255, 255, 255)); g.FillPath(&fill, &p);
+                std::wstring one = e.label.empty() ? std::wstring(L"?") : e.label.substr(0, 1);
+                DrawTextC(g, one, RGB(255, 255, 255), RectF((REAL)ix, (REAL)iy, (REAL)ic, (REAL)ic), (float)ic * 0.38f, true, StringAlignmentCenter);
+            }
+            DrawTextC(g, e.label, RGB(255, 255, 255),
+                      RectF((REAL)q.left + 6, (REAL)(iy + ic + 6), (REAL)(q.right - q.left) - 12, (REAL)labelH),
+                      11.f, false, StringAlignmentCenter, true);
+            if (LpRunning(e)) {
+                SolidBrush b(ToColor(C_ACCENT));
+                g.FillEllipse(&b, (REAL)((q.left + q.right) / 2 - Sc(2)), (REAL)(iy + ic + labelH + 1), (REAL)Sc(4), (REAL)Sc(4));
+            }
+        }
+        int pg = LpPages(geo);
+        if (pg > 1) {
+            int dot = Sc(7), gap = Sc(15), cy = h - Sc(22), x0 = (w - (pg - 1) * gap) / 2 - dot / 2;
+            for (int i = 0; i < pg; ++i) {
+                SolidBrush b(i == g_lpPage ? ToColor(C_ACCENT) : Color(96, 255, 255, 255));
+                g.FillEllipse(&b, (REAL)(x0 + i * gap), (REAL)(cy - dot / 2), (REAL)dot, (REAL)dot);
+            }
+        }
+        DrawTextC(g, Tr(T_LP_HINT), RGB(0xC8, 0xCE, 0xD8),
+                  RectF((REAL)geo.pad, (REAL)(h - Sc(30)), (REAL)(w - 2 * geo.pad), (REAL)Sc(20)), 8.5f);
+    }
+    {   // icons, after the GDI+ pass so nothing is painted over them
+        for (int s = 0; s < geo.per; ++s) {
+            int idx = LpSlotToIdx(geo, s);
+            if (idx < 0 || g_lpIdx[idx] >= (int)g_apps.size()) break;
+            const Entry& e = g_apps[g_lpIdx[idx]];
+            if (!e.icon) continue;
+            RECT q = LpCellRect(geo, s);
+            int ic = geo.icon, ix = q.left + (q.right - q.left - ic) / 2;
+            int labelH = Sc(38);                 // two lines of a wrapped label
+            int iy = q.top + imax(Sc(4), (q.bottom - q.top - ic - labelH) / 2);
+            DrawIconEx(mem, ix, iy, e.icon, ic, ic, 0, nullptr, DI_NORMAL);
+        }
+    }
+    BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+}
+static void ShowLaunchpad() {
+    if (!g_lpWnd) return;
+    if (IsWindowVisible(g_lpWnd)) return;
+    if (GetTickCount64() - g_lpHiddenAt < 250) return;               // the click that just closed it
+    HideMenu();
+    HideQuickSettings();
+    if (g_notifWnd && IsWindowVisible(g_notifWnd)) { ShowWindow(g_notifWnd, SW_HIDE); g_notifHiddenAt = GetTickCount64(); }
+    RefreshTasks();                                                 // current running dots
+    g_lpQuery.clear(); g_lpPage = 0; g_lpHot = -1;
+    LpFilter();
+    g_lpSel = g_lpIdx.empty() ? -1 : 0;
+    POINT cp; GetCursorPos(&cp);
+    int mon = MonAt(cp);
+    RECT wa = MonWork(mon);
+    int w = wa.right - wa.left, h = wa.bottom - wa.top;
+    LpCapture(w, h, wa.left, wa.top);                               // before the window covers it
+    g_lpAnim = true; g_lpAnimT0 = GetTickCount64();                 // up before the show: a stray deactivate must not close it
+    SetLayeredWindowAttributes(g_lpWnd, 0, 0, LWA_ALPHA);           // transparent until the first fade step
+    SetWindowPos(g_lpWnd, HWND_TOPMOST, wa.left, wa.top, w, h, SWP_SHOWWINDOW);
+    ForceForeground(g_lpWnd);
+    SetTimer(g_lpWnd, 1, 15, nullptr);
+    InvalidateRect(g_lpWnd, nullptr, FALSE);
+}
+static void HideLaunchpad() {
+    if (!g_lpWnd) return;
+    if (IsWindowVisible(g_lpWnd)) { ShowWindow(g_lpWnd, SW_HIDE); g_lpHiddenAt = GetTickCount64(); }
+    KillTimer(g_lpWnd, 1);
+    g_lpAnim = false; g_lpHot = -1; g_lpSel = -1;
+    LpFreeBack();                                                   // the blurred shot is worth nothing once closed
+}
+static void ToggleLaunchpad() {
+    if (g_lpWnd && IsWindowVisible(g_lpWnd)) HideLaunchpad();
+    else ShowLaunchpad();
+}
+static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_MOUSEACTIVATE: return MA_ACTIVATE;
+    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_lpAnim) HideLaunchpad(); return 0;
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
+                         SetCursor(LoadCursorW(nullptr, LpHit(p.x, p.y) >= 0 ? IDC_HAND : IDC_ARROW)); return TRUE; }
+    case WM_MOUSEMOVE: {
+        int hit = LpHit((short)LOWORD(l), (short)HIWORD(l));
+        if (hit != g_lpHot) { g_lpHot = hit; if (hit >= 0) g_lpSel = hit; InvalidateRect(h, nullptr, FALSE); }
+        return 0; }
+    case WM_LBUTTONDOWN: {
+        int x = (short)LOWORD(l), y = (short)HIWORD(l);
+        LpGeo g = LpGeoNow();
+        POINT p = { x, y };
+        if (PtInRect(&g.search, p)) return 0;                       // the field is where you type, not a button
+        int hit = LpHit(x, y);
+        if (hit >= 0) LpLaunch(g_lpPage * g.per + hit);
+        else HideLaunchpad();                                       // a click on the backdrop closes it, like the real one
+        return 0; }
+    case WM_MOUSEWHEEL: {
+        int d = GET_WHEEL_DELTA_WPARAM(w);
+        if (d) LpTurn(d > 0 ? -1 : 1);
+        return 0; }
+    case WM_CHAR: {
+        wchar_t c = (wchar_t)w;
+        if (c >= 32 && c != 127) { g_lpQuery.push_back(c); LpRefresh(); }
+        return 0; }
+    case WM_KEYDOWN: {
+        if (w == VK_ESCAPE) { HideLaunchpad(); return 0; }
+        if (w == VK_BACK) { if (!g_lpQuery.empty()) { g_lpQuery.pop_back(); LpRefresh(); } return 0; }
+        LpGeo g = LpGeoNow();
+        if (w == VK_RETURN) {                            // Space types a space: this is a search field, not a button
+            if (g_lpSel < 0 && !g_lpIdx.empty()) g_lpSel = 0;
+            if (g_lpSel >= 0) LpLaunch(g_lpPage * g.per + g_lpSel);
+            return 0;
+        }
+        if (w == VK_NEXT || w == VK_TAB) { LpTurn(1); return 0; }
+        if (w == VK_PRIOR) { LpTurn(-1); return 0; }
+        if (w == VK_HOME) { g_lpSel = g_lpIdx.empty() ? -1 : 0; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_END) { int n = (int)g_lpIdx.size(); int left = n - g_lpPage * g.per; g_lpSel = left > 0 ? imin(left, g.per) - 1 : -1; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w != VK_LEFT && w != VK_RIGHT && w != VK_UP && w != VK_DOWN) return 0;
+        int n = (int)g_lpIdx.size();
+        if (n <= 0) return 0;
+        if (g_lpSel < 0) g_lpSel = 0;
+        int col = g_lpSel % g.cols, row = g_lpSel / g.cols;
+        if (w == VK_LEFT) {
+            if (col > 0) --g_lpSel;
+            else if (g_lpPage > 0) { g_lpPage--; g_lpSel = row * g.cols + g.cols - 1; }
+        } else if (w == VK_RIGHT) {
+            if (col < g.cols - 1 && g_lpPage * g.per + g_lpSel + 1 < n) ++g_lpSel;
+            else if (g_lpPage + 1 < LpPages(g)) { g_lpPage++; g_lpSel = row * g.cols; }
+        } else if (w == VK_UP) {
+            if (row > 0) g_lpSel -= g.cols;
+        } else if (row < g.rows - 1 && g_lpPage * g.per + g_lpSel + g.cols < n) {
+            g_lpSel += g.cols;
+        }
+        int maxSlot = imin(g.per, n - g_lpPage * g.per) - 1;         // never leave the cursor on an empty cell
+        if (maxSlot < 0) maxSlot = 0;
+        g_lpSel = imin(maxSlot, imax(0, g_lpSel));
+        g_lpHot = g_lpSel;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0; }
+    case WM_TIMER:
+        if (w == 1) {                                                // the fade in
+            ULONGLONG dt = GetTickCount64() - g_lpAnimT0;
+            if (dt > 170) dt = 170;
+            SetLayeredWindowAttributes(h, 0, (BYTE)(238 * dt / 170), LWA_ALPHA);
+            if (dt >= 170) { KillTimer(h, 1); g_lpAnim = false; }
+        }
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
+        LpPaint(dc, r.right, r.bottom);
         EndPaint(h, &ps); return 0; }
     }
     return DefWindowProcW(h, m, w, l);
@@ -14938,7 +15318,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                   g.DrawEllipse(&p, cx - 6, cy - 6, 11, 11); g.DrawLine(&p, cx + 3, cy + 4, cx + 8, cy + 9); }
                 // footer
                 FillRectC(g, C_BG, 0, H - MenuFootH(), W, MenuFootH());
-                for (int i = 0; i < 2; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }
+                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }
                 for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); FillRectC(g, 2000 + i == g_hotMenu ? (i >= 2 ? RGB(0x7F,0x1D,0x1D) : C_HOVER) : C_CONTROL, q.left, q.top, q.right - q.left, q.bottom - q.top); }
             }
             // pass 2: icons (GDI)
@@ -14963,6 +15343,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
                 { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? C_TEXT : C_MUTED, C_BG); }
                 { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, 7001 == g_hotMenu ? C_ACCENT : C_ACCENT, 2); }   // the Win7 layout is active: the glyph shows two columns
+                { RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? C_ACCENT : C_MUTED); }
                 { RECT u = Win7UserRect(); DrawUserGlyph(mem, u, C_MUTED, C_CONTROL, C_BORDER); }
             }
             {   // pass 3: text
@@ -15029,7 +15410,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 // footer (power buttons)
                 FillRectC(g, C_BG, 0, H - MenuFootH(), W, MenuFootH());
                 // 4.20.0: no accent block here - it used to be painted on top of the first power button
-                for (int i = 0; i < 2; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }   // 4.18.0 footer icons
+                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }   // 4.18.0 footer icons
             }
             // pass 2: tile icons (GDI)
             {
@@ -15046,6 +15427,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!g_launch) {                                 // 4.18.0: footer glyphs (light on the dark Metro strip)
                 RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? RGB(255, 255, 255) : RGB(0xC9, 0xE4, 0xF0), C_BG);
                 RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, RGB(0xC9, 0xE4, 0xF0), 1);
+                RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? RGB(255, 255, 255) : RGB(0xC9, 0xE4, 0xF0));
             }
             {   // pass 3: tile labels + header / footer text
                 Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
@@ -15092,7 +15474,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
               g.DrawEllipse(&p, cx - 6, cy - 6, 11, 11); g.DrawLine(&p, cx + 3, cy + 4, cx + 8, cy + 9); }
             if (g_launch) FillRectC(g, C_BG, 0, r.bottom - LAUNCH_STATUS_H, r.right, LAUNCH_STATUS_H);
             else { FillRectC(g, C_BG, 0, r.bottom - MenuFootH(), r.right, MenuFootH()); FillRectC(g, C_ACCENT, 12, 10, 30, 28); }
-            if (!g_launch) for (int i = 0; i < 2; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }   // 4.18.0 footer icons
+            if (!g_launch) for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }   // 4.18.0 footer icons
             if (PreviewOn()) PaintPreviewBg(g);
             if (showRes) {
                 for (int s = 0; s < vis; ++s) {
@@ -15140,6 +15522,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? C_TEXT : C_MUTED, C_BG);
                 RECT gt = FootIconRect(1);
                 DrawScreenGlyph(mem, gt, 7001 == g_hotMenu ? C_ACCENT : C_MUTED, 0);
+                RECT gl = FootIconRect(2);
+                DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? C_ACCENT : C_MUTED);
             }
         }
         {   // pass 3: text
@@ -15265,6 +15649,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (i < 0) return 0;
         if (i >= 7000) {
             if (i == 7000) { HideMenu(); ShowSettings(); return 0; }        // gear = the settings window
+            if (i == 7002) { HideMenu(); ShowLaunchpad(); return 0; }       // 4.26.0: grid = every app at once
             // 4.21.0: the layout switch happens with the menu still open. The same window re-lays itself:
             // the size, the footer, the search field and the body all follow MenuWidth()/MenuHeight(), so
             // the click lands on a live menu instead of a closed one the user has to reopen.
@@ -15372,6 +15757,7 @@ MS_GUARDED_PROC(SnapProc)
 MS_GUARDED_PROC(SnapPvProc)
 MS_GUARDED_PROC(CalProc)
 MS_GUARDED_PROC(QsProc)
+MS_GUARDED_PROC(LpProc)
 MS_GUARDED_PROC(BarLookProc)
 MS_GUARDED_PROC(TipProc)
 MS_GUARDED_PROC(SecProc)
@@ -15631,6 +16017,18 @@ static bool STRenderQl(HWND h) {            // 4.25.0: Quick Look, including the
     __try { QlProcImpl(h, WM_PAINT, 0, 0); return true; }
     __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+static bool STRenderLaunch(HWND h) {        // 4.26.0: the launchpad grid
+    __try { LpProcImpl(h, WM_PAINT, 0, 0); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool STLpBitmap(HDC dc, int w, int h) {   // the same paint, into a bitmap, so a shot has pixels to save
+    __try { LpPaint(dc, w, h); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool STLpCapture(int w, int h) {         // 4.26.0: the blurred desktop really is captured and scaled
+    __try { LpCapture(w, h, 0, 0); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
 static void RunSelfTestRender() {
     STAdd(L""); STAdd(L"Visual render (Aero Glass + Metro tablet mode)");
     ULONG_PTR tok = 0; GdiplusStartupInput gi; GdiplusStartup(&tok, &gi, nullptr);
@@ -15806,9 +16204,50 @@ static void RunSelfTestRender() {
         STCheck(okq, L"render pass: Quick Look at a dragged size", okq ? L"" : L"crashed");
         if (okq) ++pass; else ++fail;
     }
+    // 4.26.0: the launchpad paints a full page of apps, then a search with no match.
+    // It is painted at this machine's real screen size and DPI, so the shot below is what the user sees.
+    {
+        WNDCLASSEXW lc = {}; lc.cbSize = sizeof(lc); lc.lpfnWndProc = LpProc; lc.hInstance = g_inst;
+        lc.hCursor = LoadCursorW(nullptr, IDC_ARROW); lc.lpszClassName = CLS_LP;
+        RegisterClassExW(&lc);
+        int oldDpi = g_dpiY;
+        { HDC sdc = GetDC(nullptr); if (sdc) { g_dpiY = GetDeviceCaps(sdc, LOGPIXELSY); ReleaseDC(nullptr, sdc); } }
+        int pw = GetSystemMetrics(SM_CXSCREEN), ph = GetSystemMetrics(SM_CYSCREEN) - 40;
+        if (pw < 800) pw = 1280;
+        if (ph < 600) ph = 760;
+        bool okl = false;
+        bool hadWnd = false;
+        HWND hl = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_LP, L"", WS_POPUP, 0, 0, pw, ph, nullptr, nullptr, g_inst, nullptr);
+        if (hl) {
+            hadWnd = true;
+            std::wstring sq = g_lpQuery; int sp = g_lpPage, ss = g_lpSel, sh = g_lpHot;
+            g_lpQuery.clear(); LpFilter(); g_lpPage = 0; g_lpSel = 0; g_lpHot = 3;
+            bool cap = STLpCapture(pw, ph);              // the desktop behind it, blurred - the way it really opens
+            okl = STRenderLaunch(hl);
+            wchar_t shot[MAX_PATH] = {};                 // ST_LP_SHOT=<file.png>: eyeball the grid, once
+            if (GetEnvironmentVariableW(L"ST_LP_SHOT", shot, MAX_PATH) > 0) {
+                HDC sdc = GetDC(nullptr), mdc = CreateCompatibleDC(sdc);
+                HBITMAP bmp = CreateCompatibleBitmap(sdc, pw, ph);
+                HGDIOBJ ob = SelectObject(mdc, bmp);
+                STLpBitmap(mdc, pw, ph);
+                SelectObject(mdc, ob);
+                { Bitmap gb(bmp, nullptr); SavePng(&gb, shot); }
+                DeleteObject(bmp); DeleteDC(mdc); ReleaseDC(nullptr, sdc);
+            }
+            g_lpQuery = L"zzzz no such app"; LpFilter(); g_lpSel = -1; g_lpHot = -1;
+            okl = STRenderLaunch(hl) && okl;             // the empty state paints too
+            g_lpQuery = sq; g_lpPage = sp; g_lpSel = ss; g_lpHot = sh; LpFilter();
+            DestroyWindow(hl);
+            LpFreeBack();
+            STCheck(cap, L"the launchpad blurs the desktop behind it", cap ? L"" : L"the capture failed");
+        }
+        g_dpiY = oldDpi;
+        STCheck(okl, L"render pass: the launchpad (a full page and a search with no match)",
+                okl ? L"" : (hadWnd ? L"crashed" : L"no window"));
+        if (okl) ++pass; else ++fail;
+    }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
-    g_metro = true; BuildWallCache(1920, 1080);
-    STCheck(g_wallCache && g_wallCache->GetWidth() == 1920 && g_wallCache->GetHeight() == 1080,
+    g_metro = true; BuildWallCache(1920, 1080);    STCheck(g_wallCache && g_wallCache->GetWidth() == 1920 && g_wallCache->GetHeight() == 1080,
             L"the Metro desktop wallpaper is built (teal gradient + bokeh)", L"");
     g_metro = false; FreeWallCache();
     if (hbar) DestroyWindow(hbar);
@@ -16794,6 +17233,41 @@ static int RunSelfTest() {
         } else RegSetMulti(L"CwSize", rSize);
     }
 
+    // ---- 4.26.0: the launchpad's grid, filtering and paging
+    STAdd(L"Launchpad (4.26.0)");
+    {
+        if (g_apps.empty()) BuildMenuEntries();                     // the index the grid is built from
+        LpGeo g1 = LpCalc(1280, 800);
+        bool geo = g1.cols >= 3 && g1.rows >= 2 && g1.per == g1.cols * g1.rows &&
+                   g1.search.bottom < g1.gridTop && g1.gridTop + g1.gridH <= 800 &&
+                   g1.pad + g1.cols * g1.cellW <= 1280 && g1.icon >= Sc(24) && g1.icon <= g1.cellH;
+        STCheck(geo, L"the launchpad grid fits the screen it opens on",
+                std::to_wstring(g1.cols) + L"x" + std::to_wstring(g1.rows) + L" = " + std::to_wstring(g1.per) + L" per page");
+        LpGeo gs = LpCalc(640, 400), gb = LpCalc(2560, 1440);
+        STCheck(gs.cols >= 3 && gs.rows >= 2 && gb.cols > g1.cols && gb.rows >= g1.rows,
+                L"a small screen gets fewer columns than a large one",
+                std::to_wstring(gs.cols) + L"/" + std::to_wstring(g1.cols) + L"/" + std::to_wstring(gb.cols) + L" columns");
+        std::vector<int> savedIdx = g_lpIdx; std::wstring sq = g_lpQuery; int sp = g_lpPage, ss = g_lpSel;
+        g_lpQuery.clear(); LpFilter();
+        bool all = (int)g_lpIdx.size() == (int)g_apps.size();
+        STCheck(all, L"an empty search lists every app", std::to_wstring(g_lpIdx.size()) + L" apps");
+        g_lpQuery = L"note"; LpFilter();
+        bool found = !g_lpIdx.empty(), only = true;
+        for (int i : g_lpIdx) if (Lower(g_apps[i].label).find(L"note") == std::wstring::npos) only = false;
+        STCheck(found && only, L"typing narrows the grid to the apps that match", std::to_wstring(g_lpIdx.size()) + L" match");
+        g_lpQuery = L"zzzz-no-such-app"; LpFilter();
+        STCheck(g_lpIdx.empty() && LpPages(g1) == 1, L"a search with no match still shows one empty page", L"");
+        g_lpQuery = sq; g_lpIdx = savedIdx; g_lpPage = sp; g_lpSel = ss;
+        g_lpIdx.assign((size_t)g1.per * 2 + 3, 0);
+        bool pages = LpPages(g1) == 3;
+        STCheck(pages, L"the page count follows the number of apps",
+                std::to_wstring(LpPages(g1)) + L" pages for " + std::to_wstring(g_lpIdx.size()));
+        RECT last = LpCellRect(g1, g1.per - 1);
+        bool inside = last.right <= 1280 && last.bottom <= g1.gridTop + g1.gridH && last.left >= g1.pad;
+        STCheck(inside, L"the last cell of a page stays inside the grid", L"");
+        g_lpIdx = savedIdx; g_lpPage = sp; g_lpSel = ss;
+    }
+
     // ---- hotkeys
     STAdd(L"");
     STAdd(L"Hotkeys");
@@ -16803,7 +17277,9 @@ static int RunSelfTest() {
     STCheck(HKCollision() < 0, L"the shipped default hotkeys have no duplicate binding", HKCollision() >= 0 ? L"duplicate at row " + std::to_wstring(HKCollision()) : L"");
     STCheck(HKMatch('M', true, false) == HK_RESTORE_ALL, L"Win+Shift+M is still 'restore all windows'", L"");
     STCheck(HKMatch('M', true, false) != HK_METRO, L"the layout switch is not bound to Win+Shift+M", L"");
-    STCheck(HKMatch('B', true, false) == HK_METRO, L"Win+Shift+B switches the start-menu layout", L"");
+    STCheck(HKMatch('B', true, false) == HK_LAUNCHPAD, L"Win+Shift+B opens the launchpad", L"");
+    STCheck(HKMatch('B', true, false) != HK_METRO, L"the layout switch is no longer on Win+Shift+B", L"");
+    STCheck(HKMatch('U', true, false) == HK_METRO, L"Win+Shift+U switches the start-menu layout", L"");
     HKLoad();                                                      // restore the user's real bindings
 
     // ---- visual render (Aero Glass + Metro tablet mode)
@@ -16945,7 +17421,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     const wchar_t* barClass = CLS_BAR;
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { barClass = L"Shell_TrayWnd"; g_trayOwner = true; }     // taskbar class programs look for to add tray icons
     RegClass(CLS_DESK, DeskProc, CS_DBLCLKS); RegClass(barClass, BarProc, CS_DBLCLKS); RegClass(CLS_MENU, MenuProc); RegClass(CLS_THUMB, ThumbProc); RegClass(CLS_SET, SetProc); RegClass(CLS_NOTIF, NotifPanelProc);
-    RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc);   // 4.22.0: the dock, 4.24.0: floating widget skins
+    RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc); RegClass(CLS_LP, LpProc);   // 4.22.0: the dock, 4.24.0: floating widget skins, 4.26.0: the launchpad
     RegClass(L"TrayNotifyWnd", StubProc); RegClass(L"TrayClockWClass", StubProc); RegClass(L"ReBarWindow32", StubProc); RegClass(L"MSTaskSwWClass", StubProc);
 
     g_desktop = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_DESK, L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);
@@ -16953,6 +17429,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_taskbar = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, barClass, L"", WS_POPUP | WS_VISIBLE, 0, BarY(), g_scrW, TASKBAR_H, nullptr, nullptr, hi, nullptr);
     g_menuWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_MENU, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, MenuW(), MenuHeight(), nullptr, nullptr, hi, nullptr);
     if (g_menuWnd) SetLayeredWindowAttributes(g_menuWnd, 0, 255, LWA_ALPHA);
+    g_lpWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_LP, L"", WS_POPUP, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);   // 4.26.0: the launchpad, sized when it opens
+    if (g_lpWnd) SetLayeredWindowAttributes(g_lpWnd, 0, 238, LWA_ALPHA);
 
     g_thumbWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_THUMB, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
 
