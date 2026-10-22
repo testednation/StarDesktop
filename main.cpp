@@ -13672,6 +13672,7 @@ static LRESULT CALLBACK McProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 // out rectangles. They are stored in per mille of the work area, so a resolution change does not lose them.
 static const wchar_t* CLS_ZONES = L"StarDesktopZones";
 static int g_zeHot = -1, g_zeDrag = -1, g_zeEdge = 0;    // edge bits: 1 right, 2 bottom, 4 left, 8 top
+static int g_zeBtn = 0;                                 // 1 Done, 2 Clear all - pressed, waiting for the release
 static bool g_zeNew = false, g_zeDirty = false;
 static POINT g_zeFrom = { 0, 0 };
 static ZnRect g_zeLive = { 0, 0, 0, 0 }, g_zeOrig = { 0, 0, 0, 0 };
@@ -13844,6 +13845,9 @@ static LRESULT CALLBACK ZoneProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
+        POINT bp = { x, y };
+        if (PtInRect(&ZeDoneRect(), bp)) { g_zeBtn = 1; return 0; }     // the buttons are not a place to draw
+        if (PtInRect(&ZeClearRect(), bp)) { g_zeBtn = 2; return 0; }
         g_zeFrom.x = x; g_zeFrom.y = y;
         int i = ZnAt(x, y);
         if (i >= 0) {                                    // move it, or pull one of its edges
@@ -13857,24 +13861,29 @@ static LRESULT CALLBACK ZoneProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_LBUTTONUP: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
+        int btn = g_zeBtn; g_zeBtn = 0;
+        POINT bp = { x, y };
+        if (btn == 1) { if (PtInRect(&ZeDoneRect(), bp)) HideZoneEditor(); return 0; }
+        if (btn == 2) {
+            if (PtInRect(&ZeClearRect(), bp)) {
+                g_zones.clear(); g_zeHot = -1; g_zeDirty = true; ZnSave();
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            return 0;
+        }
+        bool wasNew = g_zeNew;                       // read the drag state first: ReleaseCapture sends
+        int drag = g_zeDrag; ZnRect live = g_zeLive;  // WM_CAPTURECHANGED, which clears it
+        g_zeNew = false; g_zeDrag = -1; g_zeEdge = 0; g_zeLive = { 0, 0, 0, 0 };
         if (GetCapture() == h) ReleaseCapture();
-        if (g_zeNew) {
-            g_zeNew = false;
-            if ((int)(g_zeLive.w * g_zeW) >= Sc(20) && (int)(g_zeLive.h * g_zeH) >= Sc(20)) {
-                ZnRect z = g_zeLive; ZnClamp(z);
+        if (wasNew) {
+            if ((int)(live.w * g_zeW) >= Sc(20) && (int)(live.h * g_zeH) >= Sc(20)) {
+                ZnRect z = live; ZnClamp(z);
                 g_zones.push_back(z); g_zeDirty = true; ZnSave();
             }
-            g_zeLive = { 0, 0, 0, 0 };
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
-        if (g_zeDrag >= 0) { g_zeDrag = -1; g_zeEdge = 0; g_zeDirty = true; ZnSave(); InvalidateRect(h, nullptr, FALSE); return 0; }
-        POINT p = { x, y };
-        if (PtInRect(&ZeDoneRect(), p)) { HideZoneEditor(); return 0; }
-        if (PtInRect(&ZeClearRect(), p)) {
-            g_zones.clear(); g_zeHot = -1; g_zeDirty = true; ZnSave(); InvalidateRect(h, nullptr, FALSE);
-            return 0;
-        }
+        if (drag >= 0) { g_zeDirty = true; ZnSave(); InvalidateRect(h, nullptr, FALSE); return 0; }
         return 0; }
     case WM_RBUTTONUP: {                                  // right-click a zone to throw it away
         int i = ZnAt((short)LOWORD(l), (short)HIWORD(l));
@@ -18538,6 +18547,14 @@ static int RunSelfTest() {
         STCheck(strip && inBox, L"the Win+Z popup shows the zones on a mini monitor under the presets",
                 std::to_wstring(g_zones.size()) + L" zone(s) in a " + std::to_wstring(box.right - box.left) + L"x" +
                 std::to_wstring(box.bottom - box.top) + L" box");
+
+        // the editor's own buttons sit in its header and never overlap
+        int rW = g_zeW, rH = g_zeH;
+        g_zeW = 1920; g_zeH = 1080;
+        RECT dr = ZeDoneRect(), cr = ZeClearRect();
+        bool btnOk = dr.right <= g_zeW && dr.left >= 0 && dr.bottom <= Sc(64) && cr.left > 0 && dr.left > cr.right;
+        g_zeW = rW; g_zeH = rH;
+        STCheck(btnOk, L"the editor's Done and Clear all buttons fit in its header", L"");
 
         // a zone puts a window exactly there
         WNDCLASSEXW zc = {}; zc.cbSize = sizeof(zc); zc.lpfnWndProc = DefWindowProcW; zc.hInstance = g_inst;
