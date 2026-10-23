@@ -188,6 +188,8 @@ static void ShowLaunchpad();
 static void HideLaunchpad();
 static void LayoutExport(HWND owner);                 // 4.28.0: the layout file (defined with the dock, far below)
 static void LayoutImport(HWND owner);
+static void RegBackupFile(HWND owner);                // 4.30.0: a full snapshot of every StarDesktop setting
+static void RegRestoreFile(HWND owner);
 static void ShowImportPreview(HWND owner, const std::wstring& text);   // 4.29.0: the Replace / Merge choice
 static HWND g_mcWnd;                                      // 4.27.0: mission control (created in wWinMain, filled when it opens)
 static void ToggleMission();                              // 4.27.0: every window of this desktop, spread out (see "mission control")
@@ -1054,6 +1056,24 @@ static void ToggleLightDark() {            // StarDesktop's own dark / light pal
     if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
 }
 
+// 4.30.0: automatic light/dark by time of day (registry AutoTheme + AutoThemeSunrise/Sunset in minutes from midnight)
+static bool g_autoTheme = false;
+static int g_autoThemeSunrise = 360, g_autoThemeSunset = 1140;   // 06:00 / 19:00
+static void AutoThemeCheck() {
+    g_autoTheme = RegGetDword(L"AutoTheme", 0) != 0;
+    if (!g_autoTheme) return;
+    g_autoThemeSunrise = (int)RegGetDword(L"AutoThemeSunrise", 360);
+    g_autoThemeSunset  = (int)RegGetDword(L"AutoThemeSunset", 1140);
+    SYSTEMTIME st; GetLocalTime(&st);
+    int mins = st.wHour * 60 + st.wMinute;
+    bool wantLight = mins >= g_autoThemeSunrise && mins < g_autoThemeSunset;
+    int want = wantLight ? 1 : 0;
+    if (want == g_themeMode) return;
+    g_themeMode = want; RegSetDword(L"ThemeMode", (DWORD)g_themeMode);
+    RefreshTheme();
+    if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
+}
+
 // ---- Aero Glass / Metro switches (settings BarAero, MenuAero, AeroTint, MetroMode) --------------------------
 // These setters live with the theme code (early), but touch the icon grid and the bar geometry (defined much
 // later), so forward-declare what they call.
@@ -1348,7 +1368,7 @@ static bool IsTaskWindow(HWND h) {
     if (ex & WS_EX_TOOLWINDOW) return false;
     if (h == g_taskbar || h == g_desktop || h == g_menuWnd) return false;
     BOOL cloaked = FALSE;
-    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;
+    if (SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked) return false;   // 4.30.0: a cloaked window is not a task window
     wchar_t t[4];
     return GetWindowTextW(h, t, 4) > 0;
 }
@@ -1944,6 +1964,21 @@ static void ApplyDesktopAccent(int desk) {
     else { DWORD ga = RegGetDword(L"Accent", 0xFFFFFFFF); C_ACCENT = ga != 0xFFFFFFFF ? (COLORREF)(ga & 0xFFFFFF) : RGB(0xFF, 0x8C, 0x00); }
     RefreshTheme();
 }
+static std::wstring VdWallpaperRaw(int i) { return RegGetStr((L"VdWallpaper" + std::to_wstring(i)).c_str()); }        // 4.30.0
+static int VdWallpaperModeRaw(int i) { return (int)RegGetDword((L"VdWallpaperMode" + std::to_wstring(i)).c_str(), -1); }   // 4.30.0
+// 4.30.0: the wallpaper globals live with the wallpaper code, but a desktop switch can change them, so they are declared here
+static std::wstring g_wallPath;
+static int g_wallMode = 0;                     // 0 fill, 1 fit, 2 stretch, 3 center, 4 tile
+static std::wstring g_wallGlobalPath;          // 4.30.0: the global wallpaper, used as the per-desktop fallback
+static int g_wallGlobalMode = 0;
+static void LoadWallpaper();
+static void ApplyDesktopWallpaper(int desk) {                       // 4.30.0: each virtual desktop keeps its own wallpaper
+    std::wstring p = VdWallpaperRaw(desk);
+    if (p.empty()) { g_wallPath = g_wallGlobalPath; g_wallMode = g_wallGlobalMode; }       // fall back to the global choice
+    else { g_wallPath = p; int m = VdWallpaperModeRaw(desk); g_wallMode = (m < 0 || m > 4) ? g_wallGlobalMode : m; }
+    LoadWallpaper();
+    InvalidateRect(g_desktop, nullptr, FALSE);
+}
 static void VdSwitch(int n, bool skipScan = false) {
     if (g_vdCount < 2 || n < 0 || n >= g_vdCount || n == g_vdCur) return;
     if (!skipScan) RefreshTasks();                       // windows that appeared since the last refresh belong to the desktop you are leaving
@@ -1953,6 +1988,7 @@ static void VdSwitch(int n, bool skipScan = false) {
     if (f != g_vdOf.end() && f->second == g_vdCur) g_vdLastFg[g_vdCur] = fg;
     g_vdCur = n;
     ApplyDesktopAccent(n);                                  // 4.29.0: this desktop's accent
+    ApplyDesktopWallpaper(n);                               // 4.30.0: this desktop's wallpaper
     g_hidden.clear();                                    // "show desktop" starts afresh on the new desktop
     VdReconcile();
     VdSave();
@@ -2013,7 +2049,7 @@ static void VdInit() {                                  // after a restart: take
         } else if (IsWindowVisible(e.h)) g_vdOf[e.h] = d;
     }
     VdReconcile();
-    if (g_vdCount >= 2) ApplyDesktopAccent(g_vdCur);     // 4.29.0: this desktop's accent at startup
+    if (g_vdCount >= 2) { ApplyDesktopAccent(g_vdCur); ApplyDesktopWallpaper(g_vdCur); }   // 4.29.0 / 4.30.0
 }
 
 // ---- file manager (FModModern by default; Windows Explorer as the alternative)
@@ -5060,12 +5096,12 @@ enum {
     T_G_UIMODE, T_G_UIMODE_H,
     T_LP_NAME, T_LP_SEARCH, T_LP_EMPTY, T_LP_HINT,      // 4.26.0: the launchpad
     T_LP_FOLDER, T_LP_BACK,                            // 4.27.0: launchpad folders
-    T_LP_TO_DOCK,                                      // 4.28.0: a tile hovering over the dock
+    T_LP_TO_DOCK, T_LP_EDIT,                            // 4.28.0: a tile hovering over the dock; 4.30.0: edit-mode banner
     T_MC_NAME, T_MC_COUNT, T_MC_ONLY, T_MC_EMPTY, T_MC_MIN, T_MC_MOVE, T_MC_HINT,   // 4.27.0: mission control
     T_MC_SEARCH, T_MC_MINE, T_MC_COUNT_F, T_MC_ONLY_F,                                 // 4.28.0: its search and screen filter
     T_ZN_NAME, T_ZN_HINT, T_ZN_EMPTY, T_ZN_ADD, T_ZN_EDIT, T_ZN_APPLY, T_ZN_COUNT,     // 4.27.0: custom zones
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
-    T_N = T_HK_BASE + 38
+    T_N = T_HK_BASE + 39
 };
 struct TrStr { const wchar_t* en; const wchar_t* zh; };
 static const TrStr TR_TABLE[T_N] = {
@@ -5167,6 +5203,7 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_LP_FOLDER       */ { L"Folder", L"\u6587\u4ef6\u5939" },
     /* T_LP_BACK         */ { L"\u2039  All apps", L"\u2039  \u5168\u90e8\u5e94\u7528" },
     /* T_LP_TO_DOCK      */ { L"Release to put \u201c%s\u201d on the dock", L"\u91ca\u653e\uff0c\u628a\u201c%s\u201d\u653e\u5230\u4efb\u52a1\u680f\u4e0a" },
+    /* T_LP_EDIT         */ { L"Editing layout  \u00b7  drag tiles to arrange, drop an app on a folder to add it  \u00b7  Ctrl+E to finish", L"\u6b63\u5728\u7f16\u8f91\u5e03\u5c40  \u00b7  \u62d6\u52a8\u56fe\u6807\u6574\u7406\uff0c\u628a\u5e94\u7528\u62d6\u5230\u6587\u4ef6\u5939\u4e0a\u53ef\u52a0\u5165  \u00b7  Ctrl+E \u7ed3\u675f" },
     /* T_MC_NAME         */ { L"Mission Control", L"\u4efb\u52a1\u63a7\u5236" },
     /* T_MC_COUNT        */ { L"%d windows   \u00b7   desktop %d of %d", L"%d \u4e2a\u7a97\u53e3   \u00b7   \u7b2c %d / %d \u4e2a\u684c\u9762" },
     /* T_MC_ONLY         */ { L"%d windows", L"%d \u4e2a\u7a97\u53e3" },
@@ -5227,14 +5264,43 @@ static const TrStr TR_TABLE[T_N] = {
 };
 static int g_lang = 0;                                        // 0 = English, 1 = Chinese (simplified)
 static const int LANG_COUNT = 2;
+static std::map<std::wstring, std::wstring> g_trOver;         // 4.30.0: English text -> user translation (lang.ini)
+static wchar_t g_trBuf[1024];                                 // 4.30.0: return buffer for overrides
+static bool ReadTextFile(const std::wstring& path, std::wstring& out);   // 4.30.0: defined with the layout file, far below
 static const wchar_t* Tr(int id) {
     if (id < 0 || id >= T_N) return L"";
-    if (g_lang > 0 && g_lang < LANG_COUNT && TR_TABLE[id].zh && TR_TABLE[id].zh[0]) return TR_TABLE[id].zh;
-    return TR_TABLE[id].en ? TR_TABLE[id].en : L"";
+    const wchar_t* base = (g_lang > 0 && g_lang < LANG_COUNT && TR_TABLE[id].zh && TR_TABLE[id].zh[0]) ? TR_TABLE[id].zh : TR_TABLE[id].en;
+    if (base && g_trOver.count(base)) {                       // 4.30.0: a user override wins
+        size_t n = g_trOver[base].copy(g_trBuf, 1023); g_trBuf[n] = 0;
+        return g_trBuf;
+    }
+    return base ? base : L"";
 }
-static void LangLoad() { int v = (int)RegGetDword(L"Lang", 0); g_lang = (v >= 0 && v < LANG_COUNT) ? v : 0; }
+static void TrLoadOverride();                                 // 4.30.0
+static void LangLoad() { int v = (int)RegGetDword(L"Lang", 0); g_lang = (v >= 0 && v < LANG_COUNT) ? v : 0; TrLoadOverride(); }
 static void LangApply();
-static void LangToggle() { g_lang = (g_lang + 1) % LANG_COUNT; RegSetDword(L"Lang", (DWORD)g_lang); LangApply(); }
+static void LangToggle() { g_lang = (g_lang + 1) % LANG_COUNT; RegSetDword(L"Lang", (DWORD)g_lang); TrLoadOverride(); LangApply(); }
+static void TrLoadOverride() {                                // 4.30.0: %APPDATA%/StarDesktop/lang.ini — "English = Translation" lines
+    g_trOver.clear();
+    wchar_t appd[MAX_PATH]; if (FAILED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appd))) return;
+    std::wstring file = std::wstring(appd) + L"\\StarDesktop\\lang.ini";
+    std::wstring text; if (!ReadTextFile(file, text)) return;
+    size_t at = 0;
+    while (at < text.size()) {
+        size_t nl = text.find(L'\n', at); if (nl == std::wstring::npos) nl = text.size();
+        std::wstring line = text.substr(at, nl - at);
+        if (!line.empty() && line.back() == L'\r') line.pop_back();
+        at = (nl >= text.size()) ? text.size() : nl + 1;
+        size_t a = line.find_first_not_of(L" \t"); if (a == std::wstring::npos) continue;
+        size_t b = line.find_last_not_of(L" \t"); line = line.substr(a, b - a + 1);
+        if (line.empty() || line[0] == L'#' || line[0] == L';') continue;
+        size_t eq = line.find(L'='); if (eq == std::wstring::npos) continue;
+        std::wstring key = line.substr(0, eq), val = line.substr(eq + 1);
+        size_t ka = key.find_first_not_of(L" \t"); if (ka != std::wstring::npos) { size_t kb = key.find_last_not_of(L" \t"); key = key.substr(ka, kb - ka + 1); }
+        size_t va = val.find_first_not_of(L" \t"); if (va != std::wstring::npos) { size_t vb = val.find_last_not_of(L" \t"); val = val.substr(va, vb - va + 1); }
+        if (!key.empty() && !val.empty()) g_trOver[key] = val;
+    }
+}
 
 // ------------------------------------------------------------------ rebindable hotkeys
 // Every Win+<key> shortcut is one row of HK_TABLE. The binding lives in HKCU Software\StarDesktop under
@@ -5386,7 +5452,8 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false, bool alt = false) {
     if (vk != 'V' && vk != 'S' && vk != 'Q' && g_menuWnd && IsWindowVisible(g_menuWnd)) HideMenu();      // Win+<key> acts on something else: the start menu / launcher goes away
     if (ctrl && g_vdCount > 1 && (vk == VK_LEFT || vk == VK_RIGHT || (vk >= '1' && vk <= '9'))) {      // Win+Ctrl+Left/Right/1-9: switch desktop, with Shift: move the active window there and follow
         int to = vk == VK_LEFT ? g_vdCur - 1 : (vk == VK_RIGHT ? g_vdCur + 1 : (int)(vk - '1'));
-        if (to >= 0 && to < g_vdCount) { if (shift) VdMoveForeground(to); else VdSwitch(to); }
+        to = (to % g_vdCount + g_vdCount) % g_vdCount;       // 4.30.0: wrap around the ends
+        if (shift) VdMoveForeground(to); else VdSwitch(to);
         return;
     }
     if (!ctrl && vk >= '1' && vk <= '9') { RefreshTasks(); ActivateBtn((int)(vk - '1')); InvalidateBar(); return; }   // Win+1..9 the taskbar buttons (fixed)
@@ -5539,8 +5606,6 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
 // ------------------------------------------------------------------ wallpaper
 static Bitmap* g_wall = nullptr;
 static Bitmap* g_wallCache = nullptr;
-static std::wstring g_wallPath;
-static int g_wallMode = 0;                     // 0 fill, 1 fit, 2 stretch, 3 center, 4 tile
 static int g_slideMin = 0;
 static std::vector<std::wstring> g_slide;
 static const wchar_t* g_modeNames[5] = { L"Fill", L"Fit", L"Stretch", L"Center", L"Tile" };
@@ -7968,7 +8033,7 @@ static const struct { const wchar_t* label; const wchar_t* uri; } g_persPages[] 
     { L"Display settings", L"ms-settings:display" },
 };
 static const int PERS_PAGES = (int)(sizeof(g_persPages) / sizeof(g_persPages[0]));
-enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 232, ID_MS_LIGHT = 233, ID_MS_FOLLOW = 234,
+enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 232, ID_MS_LIGHT = 233, ID_MS_FOLLOW = 234, ID_MS_AUTO = 243,
        ID_ACC_FOLLOW = 235, ID_WALL_FOLLOW = 236, ID_THEME0 = 260, ID_THEME_MAX = 40,
        // 4.13.0: Aero / Metro. 237..244 are free (245-248 are the start-icon ids, 260..299 the Windows themes).
        ID_BAR_AERO = 237, ID_MENU_AERO = 238, ID_METRO = 239, ID_AERO_TINT0 = 410, ID_AERO_TINT_MAX = 5,
@@ -8034,6 +8099,7 @@ static HMENU BuildPersonalizeMenu() {
     AppendMenuW(sm, MF_STRING | (g_themeMode == 0 ? MF_CHECKED : 0), ID_MS_DARK, L"Dark");
     AppendMenuW(sm, MF_STRING | (g_themeMode == 1 ? MF_CHECKED : 0), ID_MS_LIGHT, L"Light");
     AppendMenuW(sm, MF_STRING | (g_themeMode == 2 ? MF_CHECKED : 0), ID_MS_FOLLOW, L"Follow Windows");
+    AppendMenuW(sm, MF_STRING | (RegGetDword(L"AutoTheme", 0) ? MF_CHECKED : 0), ID_MS_AUTO, L"Auto (time of day)");
     AppendMenuW(sm, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sm, MF_STRING | (g_accentFollow ? MF_CHECKED : 0), ID_ACC_FOLLOW, L"Use Windows accent color");
     AppendMenuW(sm, MF_STRING | (g_wallFollow ? MF_CHECKED : 0), ID_WALL_FOLLOW, L"Use Windows wallpaper");
@@ -8069,6 +8135,12 @@ static bool HandlePersonalize(HWND desk, int id) {
     case ID_MS_DARK: case ID_MS_LIGHT: case ID_MS_FOLLOW:
         g_themeMode = id == ID_MS_DARK ? 0 : (id == ID_MS_LIGHT ? 1 : 2);
         RegSetDword(L"ThemeMode", (DWORD)g_themeMode); RefreshTheme(); return true;
+    case ID_MS_AUTO: {                                       // 4.30.0: automatic light/dark by time of day
+        bool on = RegGetDword(L"AutoTheme", 0) == 0;         // toggle
+        RegSetDword(L"AutoTheme", on ? 1 : 0);
+        if (on) AutoThemeCheck();
+        return true;
+    }
     case ID_ACC_FOLLOW:
         g_accentFollow = !g_accentFollow; RegSetDword(L"AccentFollow", g_accentFollow ? 1 : 0);
         if (!g_accentFollow) { DWORD acc = RegGetDword(L"Accent", 0xFFFFFFFF); C_ACCENT = acc != 0xFFFFFFFF ? (COLORREF)(acc & 0xFFFFFF) : RGB(0xFF, 0x8C, 0x00); }
@@ -8111,6 +8183,7 @@ static void SetDeskGroup(HWND h, int m) {
 enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, ID_WP_SYSTEM = 31, ID_WP_CLEAR = 32,
        ID_GROUP0 = 50, ID_STACKS_CLOSE = 54, ID_STACKS_OPEN = 55, ID_REFRESH = 40, ID_PIN_APP = 41, ID_TASKMGR = 42, ID_FM = 43, ID_ARRANGE = 44, ID_RESTART = 45,
        ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80,
+       ID_REGBAK = 81, ID_REGRES = 82,                     // 4.30.0: full registry backup / restore
        ID_ABOUT = 98, ID_EXIT = 99, ID_SHELL_BASE = 1000 };
 static const int g_slideOpts[5] = { 0, 1, 5, 15, 30 };
 
@@ -8152,6 +8225,9 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, ID_EXPORT, L"Export my layout...");            // 4.28.0
     AppendMenuW(m, MF_STRING, ID_IMPORT, L"Import a layout...");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);                              // 4.30.0
+    AppendMenuW(m, MF_STRING, ID_REGBAK, L"Back up all settings...");
+    AppendMenuW(m, MF_STRING, ID_REGRES, L"Restore all settings...");
     AppendMenuW(m, MF_STRING | (g_widgetsOn ? MF_CHECKED : 0), ID_WIDGETS, L"Widgets and applets...");
     {
         HMENU fm = CreatePopupMenu();                       // 4.20.0: the two window effects, for the active window
@@ -8213,6 +8289,8 @@ static void DesktopMenu(HWND h, POINT pt) {
     else if (id == ID_MISSION) ShowMission();         // 4.27.0
     else if (id == ID_EXPORT) LayoutExport(h);        // 4.28.0
     else if (id == ID_IMPORT) LayoutImport(h);
+    else if (id == ID_REGBAK) RegBackupFile(h);       // 4.30.0
+    else if (id == ID_REGRES) RegRestoreFile(h);
     else if (id == ID_FX_AOT) ToggleAOT();
     else if (id == ID_FX_OP_UP) WinFxStep(+20);
     else if (id == ID_FX_OP_DOWN) WinFxStep(-20);
@@ -8504,10 +8582,11 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     }
                 } else if (g_timerEnd) g_timerFired = false;
                 RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
-                InvalidateRect(h, &r, FALSE);
-            }
-        }
-        return 0;
+        InvalidateRect(h, &r, FALSE);
+    }
+    else if (w == 9) AutoThemeCheck();                       // 4.30.0: auto light/dark by time
+    }
+    return 0;
     case 0x0320:      // WM_DWMCOLORIZATIONCOLORCHANGED: the Windows accent colour changed
         if (g_accentFollow) RefreshTheme();
         return 0;
@@ -9536,8 +9615,8 @@ static void ZnTplSave() {
         RegSetStr((L"ZnTpl" + std::to_wstring(i)).c_str(), line);
     }
 }
-static bool ZnSaveUserTpl() {                                        // save the current zones, auto-named
-    ZnTplDef d; d.name = L"Custom " + std::to_wstring(g_znUserTpl.size() + 1);
+static bool ZnSaveUserTpl(const std::wstring& nm = L"") {              // 4.30.0: save with a name the user picks
+    ZnTplDef d; d.name = nm.empty() ? (L"Custom " + std::to_wstring(g_znUserTpl.size() + 1)) : nm;
     d.n = imin((int)g_zones.size(), 8);
     for (int k = 0; k < d.n; ++k) d.z[k] = g_zones[k];
     g_znUserTpl.push_back(d); ZnTplSave(); return true;
@@ -10440,6 +10519,7 @@ static void VdCellMenu(HWND h, int i, int screenX = INT_MIN) {              // r
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (i == g_vdCur ? MF_GRAYED : 0), 1, t1);
     AppendMenuW(m, MF_STRING | (canMove ? 0 : MF_GRAYED), 2, t2);
+    AppendMenuW(m, MF_STRING, 3, L"Set wallpaper for this desktop...");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildVdCountMenu(), L"Number of desktops");
     RECT cr = VdCell(i); POINT pt = { cr.left, 0 }; ClientToScreen(h, &pt);
@@ -10452,6 +10532,14 @@ static void VdCellMenu(HWND h, int i, int screenX = INT_MIN) {              // r
     DestroyMenu(m);
     if (c == 1) VdSwitch(i);
     else if (c == 2 && canMove) VdMoveWindow(fg, i);
+    else if (c == 3) {                                   // 4.30.0: per-desktop wallpaper
+        std::wstring f;
+        if (PickFile(h, L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0All files\0*.*\0", f)) {
+            RegSetStr((L"VdWallpaper" + std::to_wstring(i)).c_str(), f);
+            RegSetDword((L"VdWallpaperMode" + std::to_wstring(i)).c_str(), (DWORD)g_wallMode);
+            if (i == g_vdCur) ApplyDesktopWallpaper(i);
+        }
+    }
     else if (c >= 60 && c < 60 + VD_MAX) VdSetCount(c - 59);
 }
 static void SecSetMode(int m) {
@@ -12957,6 +13045,8 @@ static std::vector<int> g_lpRecents;                                            
 static std::map<std::wstring, std::vector<std::wstring>> g_lpFolderLinks;                      // 4.29.0: folder name -> dropped file paths (shortcut tiles)
 static std::map<std::wstring, HICON> g_lpLinkIcons;                                           // 4.29.0: cache of file icons for dropped shortcuts
 static int g_lpRecHot = -1;                                                                   // 4.29.0: the hovered Recents tile
+static int g_lpRecSel = -1;                                                                   // 4.30.0: the keyboard-selected Recents tile
+static bool g_lpEdit = false;                                                                  // 4.30.0: visual edit mode - drag to rearrange, drop on a folder to add
 
 struct LpGeo { int w, h, pad, cols, rows, per, cellW, cellH, icon, recTop, recH, gridTop, gridH; RECT search; };
 static LpGeo LpCalc(int w, int h) {
@@ -13207,14 +13297,14 @@ static bool LpRunning(const LpItem& it) {                           // the same 
 }
 static void LpRefresh() {                                           // the query changed
     LpView();
-    g_lpPage = 0; g_lpSel = g_lpView.empty() ? -1 : 0; g_lpHot = -1;
+    g_lpPage = 0; g_lpSel = g_lpView.empty() ? -1 : 0; g_lpHot = -1; g_lpRecSel = -1;
     if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
 }
 static void LpTurn(int d) {                                         // another page
     LpGeo g = LpGeoNow();
     int pg = LpPages(g), np = imin(pg - 1, imax(0, g_lpPage + d));
     if (np == g_lpPage) return;
-    g_lpPage = np; g_lpSel = -1; g_lpHot = -1;
+    g_lpPage = np; g_lpSel = -1; g_lpHot = -1; g_lpRecSel = -1;
     if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
 }
 static void LpOpenApp(int ai) {                                     // 4.29.0: open an app straight from the Recents strip
@@ -13290,6 +13380,57 @@ static void LpDrop(int fromSlot, int toSlot, int mode) {
     }
     LpSaveLayout();
     LpBuild(); LpView();
+    g_lpSel = -1; g_lpHot = -1; g_lpDrop = -1; g_lpDropMode = 0;
+    if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
+}
+static void LpToggleEdit() {                                       // 4.30.0: enter/leave visual edit mode
+    g_lpEdit = !g_lpEdit;
+    RegSetDword(L"LpEdit", g_lpEdit ? 1 : 0);
+    g_lpSel = -1; g_lpHot = -1; g_lpRecSel = -1; g_lpPress = -1; g_lpDrag = false; g_lpDrop = -1; g_lpDropMode = 0;
+    if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
+}
+static void LpDropIntoFolder(int fromSlot, int toSlot) {           // 4.30.0: edit mode - drop a tile onto a folder tile
+    int from = g_lpView[fromSlot].src, to = g_lpView[toSlot].src;
+    if (from < 0 || to < 0 || from >= (int)g_lpItems.size() || to >= (int)g_lpItems.size() || from == to) return;
+    LpItem a = g_lpItems[from], b = g_lpItems[to];
+    if (!b.folder) return;                                         // only a folder can receive
+    for (const auto& k : a.keys) {                                // add every key of the dragged tile
+        bool dup = false;
+        for (const auto& x : b.keys) if (x == k) { dup = true; break; }
+        if (!dup) b.keys.push_back(k);
+    }
+    g_lpItems[to] = b;                                             // the folder grows
+    g_lpItems.erase(g_lpItems.begin() + from);                    // the dragged tile now lives inside the folder
+    LpSaveLayout(); LpBuild(); LpView();
+    g_lpSel = -1; g_lpHot = -1; g_lpDrop = -1; g_lpDropMode = 0;
+    if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
+}
+static void LpReorderInFolder(int fromSlot, int toSlot, int mode) { // 4.30.0: edit mode - reorder inside an open folder
+    if (g_lpFolder < 0 || g_lpFolder >= (int)g_lpItems.size() || !g_lpItems[g_lpFolder].folder) return;
+    if (fromSlot < 0 || toSlot < 0 || fromSlot == toSlot) return;
+    int n = (int)g_lpView.size();
+    if (fromSlot >= n || toSlot >= n) return;
+    struct E { bool link; std::wstring val; };
+    std::vector<E> cur;
+    for (int i = 0; i < n; ++i) {
+        const LpItem& it = g_lpView[i];
+        if (it.isLink) cur.push_back({ true, it.link });
+        else cur.push_back({ false, it.keys.empty() ? L"" : it.keys[0] });
+    }
+    E moved = cur[fromSlot];
+    cur.erase(cur.begin() + fromSlot);
+    int tgt = toSlot > fromSlot ? toSlot - 1 : toSlot;
+    if (mode == 3) ++tgt;                                          // insert after
+    tgt = imin(imax(0, tgt), (int)cur.size());
+    cur.insert(cur.begin() + tgt, moved);
+    LpItem& fol = g_lpItems[g_lpFolder];
+    fol.keys.clear();
+    std::vector<std::wstring> links;
+    for (auto& e : cur) { if (e.link) links.push_back(e.val); else if (!e.val.empty()) fol.keys.push_back(e.val); }
+    std::wstring nm = fol.name;
+    if (!links.empty()) g_lpFolderLinks[nm] = links; else g_lpFolderLinks.erase(nm);
+    LpSaveFolderLinks();
+    LpSaveLayout(); LpBuild(); LpView();
     g_lpSel = -1; g_lpHot = -1; g_lpDrop = -1; g_lpDropMode = 0;
     if (g_lpWnd) InvalidateRect(g_lpWnd, nullptr, FALSE);
 }
@@ -13413,6 +13554,10 @@ static void LpPaint(HDC dc, int w, int h) {
             LinearGradientBrush shade(Point(0, 0), Point(0, h), Color(70, 0, 0, 0), Color(150, 0, 0, 0));
             g.FillRectangle(&shade, 0, 0, w, h);
         }
+        if (g_lpEdit) {                                          // 4.30.0: a clear accent bar across the top while arranging
+            SolidBrush bar(ToColor(C_ACCENT));
+            g.FillRectangle(&bar, 0.0f, 0.0f, (REAL)w, (REAL)Sc(3));
+        }
         {   // the search field
             GraphicsPath p;
             RoundRectPath(p, (REAL)geo.search.left, (REAL)geo.search.top,
@@ -13452,6 +13597,10 @@ static void LpPaint(HDC dc, int w, int h) {
             int fit = LpRecFit(geo);
             for (int i = 0; i < fit && i < (int)g_lpRecents.size(); ++i) {
                 RECT q = LpRecRect(geo, i);
+                if (i == g_lpRecSel) {                              // 4.30.0: keyboard selection ring
+                    GraphicsPath p; RoundRectPath(p, (REAL)q.left + 4, (REAL)q.top, (REAL)(q.right - q.left) - 8, (REAL)(q.bottom - q.top), (REAL)Sc(12));
+                    Pen pen(ToColor(C_ACCENT, 220), 2.2f); g.DrawPath(&pen, &p);
+                }
                 if (i == g_lpRecHot) {
                     GraphicsPath p; RoundRectPath(p, (REAL)q.left + 4, (REAL)q.top, (REAL)(q.right - q.left) - 8, (REAL)(q.bottom - q.top), (REAL)Sc(12));
                     SolidBrush fill(Color(26, 255, 255, 255)); g.FillPath(&fill, &p);
@@ -13472,7 +13621,7 @@ static void LpPaint(HDC dc, int w, int h) {
             if (idx < 0) break;
             RECT q = LpCellRect(geo, s);
             bool hot = (s == g_lpHot), sel = (s == g_lpSel);
-            bool dropMerge = g_lpDrag && (s == g_lpDrop) && g_lpDropMode == 1;
+            bool dropMerge = g_lpDrag && (s == g_lpDrop) && (g_lpDropMode == 1 || g_lpDropMode == 4);   // 4.30.0: mode 4 = drop on a folder tile
             if (hot || sel || dropMerge) {
                 GraphicsPath p;
                 RoundRectPath(p, (REAL)q.left + 6, (REAL)q.top + 4,
@@ -13533,7 +13682,7 @@ static void LpPaint(HDC dc, int w, int h) {
                               (REAL)(d.right - d.left - (drop ? Sc(4) : 0)), (REAL)(d.bottom - d.top - (drop ? Sc(4) : 0)));
             }
         }
-        DrawTextC(g, Tr(T_LP_HINT), RGB(0xC8, 0xCE, 0xD8),
+        DrawTextC(g, g_lpEdit ? Tr(T_LP_EDIT) : Tr(T_LP_HINT), RGB(0xC8, 0xCE, 0xD8),
                   RectF((REAL)geo.pad, (REAL)(h - Sc(30)), (REAL)(w - 2 * geo.pad), (REAL)Sc(20)), 8.5f);
         if (g_lpDrag && g_lpDockHot >= 0) {              // 4.28.0: the dock is the drop target right now
             int idx = LpSlotToIdx(geo, g_lpPress);
@@ -13648,10 +13797,18 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int dp = (g_lpFolder < 0 && g_lpQuery.empty()) ? LpDotAt(x, y) : -1;   // ... or a page dot
                 int hit = (dk >= 0 || dp >= 0) ? -1 : LpHit(x, y);
                 int mode = 0;
-                if (hit >= 0 && hit != g_lpPress) {
+                if (hit >= 0) {
                     RECT q = LpCellRect(LpGeoNow(), hit);
                     int frac = (int)((x - q.left) * 100 / imax(1, (int)(q.right - q.left)));
-                    mode = (frac < 30) ? 2 : (frac > 70 ? 3 : 1);    // edges insert, the middle merges
+                    if (g_lpEdit && g_lpFolder < 0 && g_lpQuery.empty()) {            // 4.30.0: edit mode - drop on a folder tile adds the app
+                        int hIdx = LpSlotToIdx(LpGeoNow(), hit);
+                        if (hIdx >= 0 && g_lpView[hIdx].folder) mode = 4;
+                        else if (hit != g_lpPress) mode = (frac < 30) ? 2 : (frac > 70 ? 3 : 1);
+                    } else if (g_lpEdit && g_lpFolder >= 0) {                        // 4.30.0: edit mode - reorder within the open folder
+                        if (hit != g_lpPress) mode = (frac < 50) ? 2 : 3;
+                    } else if (hit != g_lpPress) {
+                        mode = (frac < 30) ? 2 : (frac > 70 ? 3 : 1);                // edges insert, the middle merges
+                    }
                 }
                 if (hit != g_lpDrop || mode != g_lpDropMode || dp != g_lpDropPage || dk != g_lpDockHot) {
                     g_lpDrop = hit; g_lpDropMode = mode; g_lpDropPage = dp; g_lpDockHot = dk;
@@ -13694,7 +13851,14 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             POINT sp; GetCursorPos(&sp);
             int dk = DockIndexAtPoint(sp);
             int idx = press >= 0 ? LpSlotToIdx(LpGeoNow(), press) : -1;
-            if (dk >= 0 && idx >= 0) {                               // 4.28.0: let go over a dock
+            if (g_lpEdit && dk < 0 && drop >= 0) {                    // 4.30.0: edit mode arranges instead of merging
+                if (g_lpFolder >= 0) LpReorderInFolder(press, drop, mode);
+                else {
+                    int toIdx = LpSlotToIdx(LpGeoNow(), drop);
+                    if (toIdx >= 0 && g_lpView[toIdx].folder) LpDropIntoFolder(press, drop);
+                    else LpDrop(press, drop, mode);
+                }
+            } else if (dk >= 0 && idx >= 0) {                        // 4.28.0: let go over a dock
                 std::wstring path = LpPathOf(g_lpView[idx]);
                 if (!path.empty()) DockAddApp(dk, path);
             } else if (drop >= 0) LpDrop(press, drop, mode);
@@ -13734,7 +13898,21 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_RBUTTONUP: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
         int hit = LpHit(x, y);
-        if (hit < 0) { HideLaunchpad(); return 0; }
+        if (hit < 0) {                                          // 4.30.0: right-click empty space - a menu instead of just closing
+            HMENU pm = CreatePopupMenu();
+            AppendMenuW(pm, MF_STRING | (g_lpEdit ? MF_CHECKED : 0), 20, g_lpEdit ? L"Done editing" : L"Edit layout...");
+            if (g_lpFolder >= 0) AppendMenuW(pm, MF_STRING, 21, L"Close folder");
+            AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
+            AppendMenuW(pm, MF_STRING, 22, L"Close Launchpad");
+            POINT sp = { x, y }; ClientToScreen(h, &sp);
+            SetForegroundWindow(h);
+            int cmd = TrackPopupMenuEx(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, h, nullptr);
+            DestroyMenu(pm);
+            if (cmd == 20) LpToggleEdit();
+            else if (cmd == 21) LpBack();
+            else if (cmd == 22) HideLaunchpad();
+            return 0;
+        }
         int idx = LpSlotToIdx(LpGeoNow(), hit);
         if (idx < 0) return 0;
         LpItem it = g_lpView[idx];
@@ -13747,6 +13925,8 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);
             AppendMenuW(pm, MF_STRING | (it.single ? MF_CHECKED : 0), 4, L"Use the first app's icon");   // 4.28.0
         }
+        AppendMenuW(pm, MF_SEPARATOR, 0, nullptr);                                  // 4.30.0: edit layout from a tile too
+        AppendMenuW(pm, MF_STRING | (g_lpEdit ? MF_CHECKED : 0), 5, g_lpEdit ? L"Done editing" : L"Edit layout...");
         POINT sp = { x, y }; ClientToScreen(h, &sp);
         SetForegroundWindow(h);
         int cmd = TrackPopupMenuEx(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, sp.x, sp.y, h, nullptr);
@@ -13755,6 +13935,7 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (cmd == 2) LpRenameFolder(it.src);
         else if (cmd == 3) LpUngroup(it.src);
         else if (cmd == 4) LpSetSingle(it.src, !it.single);
+        else if (cmd == 5) LpToggleEdit();
         return 0; }
     case WM_MOUSEWHEEL: {
         int d = GET_WHEEL_DELTA_WPARAM(w);
@@ -13766,19 +13947,34 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_KEYDOWN: {
         if (w == VK_ESCAPE) { if (g_lpFolder >= 0) LpBack(); else HideLaunchpad(); return 0; }
-        if (w == VK_BACK) { if (!g_lpQuery.empty()) { g_lpQuery.pop_back(); LpRefresh(); } return 0; }
+        if (w == 'E' && (GetKeyState(VK_CONTROL) & 0x8000)) { LpToggleEdit(); return 0; }   // 4.30.0
+        if (w == VK_BACK) {                                   // 4.30.0: Backspace leaves a folder, clears a query, or drops the Recents selection
+            if (g_lpFolder >= 0) { LpBack(); return 0; }
+            if (!g_lpQuery.empty()) { g_lpQuery.pop_back(); LpRefresh(); return 0; }
+            if (g_lpRecSel >= 0) { g_lpRecSel = -1; InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
         LpGeo g = LpGeoNow();
         if (w == VK_RETURN) {                            // Space types a space: this is a search field, not a button
+            if (g_lpRecSel >= 0 && g_lpRecSel < (int)g_lpRecents.size()) { LpOpenApp(g_lpRecents[g_lpRecSel]); return 0; }   // 4.30.0
             if (g_lpSel < 0 && !g_lpView.empty()) g_lpSel = 0;
             if (g_lpSel >= 0) LpOpenItem(g_lpSel);
             return 0;
         }
         if (w == VK_NEXT || w == VK_TAB) { LpTurn(1); return 0; }
         if (w == VK_PRIOR) { LpTurn(-1); return 0; }
-        if (w == VK_HOME) { g_lpSel = g_lpView.empty() ? -1 : 0; InvalidateRect(h, nullptr, FALSE); return 0; }
-        if (w == VK_END) { int n = (int)g_lpView.size(); int left = n - g_lpPage * g.per; g_lpSel = left > 0 ? imin(left, g.per) - 1 : -1; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_HOME) { g_lpSel = g_lpView.empty() ? -1 : 0; g_lpRecSel = -1; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_END) { int n = (int)g_lpView.size(); int left = n - g_lpPage * g.per; g_lpSel = left > 0 ? imin(left, g.per) - 1 : -1; g_lpRecSel = -1; InvalidateRect(h, nullptr, FALSE); return 0; }
         if (w != VK_LEFT && w != VK_RIGHT && w != VK_UP && w != VK_DOWN) return 0;
         int n = (int)g_lpView.size();
+        int rc = (int)g_lpRecents.size();                // 4.30.0: keyboard navigation of the Recents strip
+        if (g_lpRecSel >= 0) {                           // moving within the Recents strip
+            if (w == VK_LEFT)  g_lpRecSel = rc > 0 ? (g_lpRecSel + rc - 1) % rc : -1;
+            else if (w == VK_RIGHT) g_lpRecSel = rc > 0 ? (g_lpRecSel + 1) % rc : -1;
+            else if (w == VK_DOWN) { g_lpRecSel = -1; if (n > 0) g_lpSel = 0; }
+            if (g_lpRecSel < 0) g_lpSel = n > 0 ? 0 : -1;
+            InvalidateRect(h, nullptr, FALSE); return 0;
+        }
         if (n <= 0) return 0;
         if (g_lpSel < 0) g_lpSel = 0;
         int col = g_lpSel % g.cols, row = g_lpSel / g.cols;
@@ -13790,6 +13986,7 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (g_lpPage + 1 < LpPages(g)) { g_lpPage++; g_lpSel = row * g.cols; }
         } else if (w == VK_UP) {
             if (row > 0) g_lpSel -= g.cols;
+            else if (rc > 0) { g_lpSel = -1; g_lpRecSel = imin(col, rc - 1); }   // jump up into the Recents strip
         } else if (row < g.rows - 1 && g_lpPage * g.per + g_lpSel + g.cols < n) {
             g_lpSel += g.cols;
         }
@@ -13931,7 +14128,11 @@ static void McLayout(int w, int h) {
         if (th > maxH) { th = maxH; tw = (int)(th * asp); }
         tw = tw < Sc(70) ? Sc(70) : tw;
         th = th < Sc(44) ? Sc(44) : th;
+        if (tw > maxW) tw = maxW;                                        // 4.30.0: a full grid can make a cell smaller than the floor
+        if (th > maxH) th = maxH;
         int cardW = tw + 2 * frame, cardH = th + labelH + frame;
+        if (cardW > cw) { cardW = cw; tw = imax(0, cardW - 2 * frame); } // 4.30.0: never overflow the cell, however many cards
+        if (cardH > ch) { cardH = ch; th = imax(0, cardH - labelH - frame); }
         int cx = x0 + (cw - cardW) / 2, cy = y0 + (ch - cardH) / 2;
         it.rc.left = cx; it.rc.top = cy; it.rc.right = cx + cardW; it.rc.bottom = cy + cardH;
         it.tr.left = cx + frame; it.tr.top = cy + frame; it.tr.right = cx + frame + tw; it.tr.bottom = cy + frame + th;
@@ -14009,7 +14210,7 @@ static void McCloseWindow(HWND h, int i) {                          // 4.28.0: t
 static void McApplyThumbs() {
     for (auto& it : g_mc) {
         if (it.thumb) { DwmUnregisterThumbnail(it.thumb); it.thumb = nullptr; }
-        if (it.min || !g_mcWnd || !IsWindow(it.hwnd)) continue;      // a minimised window has no pixels to show
+        if (!g_mcWnd || !IsWindow(it.hwnd)) continue;                 // 4.30.0: best-effort thumbnail for minimised windows too
         HTHUMBNAIL th = nullptr;
         if (FAILED(DwmRegisterThumbnail(g_mcWnd, it.hwnd, &th)) || !th) continue;
         SIZE src = { 0, 0 };
@@ -14539,9 +14740,17 @@ static void ZeTemplateMenu(HWND h) {                    // 4.28.0: the ready-mad
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         for (int i = 0; i < (int)g_znUserTpl.size(); ++i)
             AppendMenuW(m, MF_STRING, 6200 + (UINT)i, g_znUserTpl[i].name.c_str());
+        HMENU mRen = CreatePopupMenu(), mDel = CreatePopupMenu();   // 4.30.0: manage the named profiles
+        for (int i = 0; i < (int)g_znUserTpl.size(); ++i) {
+            AppendMenuW(mRen, MF_STRING, 6300 + (UINT)i, g_znUserTpl[i].name.c_str());
+            AppendMenuW(mDel, MF_STRING, 6400 + (UINT)i, g_znUserTpl[i].name.c_str());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)mRen, L"Rename profile...");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)mDel, L"Delete profile...");
     }
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 6006, L"Save current zones as template");   // 4.29.0
+    AppendMenuW(m, MF_STRING, 6006, L"Save current zones as a named profile...");   // 4.30.0: named
     POINT p = { tp.left, tp.bottom + Sc(2) };
     ClientToScreen(h, &p);
     g_zeMenu = true;
@@ -14549,7 +14758,24 @@ static void ZeTemplateMenu(HWND h) {                    // 4.28.0: the ready-mad
     int cmd = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, p.x, p.y, h, nullptr);
     DestroyMenu(m);
     g_zeMenu = false;
-    if (cmd == 6006) { ZnSaveUserTpl(); g_zeDirty = true; InvalidateRect(h, nullptr, FALSE); }
+    if (cmd == 6006) {                                    // 4.30.0: ask for a name, then save
+        std::wstring nm;
+        if (PromptText(h, L"Save zone profile", L"Name this layout so you can apply it again later.", nm) && !nm.empty())
+            ZnSaveUserTpl(nm);
+        g_zeDirty = true; InvalidateRect(h, nullptr, FALSE);
+    }
+    else if (cmd >= 6400 && cmd < 6400 + (int)g_znUserTpl.size()) {   // 4.30.0: delete a profile
+        g_znUserTpl.erase(g_znUserTpl.begin() + (cmd - 6400)); ZnTplSave();
+        g_zeDirty = true; InvalidateRect(h, nullptr, FALSE);
+    }
+    else if (cmd >= 6300 && cmd < 6300 + (int)g_znUserTpl.size()) {   // 4.30.0: rename a profile
+        int i = cmd - 6300;
+        std::wstring nm = g_znUserTpl[i].name;
+        if (PromptText(h, L"Rename zone profile", L"A new name for this saved layout.", nm) && !nm.empty()) {
+            g_znUserTpl[i].name = nm; ZnTplSave();
+        }
+        g_zeDirty = true; InvalidateRect(h, nullptr, FALSE);
+    }
     else if (cmd >= 6000 && cmd < 6006) {
         ZnApplyTemplate(cmd - 6000);
         g_zeHot = -1; g_zeDirty = true;
@@ -15597,7 +15823,7 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (e == 2) strip = p.x <= mr.left + Sc(5) && (p.y >= wr.top - Sc(40) && p.y <= wr.bottom + Sc(40));
             else             strip = p.x >= mr.right - Sc(5) && (p.y >= wr.top - Sc(40) && p.y <= wr.bottom + Sc(40));
             bool inside = PtInRect(&wr, p) != FALSE;
-            if (!Dk().peek && strip) { Dk().peek = true; DockPlace(false); }
+            if (!Dk().peek && strip) { Dk().peek = true; AnimateWindow(Dk().wnd, 160, AW_SLIDE | ((e==0)?AW_VER_NEGATIVE:(e==1)?AW_VER_POSITIVE:(e==2)?AW_HOR_NEGATIVE:AW_HOR_POSITIVE) | AW_ACTIVATE); DockPlace(false); }   // 4.30.0: slide in
             else if (Dk().peek && !inside && !strip) { Dk().peek = false; DockPlace(false); }
         }
         if (need) InvalidateRect(h, nullptr, FALSE);
@@ -16002,6 +16228,123 @@ static void LayoutImport(HWND owner) {
         return;
     }
     ShowImportPreview(owner, text);                        // 4.29.0: choose Replace or Merge
+}
+
+// ------------------------------------------------------------------ registry backup / restore (4.30.0)
+// A full snapshot of every value under HKCU\Software\StarDesktop as text. Restoring wipes the key, re-applies
+// the snapshot, then restarts the shell so every subsystem reads the restored values cleanly.
+static std::wstring RegEsc(const std::wstring& s) {
+    std::wstring o;
+    for (wchar_t c : s) {
+        if (c == L'\\') o += L"\\\\";
+        else if (c == L'|') o += L"\\p";
+        else if (c == L'\r') o += L"\\r";
+        else if (c == L'\n') o += L"\\n";
+        else o += c;
+    }
+    return o;
+}
+static std::wstring RegUnEsc(const std::wstring& s) {
+    std::wstring o;
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'\\' && i + 1 < s.size()) {
+            wchar_t n = s[++i];
+            if (n == L'p') o += L'|';
+            else if (n == L'r') o += L'\r';
+            else if (n == L'n') o += L'\n';
+            else o += n;
+        } else o += s[i];
+    }
+    return o;
+}
+static bool RegSplit3(const std::wstring& line, std::wstring& f1, std::wstring& f2, std::wstring& f3) {
+    std::wstring cur; int pipes = 0;
+    for (size_t i = 0; i < line.size(); ++i) {
+        wchar_t c = line[i];
+        if (c == L'\\' && i + 1 < line.size()) { cur += c; cur += line[++i]; continue; }
+        if (c == L'|') {
+            ++pipes;
+            if (pipes == 1) { f1 = cur; cur.clear(); }
+            else if (pipes == 2) { f2 = cur; f3 = line.substr(i + 1); return true; }   // the rest is the value (may hold raw pipes)
+            else cur += c;
+        } else cur += c;
+    }
+    return false;
+}
+static std::wstring RegBackupText() {
+    std::wstring out = L"StarDesktop registry backup 1\r\n";
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REGKEY, 0, KEY_READ, &k) != ERROR_SUCCESS) return out;
+    wchar_t name[512];
+    for (DWORD i = 0; ; ++i) {
+        DWORD nsz = 512, type = 0;
+        if (RegEnumValueW(k, i, name, &nsz, nullptr, &type, nullptr, nullptr) != ERROR_SUCCESS) break;
+        std::wstring nm = name;
+        if (type == REG_SZ) {
+            out += L"S|" + RegEsc(nm) + L"|" + RegEsc(RegGetStr(nm.c_str())) + L"\r\n";
+        } else if (type == REG_DWORD) {
+            out += L"D|" + RegEsc(nm) + L"|" + std::to_wstring(RegGetDword(nm.c_str(), 0)) + L"\r\n";
+        } else if (type == REG_MULTI_SZ) {
+            auto v = RegGetMulti(nm.c_str());
+            std::wstring line = L"M|" + RegEsc(nm);
+            for (size_t j = 0; j < v.size(); ++j) { line += L"|"; line += RegEsc(v[j]); }
+            out += line + L"\r\n";
+        }
+    }
+    RegCloseKey(k);
+    return out;
+}
+static int RegApplyBackup(const std::wstring& text) {
+    int applied = 0;
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, REGKEY, 0, KEY_READ | KEY_SET_VALUE, &k) != ERROR_SUCCESS) return 0;
+    std::vector<std::wstring> names; wchar_t name[512];                     // wipe the key first
+    for (DWORD i = 0; ; ++i) {
+        DWORD nsz = 512;
+        if (RegEnumValueW(k, i, name, &nsz, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+        names.push_back(name);
+    }
+    for (auto& n : names) RegDeleteValueW(k, n.c_str());
+    size_t pos = 0;                                                          // then re-apply the snapshot
+    while (pos < text.size()) {
+        size_t nl = text.find(L"\r\n", pos);
+        std::wstring line = (nl == std::wstring::npos) ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = (nl == std::wstring::npos) ? text.size() : nl + 2;
+        std::wstring f1, f2, f3;
+        if (!RegSplit3(line, f1, f2, f3)) continue;
+        f2 = RegUnEsc(f2);
+        if (f1 == L"S") { RegSetStr(f2.c_str(), RegUnEsc(f3)); ++applied; }
+        else if (f1 == L"D") { RegSetDword(f2.c_str(), (DWORD)wcstoul(RegUnEsc(f3).c_str(), nullptr, 10)); ++applied; }
+        else if (f1 == L"M") {
+            std::vector<std::wstring> elems; std::wstring cur;
+            for (wchar_t c : f3) { if (c == L'|') { elems.push_back(RegUnEsc(cur)); cur.clear(); } else cur += c; }
+            if (!cur.empty()) elems.push_back(RegUnEsc(cur));
+            RegSetMulti(f2.c_str(), elems); ++applied;
+        }
+    }
+    RegCloseKey(k);
+    return applied;
+}
+static void RegBackupFile(HWND owner) {
+    std::wstring path;
+    if (!PickSavePath(owner, path)) return;
+    bool ok = WriteTextFile(path, RegBackupText());
+    MessageBoxW(owner, ok ? (L"Every StarDesktop setting was written to\n" + path).c_str()
+                          : L"That file could not be written.",
+                L"Back up settings", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
+}
+static void RegRestoreFile(HWND owner) {
+    std::wstring path;
+    if (!PickFile(owner, L"StarDesktop backup\0*.txt\0All files\0*.*\0", path)) return;
+    std::wstring text;
+    if (!ReadTextFile(path, text) || text.rfind(L"StarDesktop registry backup 1", 0) != 0) {
+        MessageBoxW(owner, L"That file holds no StarDesktop settings backup.", L"Restore settings", MB_OK | MB_ICONWARNING | MB_TOPMOST);
+        return;
+    }
+    int n = MessageBoxW(owner, L"This replaces every setting with the backup, then restarts StarDesktop.\n\nContinue?", L"Restore settings", MB_YESNO | MB_ICONWARNING | MB_TOPMOST);
+    if (n != IDYES) return;
+    RegApplyBackup(text);
+    RequestRestart();
 }
 
 // ------------------------------------------------------------------ import preview (4.29.0)
@@ -18425,6 +18768,11 @@ static void RunSelfTestRender() {
                 okl = STRenderLaunch(hl) && okl;
                 shotTo(L"-folder");
             }
+            // 4.30.0: visual edit mode - the accent bar across the top and the edit banner instead of the hint
+            g_lpEdit = true; g_lpFolder = -1; g_lpQuery.clear(); LpView(); g_lpSel = -1; g_lpHot = -1;
+            okl = STRenderLaunch(hl) && okl;
+            shotTo(L"-edit");
+            g_lpEdit = false;
             g_lpItems = savedItems;
             g_lpQuery = sq; g_lpPage = sp; g_lpSel = ss; g_lpHot = sh; g_lpFolder = sf; LpView();
             DestroyWindow(hl);
@@ -19670,6 +20018,28 @@ static int RunSelfTest() {
         STCheck(hasSet, L"the layout export carries UI mode and accent", hasSet ? L"" : L"missing SET lines");
         bool hasHk = bundle.find(L"HK|") != std::wstring::npos;
         STCheck(hasHk, L"the layout export carries the hotkey map", hasHk ? L"" : L"missing HK lines");
+        // 4.30.0: per-desktop wallpaper persistence (the paint needs GDI+, so only the registry round-trip here)
+        RegSetStr(L"VdWallpaper0", L"C:\\pics\\a.png");
+        RegSetDword(L"VdWallpaperMode0", 2);
+        STCheck(VdWallpaperRaw(0) == L"C:\\pics\\a.png", L"a per-desktop wallpaper path is read back", VdWallpaperRaw(0));
+        STCheck(VdWallpaperModeRaw(0) == 2, L"a per-desktop wallpaper mode is read back", std::to_wstring(VdWallpaperModeRaw(0)));
+        { HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, REGKEY, 0, KEY_SET_VALUE, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, L"VdWallpaper0"); RegDeleteValueW(k, L"VdWallpaperMode0"); RegCloseKey(k); } }
+        STCheck(VdWallpaperRaw(0).empty(), L"a desktop with no wallpaper of its own reads back empty", VdWallpaperRaw(0));
+        // 4.30.0: a lang.ini override wins, and clearing it restores the built-in string
+        const wchar_t* trBase = Tr(T_SETTINGS);
+        g_trOver[trBase] = L"ZZOVERRIDE";
+        STCheck(wcscmp(Tr(T_SETTINGS), L"ZZOVERRIDE") == 0, L"a lang.ini override replaces the built-in string", Tr(T_SETTINGS));
+        g_trOver.clear();
+        STCheck(wcscmp(Tr(T_SETTINGS), trBase) == 0, L"clearing the override restores the built-in string", Tr(T_SETTINGS));
+        // 4.30.0: the registry backup encoding round-trips values that hold separators and line breaks
+        std::wstring nasty = L"a|b\\c\r\nd";
+        STCheck(RegUnEsc(RegEsc(nasty)) == nasty, L"registry backup escaping survives separators and line breaks", L"");
+        {
+            std::wstring a, b, c;
+            bool ok = RegSplit3(L"S|Foo\\pBar|value\\nwith\\rbreaks", a, b, c);
+            STCheck(ok && a == L"S" && RegUnEsc(b) == L"Foo|Bar" && RegUnEsc(c) == L"value\nwith\rbreaks",
+                    L"registry backup line parsing keeps pipes and newlines inside a value", L"");
+        }
     }
 
     // ---- mission control (4.27.0)
@@ -20060,6 +20430,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_recent = RegGetMulti(L"Recent");
     g_wallPath = RegGetStr(L"Wallpaper");
     g_wallMode = (int)RegGetDword(L"WallpaperMode", 0); if (g_wallMode < 0 || g_wallMode > 4) g_wallMode = 0;
+    g_wallGlobalPath = g_wallPath; g_wallGlobalMode = g_wallMode;   // 4.30.0
     g_slideMin = (int)RegGetDword(L"SlideshowMinutes", 0);
     g_barTop = RegGetDword(L"BarTop", 0) != 0;
     g_barH = (int)RegGetDword(L"BarHeight", 40); if (g_barH < BAR_H_MIN || g_barH > BAR_H_MAX || g_barH > g_scrH / 3) g_barH = 40;
@@ -20112,6 +20483,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_lpWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_LP, L"", WS_POPUP, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);   // 4.26.0: the launchpad, sized when it opens
     if (g_lpWnd) { SetLayeredWindowAttributes(g_lpWnd, 0, 238, LWA_ALPHA); DragAcceptFiles(g_lpWnd, TRUE); }   // 4.29.0: accept dropped files
     LpLoadFolderLinks();                                           // 4.29.0: restore folders' dropped-file shortcuts
+    g_lpEdit = RegGetDword(L"LpEdit", 0) != 0;                    // 4.30.0: resume visual edit mode if it was left on
     g_mcWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_MC, L"", WS_POPUP, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);   // 4.27.0: mission control, filled when it opens
     g_zoneWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_ZONES, L"", WS_POPUP, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);   // 4.27.0: the zone editor
     if (g_zoneWnd) SetLayeredWindowAttributes(g_zoneWnd, 0, 236, LWA_ALPHA);
@@ -20157,6 +20529,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_wallFollow) SyncSystemWallpaper(nullptr, true); else LoadWallpaper();
     SetTimer(g_desktop, 4, 10000, nullptr);
     SetTimer(g_desktop, 7, 1000, nullptr);          // widget clock / system stats tick
+    SetTimer(g_desktop, 9, 60000, nullptr);          // 4.30.0: auto light/dark check
     if (g_slideMin > 0) SetSlideshow(g_desktop, g_slideMin);
     EnumDesktop(g_desktop);
 
