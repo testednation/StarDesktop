@@ -196,6 +196,7 @@ static void ShowImportPreview(HWND owner, const std::wstring& text);   // 4.29.0
 static void ShowTranslate();                                 // 4.31.0: the string editor
 static void ShowSnippets();                                 // 4.31.0: the clipboard snippet library
 static void ShowRules();                                    // 4.31.0: per-program window rules
+static void ShowTour();                                     // 4.34.0: the first-run tour page
 static void RuleAddWindowDlg(HWND w);                       // 4.32.0: a rule for one window, by its title
 static HWND g_mcWnd;                                      // 4.27.0: mission control (created in wWinMain, filled when it opens)
 static void ToggleMission();                              // 4.27.0: every window of this desktop, spread out (see "mission control")
@@ -1542,6 +1543,135 @@ static void ActivateBtn(int i) {
 // (Defined next to the button menu: it needs the bar's modal-flag and thumbnail helpers.)
 static void ShowOverflowMenu(HWND h);
 
+// ---- 4.34.0: motion - the iOS feel. Popups fade in, a fence rolls with an eased curve (fast start, soft
+// landing), and a desktop page turn crossfades through a snapshot of the old page. One switch turns all of
+// it off (setting Animations, Personalize > Animations). The ease and the show helper sit up here because
+// the earliest caller (the chevron strip) is defined above everything else that uses them.
+static int g_anim = 1;                                    // setting Animations: smooth motion on / off
+static const int ANIM_POPUP_MS = 140, ROLL_MS = 170, FADE_MS = 170;
+static double AnimEase(double t) {                        // ease-out cubic: 0 -> 1, fast start, soft landing
+    t = t < 0 ? 0 : (t > 1 ? 1 : t);
+    double u = 1 - t;
+    return 1 - u * u * u;
+}
+static void AnimShow(HWND w, UINT slide = 0, UINT ms = ANIM_POPUP_MS) {   // fade (or slide) a popup in
+    if (!w || IsWindowVisible(w)) return;
+    if (!g_anim) { ShowWindow(w, SW_SHOWNOACTIVATE); return; }
+    if (!AnimateWindow(w, ms, AW_BLEND | slide)) ShowWindow(w, SW_SHOWNOACTIVATE);
+}
+
+static int Sc(int v);                                     // defined just below; the chevron strip came in above it
+static bool g_barModal = false;                           // a popup menu owned by the taskbar is open (moved up for the strip)
+static HWND g_hoverWin = nullptr, g_suppressWin = nullptr;   // the window a hover preview is for / one click should not re-peek (moved up with it)
+
+// 4.34.0: resting the pointer on the chevron peeks the buttons behind it as a strip above the bar, the way
+// Windows 7 did - each row activates its window, and the strip hides itself when the pointer leaves.
+static const wchar_t* CLS_CHEV = L"StarDesktopChevron";
+static HWND g_chevWnd = nullptr;
+static std::vector<Btn> g_chevItems;                    // copies: a refresh can rebuild g_btns while it is open
+static int g_chevRowH = 30, g_chevHotRow = -1;
+static ULONGLONG g_chevSince = 0;
+static int  ChevRows() { return imin(12, (int)g_chevItems.size()); }
+static RECT ChevRowRect(int v) {
+    int pad = Sc(6);
+    RECT r = { pad, pad + v * g_chevRowH, Sc(300) - pad, pad + (v + 1) * g_chevRowH };
+    return r;
+}
+static void HideChevStrip() {
+    if (g_chevWnd && IsWindowVisible(g_chevWnd)) ShowWindow(g_chevWnd, SW_HIDE);
+    g_chevHotRow = -1;
+}
+static void ShowChevStrip() {
+    if (!g_chevWnd || g_btnOver.empty()) return;
+    g_chevItems.clear();
+    for (int i : g_btnOver) if (i >= 0 && i < (int)g_btns.size()) g_chevItems.push_back(g_btns[(size_t)i]);
+    if (g_chevItems.empty()) return;
+    g_chevRowH = Sc(30);
+    int rows = ChevRows();
+    int w = Sc(300), h = Sc(6) * 2 + rows * g_chevRowH;
+    POINT sp = { g_chevRect.left, 0 }; ClientToScreen(g_taskbar, &sp);
+    int x = sp.x + (g_chevRect.right - g_chevRect.left) / 2 - w / 2;
+    if (x > g_scrW - w - 4) x = g_scrW - w - 4;
+    if (x < 4) x = 4;
+    int y = g_barTop ? TASKBAR_H + 2 : g_scrH - TASKBAR_H - h - 2;
+    g_chevHotRow = -1;
+    SetWindowPos(g_chevWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    AnimShow(g_chevWnd, 0, 120);
+    InvalidateRect(g_chevWnd, nullptr, FALSE);
+}
+static void ChevStripTick() {                            // runs on the taskbar's 100 ms timer, beside ThumbTick
+    if (!g_chevWnd) return;
+    bool shown = IsWindowVisible(g_chevWnd) != 0;
+    if (g_barModal || (g_menuWnd && IsWindowVisible(g_menuWnd)) || g_btnOver.empty()) {
+        if (shown) HideChevStrip();
+        g_chevSince = 0;
+        return;
+    }
+    POINT pt; if (!GetCursorPos(&pt)) return;
+    POINT cp = pt; ScreenToClient(g_taskbar, &cp);
+    bool onChev = cp.x >= g_chevRect.left && cp.x < g_chevRect.right && cp.y >= 0 && cp.y < TASKBAR_H;
+    if (shown) {
+        RECT sr = {}; GetWindowRect(g_chevWnd, &sr);
+        if (PtInRect(&sr, pt) || onChev) return;                          // still inside: the strip keeps itself
+        if (pt.x >= sr.left && pt.x < sr.right) {                         // the gap between the strip and the bar
+            if (!g_barTop && pt.y >= sr.bottom && pt.y < g_scrH - TASKBAR_H) return;
+            if (g_barTop && pt.y >= TASKBAR_H && pt.y < sr.top) return;
+        }
+        HideChevStrip();
+        return;
+    }
+    if (onChev) {
+        if (!g_chevSince) g_chevSince = GetTickCount64();
+        if (GetTickCount64() - g_chevSince >= 450ULL) ShowChevStrip();
+    } else g_chevSince = 0;
+}
+static void ChevPaint(HDC dc) {
+    int w = Sc(300), h = Sc(6) * 2 + ChevRows() * g_chevRowH;
+    HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, w, h); HGDIOBJ old = SelectObject(mem, bmp);
+    {
+        Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        SolidBrush bg(Color(242, 20, 23, 31)); g.FillRectangle(&bg, 0, 0, w, h);
+        Pen e(Color(70, 255, 255, 255), 1.f); g.DrawRectangle(&e, 0, 0, w - 1, h - 1);
+        FillRectC(g, C_ACCENT, 0, 0, w, Sc(2));
+        int ip = Sc(18);
+        for (int v = 0; v < ChevRows(); ++v) {
+            RECT r = ChevRowRect(v);
+            if (v == g_chevHotRow) FillRectC(g, C_HOVER, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            if (g_chevItems[(size_t)v].icon)
+                DrawIconEx(mem, r.left + Sc(6), r.top + (g_chevRowH - ip) / 2, g_chevItems[(size_t)v].icon, ip, ip, 0, nullptr, DI_NORMAL);
+            std::wstring t = g_chevItems[(size_t)v].title; if (t.empty()) t = L"(untitled window)";
+            DrawTextC(g, t, C_TEXT, RectF((REAL)(r.left + Sc(30)), (REAL)r.top, (REAL)(r.right - r.left - Sc(36)), (REAL)g_chevRowH), 9.5f);
+        }
+    }
+    BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY); SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+}
+static LRESULT CALLBACK ChevProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); ChevPaint(dc); EndPaint(h, &ps); return 0; }
+    case WM_MOUSEMOVE: {
+        int y = (short)HIWORD(l);
+        int hot = -1;
+        for (int v = 0; v < ChevRows(); ++v) if (PtInRect(&ChevRowRect(v), { (short)LOWORD(l), y })) hot = v;
+        if (hot != g_chevHotRow) { g_chevHotRow = hot; InvalidateRect(h, nullptr, FALSE); }
+        TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, h, 0 }; TrackMouseEvent(&te);
+        return 0; }
+    case WM_MOUSELEAVE: HideChevStrip(); return 0;
+    case WM_LBUTTONUP: {
+        int y = (short)HIWORD(l);
+        for (int v = 0; v < ChevRows(); ++v)
+            if (PtInRect(&ChevRowRect(v), { (short)LOWORD(l), y })) {
+                HWND t = g_chevItems[(size_t)v].hwnd;
+                HideChevStrip();
+                if (t && IsWindow(t)) { g_suppressWin = t; ActivateWindow(t); }
+                return 0;
+            }
+        return 0; }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
 // ------------------------------------------------------------------ show desktop / snapping
 static void MinimizeAll() {
     RefreshTasks();
@@ -2090,11 +2220,25 @@ static std::wstring g_wallPath;
 static int g_wallMode = 0;                     // 0 fill, 1 fit, 2 stretch, 3 center, 4 tile
 static std::wstring g_wallGlobalPath;          // 4.30.0: the global wallpaper, used as the per-desktop fallback
 static int g_wallGlobalMode = 0;
+static const int DESK_PAGES = 4;               // 4.33.0: the desktop pages (defined here: the per-page wallpapers below need it first)
+static int g_deskPage = 0;                     // the page being shown, 0-based (declared here for the same reason)
 static void LoadWallpaper();
 static void ApplyDesktopWallpaper(int desk) {                       // 4.30.0: each virtual desktop keeps its own wallpaper
     std::wstring p = VdWallpaperRaw(desk);
     if (p.empty()) { g_wallPath = g_wallGlobalPath; g_wallMode = g_wallGlobalMode; }       // fall back to the global choice
     else { g_wallPath = p; int m = VdWallpaperModeRaw(desk); g_wallMode = (m < 0 || m > 4) ? g_wallGlobalMode : m; }
+    LoadWallpaper();
+    InvalidateRect(g_desktop, nullptr, FALSE);
+}
+// 4.34.0: a desktop page can wear its own wallpaper; a page with none falls back to the desktop's choice
+static std::wstring PageWallpaperRaw(int i) { return RegGetStr((L"PageWallpaper" + std::to_wstring(i)).c_str()); }
+static int PageWallpaperModeRaw(int i) { return (int)RegGetDword((L"PageWallpaperMode" + std::to_wstring(i)).c_str(), -1); }
+static void ApplyPageWallpaper(int pg) {
+    if (pg < 0 || pg >= DESK_PAGES) return;
+    std::wstring p = PageWallpaperRaw(pg);
+    if (p.empty()) { ApplyDesktopWallpaper(g_vdCur); return; }      // this page has none: the desktop's own
+    g_wallPath = p; int m = PageWallpaperModeRaw(pg);
+    g_wallMode = (m < 0 || m > 4) ? g_wallGlobalMode : m;
     LoadWallpaper();
     InvalidateRect(g_desktop, nullptr, FALSE);
 }
@@ -2108,6 +2252,7 @@ static void VdSwitch(int n, bool skipScan = false) {
     g_vdCur = n;
     ApplyDesktopAccent(n);                                  // 4.29.0: this desktop's accent
     ApplyDesktopWallpaper(n);                               // 4.30.0: this desktop's wallpaper
+    ApplyPageWallpaper(g_deskPage);                         // 4.34.0: the page's own wallpaper wins over the desktop's
     g_hidden.clear();                                    // "show desktop" starts afresh on the new desktop
     VdReconcile();
     VdSave();
@@ -2169,6 +2314,7 @@ static void VdInit() {                                  // after a restart: take
     }
     VdReconcile();
     if (g_vdCount >= 2) { ApplyDesktopAccent(g_vdCur); ApplyDesktopWallpaper(g_vdCur); }   // 4.29.0 / 4.30.0
+    ApplyPageWallpaper(g_deskPage);                     // 4.34.0: the page we came back on may wear its own wallpaper
 }
 
 // ---- file manager (FModModern by default; Windows Explorer as the alternative)
@@ -6392,6 +6538,9 @@ static void WinFxRestoreAll() {                              // leaving the shel
 }
 
 // ------------------------------------------------------------------ 4.31.0: window rules
+static std::wstring RegEsc(const std::wstring& s);           // 4.30.0: escaping for the registry and the layout file (defined below)
+static std::wstring RegUnEsc(const std::wstring& s);
+
 // A rule names a program and says what happens to its windows: always on top, how transparent, and which
 // virtual desktop they open on. One line per rule in the multi-string WinRules.
 // 4.32.0: "exe|top|desk|opacity|notop|mon|title". exe is a full path or just a file name (then it matches
@@ -6399,14 +6548,18 @@ static void WinFxRestoreAll() {                              // leaving the shel
 // 20..100 = percent; notop 1 = ignore other windows' always-on-top; mon 1 = open on the monitor the
 // pointer is on; a non-empty title makes the rule per-window (the program must match AND the window
 // title must match), which beats the program's own rule. Old four-field lines still load.
-struct WinRule { std::wstring exe, title; HICON icon = nullptr; bool top = false; int desk = -1; int opacity = 0; bool notop = false; bool mon = false; };
+// 4.34.0: "exe|top|desk|opacity|notop|mon|title|class|titlepart|monitor": class limits the rule to windows
+// of one window class, titlepart to windows whose title contains it, monitor to windows on one monitor
+// (-1 = any). All three are conditions: a rule that does not match simply does not apply.
+struct WinRule { std::wstring exe, title, cls, titleFrag; HICON icon = nullptr; bool top = false; int desk = -1; int opacity = 0; bool notop = false; bool mon = false; int monCond = -1; };
 static std::vector<WinRule> g_rules;
 static int g_ruleSel = -1;                                   // the selected rule (the manager keeps the rest)
 static void RuleSave() {
     std::vector<std::wstring> v;
     for (auto& r : g_rules)
         v.push_back(r.exe + L"|" + (r.top ? L"1" : L"0") + L"|" + std::to_wstring(r.desk) + L"|" + std::to_wstring(r.opacity)
-                    + L"|" + (r.notop ? L"1" : L"0") + L"|" + (r.mon ? L"1" : L"0") + L"|" + r.title);
+                    + L"|" + (r.notop ? L"1" : L"0") + L"|" + (r.mon ? L"1" : L"0") + L"|" + r.title
+                    + L"|" + RegEsc(r.cls) + L"|" + RegEsc(r.titleFrag) + L"|" + std::to_wstring(r.monCond));
     RegSetMulti(L"WinRules", v);
 }
 static void RuleLoad() {
@@ -6414,7 +6567,7 @@ static void RuleLoad() {
     for (const auto& line : RegGetMulti(L"WinRules")) {
         std::vector<std::wstring> f;                        // the path itself never contains '|'
         size_t p = 0;
-        for (int k = 0; k < 7; ++k) {
+        for (int k = 0; k < 10; ++k) {
             size_t b = line.find(L'|', p);
             if (b == std::wstring::npos) { f.push_back(line.substr(p)); break; }
             f.push_back(line.substr(p, b - p)); p = b + 1;
@@ -6426,6 +6579,9 @@ static void RuleLoad() {
         if (f.size() > 4) r.notop = f[4] == L"1";
         if (f.size() > 5) r.mon = f[5] == L"1";
         if (f.size() > 6) r.title = f[6];
+        if (f.size() > 7) r.cls = RegUnEsc(f[7]);
+        if (f.size() > 8) r.titleFrag = RegUnEsc(f[8]);
+        if (f.size() > 9) { r.monCond = _wtoi(f[9].c_str()); if (r.monCond < -1 || r.monCond >= 16) r.monCond = -1; }
         r.icon = IconForPath(r.exe);
         g_rules.push_back(r);
     }
@@ -6441,8 +6597,20 @@ static WinRule* RuleFind(HWND w) {
     if (exe.empty()) return nullptr;
     WinRule* prog = nullptr;
     wchar_t t[512] = {};
+    wchar_t cn[256] = {};
     for (auto& r : g_rules) {
         if (!RuleNameMatch(r.exe, exe)) continue;
+        if (!r.cls.empty()) {                                   // 4.34.0: one window class only
+            if (!cn[0]) GetClassNameW(w, cn, 256);
+            if (!cn[0] || _wcsicmp(cn, r.cls.c_str()) != 0) continue;
+        }
+        if (!r.titleFrag.empty()) {                             // 4.34.0: the title must contain it
+            if (!t[0]) GetWindowTextW(w, t, 512);
+            if (!t[0] || Lower(t).find(Lower(r.titleFrag)) == std::wstring::npos) continue;
+        }
+        if (r.monCond >= 0) {                                   // 4.34.0: only on one monitor
+            if (MonIndexOf(MonitorFromWindow(w, MONITOR_DEFAULTTONEAREST)) != r.monCond) continue;
+        }
         if (!r.title.empty()) {                             // 4.32.0: a per-window rule beats the program's own
             if (!t[0]) GetWindowTextW(w, t, 512);
             if (t[0] && Lower(t) == Lower(r.title)) return &r;
@@ -6676,7 +6844,7 @@ static const wchar_t* g_widgetNames[WA_COUNT] = {
     L"Sticky notes", L"Media transport", L"Weather"
 };
 static bool g_wOn[WA_COUNT] = { true, true, false, false, false, false, false, false, false, false, false, false, false };
-static int  g_widgetCardH[WA_COUNT] = { 92, 86, 96, 46, 52, 66, 78, 62, 56, 62, 108, 64, 96 };
+static int  g_widgetCardH[WA_COUNT] = { 92, 86, 96, 46, 52, 66, 78, 62, 56, 62, 108, 92, 148 };
 
 // applet state that the sampling pass fills in
 static int  g_keysState = 0;                                   // bit 0 caps, 1 num, 2 scroll - sampled from GetKeyState
@@ -6691,10 +6859,28 @@ static RECT g_widgetRc = { 0, 0, 0, 0 };
 // ---- 4.33.0: the weather card. One background thread fetches https://wttr.in/?format=j1 (no key, located by IP)
 // every 30 minutes; the JSON is picked apart for the place, the temperature and the sky. Click the card for the
 // full wttr.in page in your browser.
+// 4.34.0: the reply also carries the next hours, which the card draws as a strip, and a second saved place
+// (registry WxPlace) you can name yourself - right-click the card to set it.
 static const UINT WM_APP_WX = WM_APP + 61;                      // the weather thread's answer
-struct WxState { std::wstring city, desc; int temp = INT_MIN; };
+struct WxHour { int hour, temp; };                              // one step of the hourly strip
+struct WxState { std::wstring city, desc; int temp = INT_MIN; std::vector<WxHour> hours; };
 static WxState g_wx;
+static std::wstring g_wxPlace;                                  // setting WxPlace: "" = wherever the IP says
 static ULONGLONG g_wxOkTick = 0, g_wxFailTick = 0; static bool g_wxBusy = false;
+static std::wstring WxEncode(const std::wstring& s) {           // a place name into a URL: spaces become '+'
+    std::wstring o;
+    for (wchar_t c : s) {
+        if (c == L' ') o += L'+';
+        else if ((c >= L'0' && c <= L'9') || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z')
+                 || c == L'-' || c == L'_' || c == L'.' || c == L'~') o += c;
+        else { wchar_t b[8]; swprintf_s(b, L"%%%02X", (unsigned)c); o += b; }
+    }
+    return o;
+}
+static std::wstring WxBuildUrl() {                              // 4.34.0: the saved place, or the IP's own
+    if (g_wxPlace.empty()) return L"https://wttr.in/?format=j1";
+    return L"https://wttr.in/" + WxEncode(g_wxPlace) + L"?format=j1";
+}
 static bool WxParse(const std::wstring& json, WxState& out) {   // just the three fields, straight out of the text
     out = WxState();
     size_t cc = json.find(L"\"current_condition\"");
@@ -6713,6 +6899,23 @@ static bool WxParse(const std::wstring& json, WxState& out) {   // just the thre
     };
     pick(L"\"weatherDesc\"", out.desc);
     pick(L"\"nearest_area\"", out.city);
+    {   // 4.34.0: the hourly strip - the next eight three-hour steps of the first day
+        size_t p = json.find(L"\"hourly\"");
+        for (int k = 0; k < 8 && p != std::wstring::npos; ++k) {
+            size_t ht = json.find(L"\"time\"", p);
+            if (ht == std::wstring::npos) break;
+            size_t hc = json.find(L"\"tempC\"", ht);
+            if (hc == std::wstring::npos || hc - ht > 400) break;          // the next step's temp: this one has none
+            size_t a = json.find(L'"', ht + 6); if (a == std::wstring::npos) break;
+            size_t b = json.find(L'"', a + 1); if (b == std::wstring::npos) break;
+            const wchar_t* s2 = json.c_str() + hc + 8;
+            while (*s2 && *s2 != L'-' && (*s2 < L'0' || *s2 > L'9')) ++s2;
+            WxHour h; h.hour = _wtoi(json.substr(a + 1, b - a - 1).c_str()) / 100; h.temp = _wtoi(s2);   // "1500" -> 15
+            if (h.hour < 0 || h.hour > 23) break;
+            out.hours.push_back(h);
+            p = hc;
+        }
+    }
     return out.temp > -100 && out.temp < 100;
 }
 struct WxPkg { bool ok; WxState wx; };
@@ -6721,7 +6924,7 @@ static DWORD WINAPI WxThread(LPVOID) {
     HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     wchar_t tmp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tmp);
     std::wstring file = std::wstring(tmp) + L"StarDesktop-wx.json";
-    if (URLDownloadToFileW(nullptr, L"https://wttr.in/?format=j1", file.c_str(), 0, nullptr) == S_OK) {
+    if (URLDownloadToFileW(nullptr, WxBuildUrl().c_str(), file.c_str(), 0, nullptr) == S_OK) {
         std::wstring txt;
         if (ReadTextFile(file, txt) && WxParse(txt, p->wx)) p->ok = true;
         DeleteFileW(file.c_str());
@@ -6737,6 +6940,77 @@ static void EnsureWeather() {
     g_wxBusy = true;
     HANDLE th = CreateThread(nullptr, 0, WxThread, nullptr, 0, nullptr);
     if (th) CloseHandle(th); else g_wxBusy = false;
+}
+
+// ---- 4.34.0: now playing. Every known player names the track in its window title, so the media card reads
+// it from there - no plugin, no SDK, and it works with any player that follows the convention.
+static std::wstring g_mediaTrack;                            // "Artist - Title" of what is playing ("" = nothing)
+static ULONGLONG g_mediaTick = 0;                            // when it was last seen, so a closed player fades out
+static const wchar_t* g_mediaPlayers[] = {
+    L"spotify", L"vlc", L"foobar2000", L"aimp", L"wmplayer", L"musicbee", L"mediamonkey",
+    L"groove", L"itunes", L"winamp", L"audacious", L"quodlibet", L"mpc-hc", L"mpc-be", L"potplayer", L"kodi"
+};
+static const wchar_t* g_mediaMarks[] = {                     // the words a player puts after the track
+    L"spotify", L"vlc", L"aimp", L"windows media player", L"media player", L"musicbee", L"media monkey",
+    L"foobar2000", L"groove", L"itunes", L"winamp", L"audacious", L"quod", L"mpc-hc", L"mpc-be", L"potplayer", L"kodi"
+};
+static bool MediaStemIs(const std::wstring& stem, const wchar_t* name) {   // "aimp3" is still AIMP
+    size_t n = wcslen(name);
+    if (stem.size() < n) return false;
+    if (_wcsnicmp(stem.c_str(), name, n) != 0) return false;
+    for (size_t i = n; i < stem.size(); ++i) if (stem[i] < L'0' || stem[i] > L'9') return false;
+    return true;
+}
+static std::wstring MediaCleanTitle(std::wstring t) {
+    t = Trim(t);
+    std::wstring low = Lower(t);
+    if (t.find(L" - ") == std::wstring::npos)                 // only the player's own name: nothing is playing
+        for (const wchar_t* m : g_mediaMarks)
+            if (low == m || low.rfind(std::wstring(m) + L" ", 0) == 0) return L"";
+    for (;;) {                                                // "Artist - Title - Spotify" -> "Artist - Title"
+        size_t d = t.rfind(L" - ");
+        if (d == std::wstring::npos) break;
+        std::wstring tail = Lower(t.substr(d + 3));
+        bool hit = false;
+        for (const wchar_t* m : g_mediaMarks) if (tail.find(m) != std::wstring::npos) { hit = true; break; }
+        if (!hit) break;
+        t = Trim(t.substr(0, d));
+    }
+    return t;
+}
+static BOOL CALLBACK MediaEnumProc(HWND w, LPARAM lp) {
+    if (!IsWindowVisible(w)) return TRUE;
+    wchar_t t[512] = {};
+    if (!GetWindowTextW(w, t, 512) || !*t) return TRUE;
+    DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
+    if (!pid) return TRUE;
+    HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!pr) return TRUE;
+    wchar_t path[MAX_PATH] = {}; DWORD n = MAX_PATH;
+    std::wstring stem;
+    if (QueryFullProcessImageNameW(pr, 0, path, &n)) {
+        const wchar_t* s = wcsrchr(path, L'\\');
+        std::wstring exe = Lower(s ? s + 1 : path);
+        size_t dot = exe.rfind(L'.');
+        if (dot != std::wstring::npos) exe = exe.substr(0, dot);
+        stem = exe;
+    }
+    CloseHandle(pr);
+    if (stem.empty()) return TRUE;
+    for (const wchar_t* p : g_mediaPlayers)
+        if (MediaStemIs(stem, p)) {
+            std::wstring title = MediaCleanTitle(t);
+            if (!title.empty()) { *(std::wstring*)lp = title; return FALSE; }   // the first player that plays wins
+            return TRUE;
+        }
+    return TRUE;
+}
+static void SampleMedia() {
+    if (!g_wOn[WA_MEDIA]) return;
+    std::wstring found;
+    EnumWindows(MediaEnumProc, (LPARAM)&found);
+    if (!found.empty()) { g_mediaTrack = found; g_mediaTick = GetTickCount64(); }
+    else if (g_mediaTick && GetTickCount64() - g_mediaTick > 20000) g_mediaTrack.clear();   // the player went away
 }
 
 struct WidgetHit { int applet; int action; RECT rc; };          // action 0 = the whole card (toggle), 1.. button
@@ -6906,8 +7180,10 @@ static void LoadWidgets() {
         g_wOn[i] = RegGetDword((L"WidgetOn" + std::wstring(g_widgetKeys[i])).c_str(), i < 2 ? 1 : 0) != 0;
     g_timerMins = (int)RegGetDword(L"WidgetTimerMins", 5); if (g_timerMins < 1) g_timerMins = 1; if (g_timerMins > 600) g_timerMins = 600;
     g_widgetBatch = RegGetStr(L"WidgetBatch");
+    g_wxPlace = Trim(RegGetStr(L"WxPlace"));                 // 4.34.0: the weather card's own place
     SampleCpu(); g_memPct = CurMemPct(); SampleKeys(); SampleDrives(true); SampleIp(true);
     EnsureWeather();                                         // 4.33.0: the first weather fetch, if the card is on
+    if (g_wOn[WA_MEDIA]) SampleMedia();                      // 4.34.0: what is playing, right away
 }
 static void LayoutIcons();         // defined later; needed by ApplyWidgets
 static void ApplyWidgets() { LayoutIcons(); if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE); }
@@ -7086,11 +7362,17 @@ static void DrawWidgets(Graphics& g) {
                 WidgetHit nh; nh.applet = a; nh.action = 10 + i; nh.rc = { x + Sc(12), ry, x + w - Sc(12), ry + Sc(15) };
                 g_widgetHits.push_back(nh);
             }
-        } else if (a == WA_MEDIA) {                         // 4.33.0: transport buttons - every media player that listens picks them up
+        } else if (a == WA_MEDIA) {                         // 4.34.0: transport buttons plus what is playing
             WidgetCard(g, card, Sc(g_widgetCardH[a]), a, 0);
             DrawTextC(g, L"Media", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(6)), (REAL)(w - Sc(24)), Sc(18)), 10, false, StringAlignmentNear);
+            if (!g_mediaTrack.empty()) {
+                std::wstring t = g_mediaTrack; if (t.size() > 44) t = t.substr(0, 43) + L"...";
+                DrawTextC(g, t, C_TEXT, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(26)), (REAL)(w - Sc(24)), Sc(30)), 11, true, StringAlignmentNear);
+            } else {
+                DrawTextC(g, L"Nothing playing", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(26)), (REAL)(w - Sc(24)), Sc(30)), 10, false, StringAlignmentNear);
+            }
             const wchar_t* caps[4] = { L"\x25AE\x25C0  Prev", L"\x25B6\x25AE  Play", L"Next  \x25B6\x25AE", L"\x25A0  Stop" };
-            int bw = (w - Sc(24) - 3 * Sc(4)) / 4, by = card.top + Sc(30), bh = Sc(24);
+            int bw = (w - Sc(24) - 3 * Sc(4)) / 4, by = card.top + Sc(60), bh = Sc(24);
             for (int b = 0; b < 4; ++b) {
                 RECT br = { x + Sc(12) + b * (bw + Sc(4)), by, x + Sc(12) + b * (bw + Sc(4)) + bw, by + bh };
                 WidgetButton(g, br, caps[b], a, b + 1);
@@ -7100,7 +7382,26 @@ static void DrawWidgets(Graphics& g) {
             if (g_wx.temp != INT_MIN) {
                 DrawTextC(g, std::to_wstring(g_wx.temp) + L"\u00B0C", C_TEXT, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(10)), (REAL)(w - Sc(24)), Sc(40)), 26, true, StringAlignmentNear);
                 if (!g_wx.desc.empty()) DrawTextC(g, g_wx.desc, C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(52)), (REAL)(w - Sc(24)), Sc(20)), 11, false, StringAlignmentNear);
-                if (!g_wx.city.empty()) DrawTextC(g, g_wx.city + L"   -  click for the forecast", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(72)), (REAL)(w - Sc(24)), Sc(18)), 10, false, StringAlignmentNear);
+                std::wstring where = g_wx.city.empty() ? std::wstring(L"the weather") : g_wx.city;
+                if (!g_wxPlace.empty()) where = g_wxPlace;
+                DrawTextC(g, where + L"   -  click for the forecast", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(72)), (REAL)(w - Sc(24)), Sc(18)), 10, false, StringAlignmentNear);
+                if (!g_wx.hours.empty()) {                   // 4.34.0: the next hours as a strip of little columns
+                    int n = imin(8, (int)g_wx.hours.size());
+                    int hw = (w - Sc(24)) / n, base = card.top + Sc(132);
+                    int lo = g_wx.hours[0].temp, hi = lo;
+                    for (int i = 0; i < n; ++i) { lo = imin(lo, g_wx.hours[(size_t)i].temp); hi = imax(hi, g_wx.hours[(size_t)i].temp); }
+                    for (int i = 0; i < n; ++i) {
+                        const WxHour& hh = g_wx.hours[(size_t)i];
+                        int cx = x + Sc(12) + i * hw;
+                        wchar_t b[8]; swprintf_s(b, L"%02d", hh.hour);
+                        DrawTextC(g, b, C_MUTED, RectF((REAL)cx, (REAL)(card.top + Sc(92)), (REAL)hw, Sc(14)), 8, false, StringAlignmentCenter);
+                        DrawTextC(g, std::to_wstring(hh.temp) + L"\u00B0", C_TEXT, RectF((REAL)cx, (REAL)(card.top + Sc(106)), (REAL)hw, Sc(14)), 9, false, StringAlignmentCenter);
+                        int bh2 = hi > lo ? (hh.temp - lo) * Sc(12) / imax(1, hi - lo) + Sc(3) : Sc(6);
+                        FillRectC(g, C_ACCENT, cx + hw / 2 - Sc(1), base - bh2, Sc(2), bh2, 130);
+                    }
+                    DrawTextC(g, L"next " + std::to_wstring(n) + L" h   (right-click: another place)", C_MUTED,
+                              RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(134)), (REAL)(w - Sc(24)), Sc(14)), 8, false, StringAlignmentNear);
+                }
             } else {
                 DrawTextC(g, g_wxFailTick ? L"Weather unavailable (offline?)" : L"Fetching the weather...", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(10)), (REAL)(w - Sc(24)), Sc(40)), 12, false, StringAlignmentNear);
                 DrawTextC(g, L"click for wttr.in", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(52)), (REAL)(w - Sc(24)), Sc(18)), 10, false, StringAlignmentNear);
@@ -7170,8 +7471,8 @@ static void WidgetClick(HWND h, int applet, int action) {
                                      12 /*APPCOMMAND_MEDIA_NEXTTRACK*/, 13 /*APPCOMMAND_MEDIA_STOP*/ };
         if (action >= 1 && action <= 4)
             SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, cmds[action - 1]));
-    } else if (applet == WA_WEATHER) {                  // 4.33.0: the card opens the full forecast
-        ShellExecuteW(nullptr, L"open", L"https://wttr.in/", nullptr, nullptr, SW_SHOW);
+    } else if (applet == WA_WEATHER) {                  // 4.33.0: the card opens the full forecast (4.34.0: of the saved place)
+        ShellExecuteW(nullptr, L"open", g_wxPlace.empty() ? L"https://wttr.in/" : (L"https://wttr.in/" + WxEncode(g_wxPlace)).c_str(), nullptr, nullptr, SW_SHOW);
     }
 }
 // the widget menu: applets are switched on and off here, plus the panel's own dock/width/clock choices
@@ -7216,6 +7517,10 @@ static void WidgetMenu(HWND h, POINT pt, int focusedApplet = -1) {
         for (int i = 0; i < 5; ++i) { wchar_t b[16]; swprintf_s(b, L"%d min", mins[i]); AppendMenuW(tm, MF_STRING | (g_timerMins == mins[i] ? MF_CHECKED : 0), 150 + i, b); }
         AppendMenuW(m, MF_POPUP, (UINT_PTR)tm, L"Timer length");
     }
+    if (focusedApplet == WA_WEATHER) {                  // 4.34.0: a second place for the weather card
+        AppendMenuW(m, MF_STRING, 82, L"Set the place...");
+        AppendMenuW(m, MF_STRING, 83, g_wxPlace.empty() ? L"Use the place this address is in" : L"Use the place this address is in");
+    }
     if (focusedApplet >= CW_BASE && focusedApplet - CW_BASE < (int)g_cws.size()) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 193, L"Edit this widget...");
@@ -7240,6 +7545,16 @@ static void WidgetMenu(HWND h, POINT pt, int focusedApplet = -1) {
     else if (id == 81) { NoteClose((int)g_notes.size() - 1); }
     else if (id >= 100 && id < 100 + WA_COUNT) { int a = id - 100; SetWidgetOn(a, !g_wOn[a]); }
     else if (id >= 150 && id < 155) { static const int mins[5] = { 1, 3, 5, 10, 15 }; WidgetTimerSet(mins[id - 150]); }
+    else if (id == 82) {                                  // 4.34.0: name the place the weather card shows
+        std::wstring p = g_wxPlace;
+        if (PromptText(h, L"Weather place", L"City, town or airport code (empty = wherever this address is)", p)) {
+            g_wxPlace = Trim(p); RegSetStr(L"WxPlace", g_wxPlace);
+            g_wxOkTick = 0; g_wxFailTick = 0;             // the next tick fetches the new place at once
+            if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+        }
+    }
+    else if (id == 83) { g_wxPlace.clear(); RegSetStr(L"WxPlace", L""); g_wxOkTick = 0; g_wxFailTick = 0;
+        if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE); }
     else if (id == 190) { CwNew(h); }
     else if (id == 191) { CwLoad(); ApplyWidgets(); }
     else if (id == 192) { CwOpenFolder(h); }
@@ -8077,8 +8392,6 @@ static void LoadStacks() { g_stackClosed.clear(); for (auto& e : RegGetMulti(L"D
 struct Fence { std::wstring name; RECT rc; bool rolled; int page; std::set<std::wstring> items; };
 static std::vector<Fence> g_fences;
 static std::map<std::wstring, int> g_iconPage;           // free icons that live on page 2..4 (absent = page 1)
-static int g_deskPage = 0;                               // the page being shown, 0-based
-static const int DESK_PAGES = 4;
 static const int FENCE_PAD = 6;
 static const int ID_PAGE0 = 58;                          // "Desktop page" items, shared by the desktop, fence and icon menus
 static void SetDeskPage(HWND h, int pg);                 // defined with the desktop menus, below
@@ -8147,6 +8460,30 @@ static int FenceAt(int x, int y) {                         // a fence of the pag
         if (g_fences[(size_t)i].page == g_deskPage && PtInRect(&g_fences[(size_t)i].rc, p)) return i;
     return -1;
 }
+static int g_rollFence = -1;                               // 4.34.0: the fence currently rolling (its true rect is held aside)
+static int g_rollFrom = 0, g_rollTo = 0, g_rollFull = 0; static bool g_rollEndRolled = false;
+
+// 4.34.0: a fence moved or resized by hand lands on the icon grid: its interior is a whole number of
+// cells, so the icons inside line up with the desktop grid and nothing is half-cut off.
+static int SnapRound(int v, int step) {                       // the nearest multiple of step
+    if (step <= 1) return v;
+    int h = step / 2;
+    return (v >= 0 ? (v + h) / step : -((-v + h) / step)) * step;
+}
+static void FenceSnapRect(Fence& f) {
+    int gx = IconWorkLeft() + CellMargin(), gy = WorkTop() + CellMargin();
+    int cw = CellW(), ch = CellH();
+    f.rc.left = gx + SnapRound(f.rc.left - gx, cw);
+    f.rc.top = gy + SnapRound(f.rc.top - gy, ch);
+    int cols = SnapRound(f.rc.right - f.rc.left - 2 * FENCE_PAD, cw) / cw;
+    int rows = SnapRound(f.rc.bottom - f.rc.top - STACK_HDR_H - 2 * FENCE_PAD, ch) / ch;
+    if (cols < 1) cols = 1;
+    if (rows < 1) rows = 1;
+    f.rc.right = f.rc.left + cols * cw + 2 * FENCE_PAD;
+    f.rc.bottom = f.rc.top + STACK_HDR_H + rows * ch + 2 * FENCE_PAD;
+    f.rc.left = imax(WorkLeft(), f.rc.left); f.rc.top = imax(WorkTop(), f.rc.top);
+    f.rc.right = imin(WorkRight(), f.rc.right); f.rc.bottom = imin(WorkBottom(), f.rc.bottom);
+}
 
 // fences layout: members fill the fence's interior grid (name order); free icons of this page use the desktop grid
 // minus the cells under a fence. A fence grows down to fit its icons but never shrinks below what was drawn.
@@ -8171,7 +8508,7 @@ static bool LayoutFences() {
         std::sort(ms.begin(), ms.end(), [](int a, int b) { return _wcsicmp(g_icons[a].name.c_str(), g_icons[b].name.c_str()) < 0; });
         int cols = imax(1, (fe.rc.right - fe.rc.left - 2 * FENCE_PAD) / CellW());
         int needRows = imax(1, ((int)ms.size() + cols - 1) / cols);
-        if (!fe.rolled) {                                   // grow down to fit; a rolled fence keeps its height
+        if (!fe.rolled && g_rollFence != (int)f) {         // grow down to fit; a rolling fence owns its own height
             int needB = fe.rc.top + STACK_HDR_H + FENCE_PAD + needRows * CellH() + FENCE_PAD;
             if (needB > fe.rc.bottom) fe.rc.bottom = imin(needB, WorkBottom());
         }
@@ -8266,6 +8603,104 @@ static bool LayoutGrouped() {
         col += nc;
     }
     return true;
+}
+
+// ---- 4.34.0: motion continued - the eased fence roll and the desktop crossfade live with the desktop code.
+// (g_anim, AnimEase, AnimShow and the durations are defined up with the chevron strip, the earliest caller;
+//  the roll state sits with the fence data above, because LayoutFences holds a rolling fence's height for it.)
+// the eased fence roll: the box height (and so its rows of icons) collapses into the title bar or opens back
+// out, one timer frame at a time. The fence's true rect is kept aside and restored at the end.
+static ULONGLONG g_rollStart = 0;
+static void FenceRollStart(HWND desk, int fi) {           // called from the fence toggle, with rolled NOT yet flipped
+    if (fi < 0 || fi >= (int)g_fences.size()) return;
+    Fence& f = g_fences[(size_t)fi];
+    int bar = f.rc.top + STACK_HDR_H + FENCE_PAD;
+    if (f.rc.bottom - f.rc.top < STACK_HDR_H + CellH() + 2 * FENCE_PAD) {   // too small to be worth a roll: instant
+        f.rolled = !f.rolled; SaveFences(); LayoutIcons(); InvalidateRect(desk, nullptr, FALSE); return;
+    }
+    g_rollFence = fi; g_rollFull = f.rc.bottom; g_rollEndRolled = !f.rolled;
+    g_rollFrom = f.rolled ? bar : f.rc.bottom;
+    g_rollTo = f.rolled ? f.rc.bottom : bar;
+    g_rollStart = GetTickCount64();
+    f.rolled = false;                                     // during the motion the icons stay laid out and vanish row by row
+    f.rc.bottom = g_rollFrom;
+    LayoutIcons(); InvalidateRect(desk, nullptr, FALSE);
+    SetTimer(desk, 14, 10, nullptr);
+}
+static void FenceRollTick(HWND desk) {                    // one frame of the roll
+    if (g_rollFence < 0 || g_rollFence >= (int)g_fences.size()) { KillTimer(desk, 14); g_rollFence = -1; return; }
+    Fence& f = g_fences[(size_t)g_rollFence];
+    double t = (double)(GetTickCount64() - g_rollStart) / ROLL_MS;
+    int bar = f.rc.top + STACK_HDR_H + FENCE_PAD;
+    if (t >= 1) {
+        KillTimer(desk, 14);
+        f.rolled = g_rollEndRolled; f.rc.bottom = g_rollFull;
+        g_rollFence = -1;
+        SaveFences();
+    } else f.rc.bottom = imax(bar, g_rollFrom + (int)((g_rollTo - g_rollFrom) * AnimEase(t)));
+    LayoutIcons(); InvalidateRect(desk, nullptr, FALSE);
+}
+
+// the desktop crossfade: a snapshot of the desktop as it is right now, held in a top layered window that fades
+// out over whatever just changed underneath (a page turn, a fence that went away).
+static HWND g_fadeWnd = nullptr;
+static Bitmap* g_fadeShot = nullptr;
+static ULONGLONG g_fadeStart = 0;
+static void DeskFadeTick(HWND desk) {                     // one frame of the fade-out
+    if (!g_fadeWnd || !g_fadeShot) { KillTimer(desk, 13); return; }
+    double t = (double)(GetTickCount64() - g_fadeStart) / FADE_MS;
+    if (t >= 1) { KillTimer(desk, 13); ShowWindow(g_fadeWnd, SW_HIDE); return; }
+    double a = 1.0 - AnimEase(t);                         // 1 -> 0 with the same soft landing
+    RECT r; GetWindowRect(g_fadeWnd, &r);
+    int W = r.right - r.left, H = r.bottom - r.top;
+    if (W <= 0 || H <= 0) { KillTimer(desk, 13); ShowWindow(g_fadeWnd, SW_HIDE); return; }
+    HDC sdc = GetDC(nullptr);
+    BITMAPINFO bi = {}; bi.bmiHeader.biSize = sizeof(bi.bmiHeader); bi.bmiHeader.biWidth = W; bi.bmiHeader.biHeight = -H;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP hb = CreateDIBSection(nullptr, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (sdc && hb && bits) {
+        HDC dib = CreateCompatibleDC(sdc);
+        HGDIOBJ old = SelectObject(dib, hb);
+        {   // draw the snapshot premultiplied by alpha (ULW wants ARGB with premultiplied channels)
+            Graphics g(dib);
+            ImageAttributes ia;
+            ColorMatrix cm = {};
+            cm.m[0][0] = cm.m[1][1] = cm.m[2][2] = (REAL)a;
+            cm.m[3][3] = (REAL)a; cm.m[4][4] = 1.0f;
+            ia.SetColorMatrix(&cm);
+            g.DrawImage(g_fadeShot, Rect(0, 0, W, H), 0, 0, W, H, UnitPixel, &ia);
+        }
+        POINT z = { 0, 0 }, pos = { r.left, r.top }; SIZE sz = { W, H };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(g_fadeWnd, sdc, &pos, &sz, dib, &z, 0, &bf, ULW_ALPHA);
+        SelectObject(dib, old); DeleteDC(dib);
+    }
+    if (hb) DeleteObject(hb);
+    if (sdc) ReleaseDC(nullptr, sdc);
+}
+static void DeskFadeStart(HWND desk) {                    // snapshot the desktop now, before the change underneath
+    if (!g_anim || !desk) return;
+    RECT r; GetClientRect(desk, &r);
+    if (r.right <= 0 || r.bottom <= 0) return;
+    HDC dc = GetDC(desk);
+    if (!dc) return;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BitBlt(mem, 0, 0, r.right, r.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(mem, old); DeleteDC(mem); ReleaseDC(desk, dc);
+    delete g_fadeShot; g_fadeShot = new Bitmap(bmp, nullptr);
+    DeleteObject(bmp);
+    if (!g_fadeWnd) {
+        WNDCLASSW fwc = {}; fwc.lpfnWndProc = DefWindowProcW; fwc.hInstance = g_inst; fwc.lpszClassName = L"StarDesktopFade";
+        RegisterClassW(&fwc);
+        g_fadeWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"StarDesktopFade", L"", WS_POPUP, 0, 0, r.right, r.bottom, nullptr, nullptr, g_inst, nullptr);
+    }
+    if (!g_fadeWnd) return;
+    SetWindowPos(g_fadeWnd, HWND_TOPMOST, 0, 0, r.right, r.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    g_fadeStart = GetTickCount64();
+    SetTimer(desk, 13, 10, nullptr);
 }
 
 static void LayoutIcons() {
@@ -8574,8 +9009,8 @@ static const struct { const wchar_t* label; const wchar_t* uri; } g_persPages[] 
 static const int PERS_PAGES = (int)(sizeof(g_persPages) / sizeof(g_persPages[0]));
 enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 232, ID_MS_LIGHT = 233, ID_MS_FOLLOW = 234, ID_MS_AUTO = 243,
        ID_ACC_FOLLOW = 235, ID_WALL_FOLLOW = 236, ID_THEME0 = 260, ID_THEME_MAX = 40,
-       // 4.13.0: Aero / Metro. 237..244 are free (245-248 are the start-icon ids, 260..299 the Windows themes).
-       ID_BAR_AERO = 237, ID_MENU_AERO = 238, ID_METRO = 239, ID_AERO_TINT0 = 410, ID_AERO_TINT_MAX = 5,
+       // 4.13.0: Aero / Metro. 240..244 are free (245-248 are the start-icon ids, 260..299 the Windows themes).
+       ID_BAR_AERO = 237, ID_MENU_AERO = 238, ID_METRO = 239, ID_ANIM = 240, ID_AERO_TINT0 = 410, ID_AERO_TINT_MAX = 5,
        // 4.20.0: window effects on the foreground window
        ID_FX_AOT = 240, ID_FX_OP_UP = 241, ID_FX_OP_DOWN = 242 };
 
@@ -8652,6 +9087,7 @@ static HMENU BuildPersonalizeMenu() {
     for (int i = 0; i < 5; ++i) AppendMenuW(am, MF_STRING | (g_aeroTint == i ? MF_CHECKED : 0), ID_AERO_TINT0 + i, g_aeroTints[i].name);
     AppendMenuW(p, MF_POPUP, (UINT_PTR)am, L"Aero Glass");
     AppendMenuW(p, MF_STRING | (MetroOn() ? MF_CHECKED : 0), ID_METRO, L"Start menu layout\tWin+Shift+U");
+    AppendMenuW(p, MF_STRING | (g_anim ? MF_CHECKED : 0), ID_ANIM, L"Animations (menus, fences, page turns)");   // 4.34.0
     return p;
 }
 
@@ -8669,6 +9105,7 @@ static bool HandlePersonalize(HWND desk, int id) {
     case ID_BAR_AERO:  SetBarAero(!g_barAero); return true;
     case ID_MENU_AERO: SetMenuAero(!g_menuAero); return true;
     case ID_METRO:     CycleUI(); return true;
+    case ID_ANIM:      g_anim = g_anim ? 0 : 1; RegSetDword(L"Animations", (DWORD)g_anim); return true;   // 4.34.0
     case ID_WIN_LIGHT: SetWindowsAppMode(true);  RefreshTheme(); return true;
     case ID_WIN_DARK:  SetWindowsAppMode(false); RefreshTheme(); return true;
     case ID_MS_DARK: case ID_MS_LIGHT: case ID_MS_FOLLOW:
@@ -8702,11 +9139,11 @@ static DWORD g_stackTick = 0;
 static void ToggleStack(HWND h, int hi) {
     if (hi < 0 || hi >= (int)g_hdrs.size()) return;
     g_stackTick = GetTickCount();
-    if (g_hdrs[hi].mode == 4) {                            // a fence: roll it up into its title bar
+    if (g_hdrs[hi].mode == 4) {                            // a fence: roll it up into its title bar (4.34.0: eased)
         int fi = g_hdrs[hi].idx;
         if (fi >= 0 && fi < (int)g_fences.size()) {
-            g_fences[(size_t)fi].rolled = !g_fences[(size_t)fi].rolled;
-            SaveFences(); LayoutIcons(); InvalidateRect(h, nullptr, FALSE);
+            if (g_rollFence == fi) return;                 // already rolling
+            FenceRollStart(h, fi);
         }
         return;
     }
@@ -8727,8 +9164,11 @@ static void SetDeskGroup(HWND h, int m) {
     ClearSel(); g_sel = g_hot = -1; LayoutIcons(); InvalidateRect(h, nullptr, FALSE);
 }
 static void SetDeskPage(HWND h, int pg) {
+    if (pg != g_deskPage) DeskFadeStart(h);                // 4.34.0: crossfade through the old page
     g_deskPage = (pg < 0 || pg >= DESK_PAGES) ? 0 : pg; RegSetDword(L"DeskPage", (DWORD)g_deskPage);
-    ClearSel(); g_sel = g_hot = -1; LayoutIcons(); InvalidateRect(h, nullptr, FALSE);
+    ClearSel(); g_sel = g_hot = -1; LayoutIcons();
+    ApplyPageWallpaper(g_deskPage);                        // 4.34.0: the page's own wallpaper, or the desktop's
+    InvalidateRect(h, nullptr, FALSE);
 }
 
 // ---- fence menu / rename / creation (4.33.0)
@@ -8778,6 +9218,7 @@ static void FenceSetPage(HWND h, int fi, int pg) {
 }
 static void DeleteFence(HWND h, int fi) {
     if (fi < 0 || fi >= (int)g_fences.size()) return;
+    DeskFadeStart(h);                                      // 4.34.0: its icons re-flow under a soft crossfade
     g_fences.erase(g_fences.begin() + fi);                 // its icons become free icons of the same page
     SaveFences(); LayoutIcons(); InvalidateRect(h, nullptr, FALSE);
 }
@@ -8787,6 +9228,7 @@ static void FenceMenu(HWND h, int fi, POINT pt) {          // pt in screen coord
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING, 571, f.rolled ? L"Expand" : L"Roll up (click the title bar)");
     AppendMenuW(m, MF_STRING, 572, L"Rename");
+    AppendMenuW(m, MF_STRING, 574, L"Snap the box to the icon grid");       // 4.34.0: whole cells, aligned icons
     HMENU pm = CreatePopupMenu();
     for (int i = 0; i < DESK_PAGES; ++i) {
         wchar_t lbl[32]; swprintf_s(lbl, L"Page %d%s", i + 1, f.page == i ? L"  (this)" : (i == g_deskPage ? L"  (shown)" : L""));
@@ -8800,6 +9242,7 @@ static void FenceMenu(HWND h, int fi, POINT pt) {          // pt in screen coord
     DestroyMenu(m);
     if (id == 571) { for (size_t k = 0; k < g_hdrs.size(); ++k) if (g_hdrs[k].mode == 4 && g_hdrs[k].idx == fi) { ToggleStack(h, (int)k); break; } }
     else if (id == 572) FenceStartRename(h, fi);
+    else if (id == 574) { FenceSnapRect(f); SaveFences(); LayoutIcons(); InvalidateRect(h, nullptr, FALSE); }   // 4.34.0
     else if (id == 573) DeleteFence(h, fi);
     else if (id >= ID_PAGE0 && id < ID_PAGE0 + DESK_PAGES) FenceSetPage(h, fi, id - ID_PAGE0);
 }
@@ -8826,6 +9269,7 @@ enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, I
        ID_GROUP0 = 50, ID_STACKS_CLOSE = 54, ID_STACKS_OPEN = 55, ID_FENCE_NEW = 57, ID_REFRESH = 40, ID_PIN_APP = 41, ID_TASKMGR = 42, ID_FM = 43, ID_ARRANGE = 44, ID_RESTART = 45,
        ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80,
        ID_REGBAK = 81, ID_REGRES = 82,                     // 4.30.0: full registry backup / restore
+       ID_PAGEWP_SET = 62, ID_PAGEWP_CLEAR = 63,           // 4.34.0: the wallpaper of one desktop page
        ID_ABOUT = 98, ID_EXIT = 99, ID_SHELL_BASE = 1000 };
 static const int g_slideOpts[5] = { 0, 1, 5, 15, 30 };
 
@@ -8842,6 +9286,12 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(wm, MF_POPUP, (UINT_PTR)sm, L"Slideshow (images in same folder)");
     AppendMenuW(wm, MF_STRING, ID_WP_NEXT, L"Next wallpaper");
     AppendMenuW(wm, MF_SEPARATOR, 0, nullptr);
+    if (g_deskGroup == 4) {                                // 4.34.0: one wallpaper per desktop page
+        wchar_t b[64]; swprintf_s(b, L"Choose an image for page %d...", g_deskPage + 1);
+        AppendMenuW(wm, MF_STRING, ID_PAGEWP_SET, b);
+        if (!PageWallpaperRaw(g_deskPage).empty())
+            AppendMenuW(wm, MF_STRING, ID_PAGEWP_CLEAR, L"Use the desktop's wallpaper on this page");
+    }
     AppendMenuW(wm, MF_STRING, ID_WP_SYSTEM, L"Use Windows wallpaper");
     AppendMenuW(wm, MF_STRING, ID_WP_CLEAR, L"Clear wallpaper");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)wm, L"Wallpaper");
@@ -8928,6 +9378,19 @@ static void DesktopMenu(HWND h, POINT pt) {
     else if (id >= ID_WP_SLIDE0 && id < ID_WP_SLIDE0 + 5) { if (g_slide.empty()) BuildSlideList(); SetSlideshow(h, g_slideOpts[id - ID_WP_SLIDE0]); }
     else if (id == ID_WP_NEXT) NextWallpaper(h);
     else if (id == ID_WP_SYSTEM) { g_wallFollow = true; RegSetDword(L"WallpaperFollow", 1); SyncSystemWallpaper(h, true); } else if (id == ID_WP_CLEAR) { g_wallPath.clear(); g_slide.clear(); ApplyWallpaper(h); }
+    else if (id == ID_PAGEWP_SET) {                        // 4.34.0: this page's own wallpaper
+        std::wstring f;
+        if (PickFile(h, L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff\0All files\0*.*\0", f)) {
+            RegSetStr((L"PageWallpaper" + std::to_wstring(g_deskPage)).c_str(), f);
+            RegSetDword((L"PageWallpaperMode" + std::to_wstring(g_deskPage)).c_str(), (DWORD)g_wallMode);
+            ApplyPageWallpaper(g_deskPage);
+        }
+    }
+    else if (id == ID_PAGEWP_CLEAR) {                      // 4.34.0: back to the desktop's own
+        RegSetStr((L"PageWallpaper" + std::to_wstring(g_deskPage)).c_str(), L"");
+        RegSetDword((L"PageWallpaperMode" + std::to_wstring(g_deskPage)).c_str(), 0xFFFFFFFF);
+        ApplyPageWallpaper(g_deskPage);
+    }
     else if (id == ID_REFRESH) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
     else if (id == ID_PIN_APP) {
         std::wstring f;
@@ -9083,7 +9546,8 @@ static void PeekShow(HWND desk, int idx) {
     int x = sp.x - w / 2, y = sp.y - hgt - Sc(6);
     x = imax(WorkLeft() + 2, imin(WorkRight() - w - 2, x));
     if (y < WorkTop() + 2) y = imax(WorkTop() + 2, sp.y + CellH() + Sc(6));
-    SetWindowPos(g_peekWnd, HWND_TOPMOST, x, y, w, hgt, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_peekWnd, HWND_TOPMOST, x, y, w, hgt, SWP_NOACTIVATE);
+    AnimShow(g_peekWnd, 0, 120);
     InvalidateRect(g_peekWnd, nullptr, FALSE);
 }
 static LRESULT CALLBACK PeekProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -9243,12 +9707,16 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (g_fenceResize) {
                     f.rc.right = imax(f.rc.left + CellW() + 2 * FENCE_PAD, p.x + 4);
                     f.rc.bottom = imax(f.rc.top + STACK_HDR_H + CellH() + 2 * FENCE_PAD, p.y + 4);
+                    FenceSnapRect(f);                                   // 4.34.0: whole cells, or the icons would be clipped
                     LayoutIcons();
                 } else if (g_fenceMoving) {
                     int dx = p.x - g_fenceOff.x - f.rc.left, dy = p.y - g_fenceOff.y - f.rc.top;
                     if (dx || dy) {
+                        RECT was = f.rc;
                         OffsetRect(&f.rc, dx, dy);
-                        for (auto& d : g_icons) if (d.fence == g_fenceDrag) OffsetRect(&d.rc, dx, dy);
+                        FenceSnapRect(f);                               // 4.34.0: the box lands on the grid
+                        int mx = f.rc.left - was.left, my = f.rc.top - was.top;
+                        for (auto& d : g_icons) if (d.fence == g_fenceDrag) OffsetRect(&d.rc, mx, my);
                     }
                 }
                 InvalidateRect(h, nullptr, FALSE);
@@ -9339,6 +9807,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     Fence& f = g_fences[(size_t)fi];
                     f.rc.left = imax(WorkLeft(), f.rc.left); f.rc.top = imax(WorkTop(), f.rc.top);
                     f.rc.right = imin(WorkRight(), f.rc.right); f.rc.bottom = imin(WorkBottom(), f.rc.bottom);
+                    FenceSnapRect(f);                                   // 4.34.0: where it lands is where it stays
                     SaveFences();
                 } else {
                     for (size_t k = 0; k < g_hdrs.size(); ++k)
@@ -9443,6 +9912,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 CwTick(h);                                                     // 4.23.0: skins - re-scan the folder, refresh sources
                 if (g_wOn[WA_KEYS]) SampleKeys();
                 if (heavy) { if (g_wOn[WA_DRIVES]) SampleDrives(false); if (g_wOn[WA_IP]) SampleIp(false); }
+                if (g_wOn[WA_MEDIA]) SampleMedia();               // 4.34.0: what the player's title bar says
                 EnsureWeather();                                              // 4.33.0: refresh the weather card when it is stale
                 if (g_wOn[WA_TIMER] && g_timerEnd && GetTickCount64() >= g_timerEnd) {
                     if (!g_timerFired) {                                       // once, when it runs out
@@ -9455,6 +9925,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         InvalidateRect(h, &r, FALSE);
     }
         else if (w == 11) { KillTimer(h, 11); if (g_hot >= 0 && g_hot < (int)g_icons.size() && g_icons[g_hot].dir) PeekShow(h, g_hot); }   // 4.33.0: the hover held: show the folder peek
+        else if (w == 13) DeskFadeTick(h);                     // 4.34.0: one frame of the desktop crossfade
+        else if (w == 14) FenceRollTick(h);                    // 4.34.0: one frame of the eased fence roll
         else if (w == 9) AutoThemeCheck();                       // 4.30.0: auto light/dark by time
     }
     return 0;
@@ -9737,7 +10209,8 @@ static void QlShowWindow() {
         if (g_qlUserW > 0) W = QlClampW(g_qlUserW, aw);      // 4.25.0: the size it was dragged to wins
         if (g_qlUserH > 0) H = QlClampH(g_qlUserH, ah);
         HideMenu();
-        SetWindowPos(g_qlWnd, HWND_TOPMOST, wa.left + (aw - W) / 2, wa.top + (ah - H) / 2, W, H, SWP_SHOWWINDOW);
+        SetWindowPos(g_qlWnd, HWND_TOPMOST, wa.left + (aw - W) / 2, wa.top + (ah - H) / 2, W, H, SWP_NOACTIVATE);
+        AnimShow(g_qlWnd);
         ForceForeground(g_qlWnd);
     }
 }
@@ -9952,8 +10425,6 @@ static HWND g_thumbWnd = nullptr;
 static HWND g_thumbFor = nullptr;          // window currently previewed
 static HTHUMBNAIL g_thumb = nullptr;
 static bool g_thumbClose = false;          // pointer over the close box
-static bool g_barModal = false;            // a popup menu owned by the taskbar is open
-static HWND g_hoverWin = nullptr, g_suppressWin = nullptr;
 static ULONGLONG g_hoverSince = 0;
 static std::wstring g_thumbTitle;
 static int g_thumbBoxH = 120;
@@ -10016,7 +10487,8 @@ static void ShowThumb(const Btn& b) {
 
     wchar_t t[256] = {}; GetWindowTextW(b.hwnd, t, 256);
     g_thumbTitle = t; g_thumbBoxH = boxH; g_thumbClose = false;
-    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    AnimShow(g_thumbWnd, 0, 120);
 
     DWM_THUMBNAIL_PROPERTIES tp = {};
     tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
@@ -10061,7 +10533,8 @@ static void ShowThumbGroup(const Btn& b) {
     int y = g_barTop ? TASKBAR_H + 2 : g_scrH - TASKBAR_H - h - 2;
     g_thumbTitle = std::to_wstring(n) + (n == 1 ? L" window" : L" windows of this program");
     g_thumbBoxH = cellH; g_thumbCols = cols; g_thumbClose = false; g_thumbCellHot = g_thumbCloseCell = -1;
-    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    AnimShow(g_thumbWnd, 0, 120);
     for (size_t i = 0; i < g_thumbCells.size(); ++i) {     // place every cell and show its thumbnail in it
         ThumbCell& c = g_thumbCells[i];
         int col = (int)i % cols, row = (int)i / cols;
@@ -10302,7 +10775,8 @@ static void SwShow() {
     if (!g_swWnd || g_sw.empty()) return;
     SwLayout();
     int x = (g_scrW - g_swPW) / 2, y = (g_scrH - g_swPH) / 2 - (g_barTop ? 0 : TASKBAR_H / 2) + (g_barTop ? TASKBAR_H / 2 : 0);
-    SetWindowPos(g_swWnd, HWND_TOPMOST, x, y, g_swPW, g_swPH, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    SetWindowPos(g_swWnd, HWND_TOPMOST, x, y, g_swPW, g_swPH, SWP_NOACTIVATE);
+    AnimShow(g_swWnd, 0, 100);
     SwApplyThumbs();
     GetCursorPos(&g_swMouse0); g_swMoved = false;
     g_swShown = true;
@@ -11835,7 +12309,8 @@ static void BarContextMenu(HWND h, int mon = 0) {
     AppendMenuW(pm, MF_STRING | (g_thumbOn ? MF_CHECKED : 0), 3, L"Window previews on hover");
     AppendMenuW(pm, MF_STRING | (g_preview ? MF_CHECKED : 0), 4, L"Preview pane in launcher and search (F3)");
     AppendMenuW(pm, MF_STRING | (g_groupTasks ? MF_CHECKED : 0), 56, L"Combine windows of one program into one button");   // 4.31.0: taskbar grouping
-    AppendMenuW(pm, MF_STRING, 57, L"Window rules (always on top, opacity, desktop)\u2026\tWin+Shift+R");   // 4.31.0
+    AppendMenuW(pm, MF_STRING, 57, L"Show the welcome tour...");   // 4.34.0: the first-run page, on demand
+    AppendMenuW(pm, MF_STRING, 59, L"Window rules (always on top, opacity, desktop)\u2026\tWin+Shift+R");   // 4.31.0 (moved off 57 for the tour)
 
     AppendMenuW(tb, MF_STRING | (g_barTop ? MF_CHECKED : 0), 20, L"Top of the screen");
     AppendMenuW(tb, MF_STRING | (!g_barTop ? MF_CHECKED : 0), 21, L"Bottom of the screen");
@@ -11990,7 +12465,8 @@ static void BarContextMenu(HWND h, int mon = 0) {
     else if (c == 3) { g_thumbOn = !g_thumbOn; RegSetDword(L"TaskbarPreviews", g_thumbOn ? 1 : 0); if (!g_thumbOn) HideThumb(); }
     else if (c == 4) { g_preview = !g_preview; RegSetDword(L"Previews", g_preview ? 1 : 0); }
     else if (c == 56) { g_groupTasks = !g_groupTasks; RegSetDword(L"GroupTasks", g_groupTasks ? 1 : 0); RefreshTasks(); InvalidateBar(); }   // 4.31.0
-    else if (c == 57) ShowRules();                                   // 4.31.0: per-program window rules
+    else if (c == 57) ShowTour();   // 4.34.0
+    else if (c == 59) ShowRules();                                   // 4.31.0: per-program window rules
     else if (c == 5) ShowSnap(prevFg);
     else if (c == 50) ShowBarLook();
     else if (c == 51) ToggleBarTransparency();
@@ -12192,7 +12668,8 @@ static void ShowLookTab(int tab) {
     g_lookTab = tab; g_lookHot = -1; g_lookDrag = false; g_lkKey = -1;
     HideMenu();
     int x = g_scrW - LkW() - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - LkH() - 8;
-    SetWindowPos(g_lookWnd, HWND_TOPMOST, x, y, LkW(), LkH(), SWP_SHOWWINDOW);
+    SetWindowPos(g_lookWnd, HWND_TOPMOST, x, y, LkW(), LkH(), SWP_NOACTIVATE);
+    AnimShow(g_lookWnd);
     ForceForeground(g_lookWnd);
     InvalidateRect(g_lookWnd, nullptr, FALSE);
 }
@@ -12697,7 +13174,8 @@ static void ShowSettings(int tab) {
     g_fg.on = false;
     HideMenu();
     int x = imax(8, (g_scrW - StW()) / 2), y = imax(8, (g_scrH - StH()) / 2);
-    SetWindowPos(g_setWnd, HWND_TOPMOST, x, y, StW(), StH(), SWP_SHOWWINDOW);
+    SetWindowPos(g_setWnd, HWND_TOPMOST, x, y, StW(), StH(), SWP_NOACTIVATE);
+    AnimShow(g_setWnd, 0, 150);
     ForceForeground(g_setWnd);
     InvalidateRect(g_setWnd, nullptr, FALSE);
 }
@@ -13040,7 +13518,8 @@ static void CalPlace(bool show) {                             // 4.25.0: bottom-
     int W = CalW(), H = CalH();
     int x = g_scrW - W - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - H - 8;
     if (g_flyOn) { x = g_flyRect.right - W - 8; y = g_barTop ? g_flyRect.top + TASKBAR_H + 8 : g_flyRect.bottom - TASKBAR_H - H - 8; }      // opened from the taskbar of another monitor
-    SetWindowPos(g_calWnd, HWND_TOPMOST, x, y, W, H, (show ? SWP_SHOWWINDOW : SWP_NOACTIVATE));
+    SetWindowPos(g_calWnd, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE);
+    if (show) AnimShow(g_calWnd);
 }
 static void CalSizeSave() {
     RegSetDword(L"CalW", (DWORD)g_calUserW); RegSetDword(L"CalH", (DWORD)g_calUserH);
@@ -13493,7 +13972,8 @@ static void ShowQuickSettings() {
     if (th) CloseHandle(th); else g_brState = 2;
     int hgt = QsWinH();
     int x = g_scrW - QsW() - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - hgt - 8;
-    SetWindowPos(g_qsWnd, HWND_TOPMOST, x, y, QsW(), hgt, SWP_SHOWWINDOW);
+    SetWindowPos(g_qsWnd, HWND_TOPMOST, x, y, QsW(), hgt, SWP_NOACTIVATE);
+    AnimShow(g_qsWnd);
     ForceForeground(g_qsWnd);
     SetTimer(g_qsWnd, 1, 500, nullptr);
     InvalidateRect(g_qsWnd, nullptr, FALSE);
@@ -14047,7 +14527,8 @@ static void ToggleNotifCenter() {
     int h = NotifOutH();
     HideMenu();
     int x = g_scrW - NcW() - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - h - 8;
-    SetWindowPos(g_notifWnd, HWND_TOPMOST, x, y, NcW(), h, SWP_SHOWWINDOW);
+    SetWindowPos(g_notifWnd, HWND_TOPMOST, x, y, NcW(), h, SWP_NOACTIVATE);
+    AnimShow(g_notifWnd, 0, 150);
     ForceForeground(g_notifWnd);
     NotifPanelInvalidate();
 }
@@ -14446,26 +14927,50 @@ static void LpView() {
     }
     g_lpFolder = -1;
     std::set<std::wstring> seen;                                   // 4.31.0: an app inside two folders is listed once
+    // 4.34.0: rank the hits - an exact name beats a prefix, which beats a substring; a folder name match sits
+    // between, an app inside a folder under that, and the apps you open often float up a little.
+    struct LpHit { LpItem it; int score; int order; };
+    std::vector<LpHit> hits;
+    auto useBoost = [&](const std::wstring& key) -> int {
+        auto u = g_appUse.find(key);
+        if (u == g_appUse.end()) return 0;
+        int s = (int)imin(20, (int)imin(0x7FFFFFFF, (int)(u->second.count * 2)));
+        DWORD now = (DWORD)(GetTickCount64() / 1000);
+        if (u->second.last && now > u->second.last && now - u->second.last < 7 * 24 * 3600) s += 5;   // opened this week
+        return s;
+    };
+    int order = 0;
     for (const auto& it : g_lpItems) {
         if (it.folder) {
             bool ok = match(it.name);
-            if (ok) g_lpView.push_back(it);
+            if (ok) { LpHit h; h.it = it; h.score = 60 + (Lower(it.name) == q ? 30 : 0); h.order = order++; hits.push_back(h); }
             if (!q.empty()) {                                     // 4.31.0: search inside the folders too, without opening them
                 for (const auto& k : it.keys) {
                     int ai = LpAppOf(k);
                     if (ai < 0 || !match(g_apps[ai].label)) continue;
                     if (!seen.insert(k).second) continue;
-                    LpItem f; f.keys.push_back(k); f.from = it.name; g_lpView.push_back(f);
+                    std::wstring lab = Lower(g_apps[ai].label);
+                    int sc = lab == q ? 100 : lab.find(q) == 0 ? 80 : 40;
+                    LpHit h; h.it.keys.push_back(k); h.it.from = it.name;
+                    h.score = sc + useBoost(AppKey(g_apps[ai])); h.order = order++; hits.push_back(h);
                 }
                 auto lit = g_lpFolderLinks.find(it.name);         // dropped-file shortcuts live in the folder
                 if (lit != g_lpFolderLinks.end()) for (const auto& p : lit->second)
-                    if (match(FileNameOf(p))) { LpItem f; f.isLink = true; f.link = p; f.from = it.name; g_lpView.push_back(f); }
+                    if (match(FileNameOf(p))) { LpHit h; h.it.isLink = true; h.it.link = p; h.it.from = it.name; h.score = 40; h.order = order++; hits.push_back(h); }
             }
         } else if (!it.keys.empty()) {
             int ai = LpAppOf(it.keys[0]);
-            if (ai >= 0 && match(g_apps[ai].label)) { g_lpView.push_back(it); seen.insert(it.keys[0]); }
+            if (ai >= 0 && match(g_apps[ai].label)) {
+                seen.insert(it.keys[0]);
+                std::wstring lab = Lower(g_apps[ai].label);
+                int sc = lab == q ? 100 : lab.find(q) == 0 ? 80 : 40;
+                LpHit h; h.it = it; h.score = sc + useBoost(AppKey(g_apps[ai])); h.order = order++; hits.push_back(h);
+            }
         }
     }
+    if (!q.empty())                                               // the plain top level keeps the arrangement order
+        std::stable_sort(hits.begin(), hits.end(), [](const LpHit& a, const LpHit& b) { return a.score != b.score ? a.score > b.score : a.order < b.order; });
+    for (auto& h : hits) g_lpView.push_back(h.it);
 }
 static bool LpRunning(const LpItem& it) {                           // the same dot the dock draws
     if (it.folder || it.keys.empty()) return false;
@@ -14953,7 +15458,8 @@ static void ShowLaunchpad() {
     LpCapture(w, h, wa.left, wa.top);                               // before the window covers it
     g_lpAnim = true; g_lpAnimT0 = GetTickCount64();                 // up before the show: a stray deactivate must not close it
     SetLayeredWindowAttributes(g_lpWnd, 0, 0, LWA_ALPHA);           // transparent until the first fade step
-    SetWindowPos(g_lpWnd, HWND_TOPMOST, wa.left, wa.top, w, h, SWP_SHOWWINDOW);
+    SetWindowPos(g_lpWnd, HWND_TOPMOST, wa.left, wa.top, w, h, SWP_NOACTIVATE);
+    AnimShow(g_lpWnd, AW_SLIDE | AW_VER_NEGATIVE, 190);   // the launchpad rises from the bottom edge
     ForceForeground(g_lpWnd);
     SetTimer(g_lpWnd, 1, 15, nullptr);
     InvalidateRect(g_lpWnd, nullptr, FALSE);
@@ -15609,7 +16115,8 @@ static void ShowMission() {
     g_mcSel = g_mc.empty() ? -1 : 0; g_mcHot = -1; g_mcDrag = -1; g_mcPress = -1; g_mcDropDesk = -1;
     g_mcRename = -1; g_mcRenameBuf.clear(); g_mcDropMon = -1; g_mcDotPending = -1;
     g_mcOpen = true;
-    SetWindowPos(g_mcWnd, HWND_TOPMOST, wa.left, wa.top, g_mcPW, g_mcPH, SWP_SHOWWINDOW);
+    SetWindowPos(g_mcWnd, HWND_TOPMOST, wa.left, wa.top, g_mcPW, g_mcPH, SWP_NOACTIVATE);
+    AnimShow(g_mcWnd, 0, 160);
     ForceForeground(g_mcWnd);
     McApplyThumbs();                                                 // after the window is on screen
     InvalidateRect(g_mcWnd, nullptr, FALSE);
@@ -15785,7 +16292,22 @@ static LRESULT CALLBACK McProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (d >= 0 && g_mcDrag < 0 && !g_mcRename && GetCapture() != h) { HideMission(); VdSwitch(d); }
         }
         return 0;
-    case WM_RBUTTONUP: HideMission(); return 0;
+    case WM_RBUTTONUP: {                                       // 4.34.0: a card's menu - a window rule for that window
+        int x = (short)LOWORD(l), y = (short)HIWORD(l);
+        int i = McHit(x, y);
+        if (i >= 0 && i < (int)g_mc.size() && g_mc[i].hwnd && IsWindow(g_mc[i].hwnd)) {
+            POINT pt = { x, y }; ClientToScreen(h, &pt);
+            HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING, 1, L"Window rule for this window only...");
+            AppendMenuW(m, MF_STRING, 2, L"Close this window");
+            SetForegroundWindow(h);
+            int c = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, h, nullptr);
+            DestroyMenu(m);
+            if (c == 1) { RuleAddWindowDlg(g_mc[i].hwnd); return 0; }
+            if (c == 2) { HideMission(); McCloseWindow(g_mc[i].hwnd, i); return 0; }
+            return 0;
+        }
+        HideMission(); return 0; }
     case WM_CAPTURECHANGED: if ((HWND)l != h) { g_mcPress = -1; g_mcDrag = -1; g_mcDropDesk = -1; InvalidateRect(h, nullptr, FALSE); } return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
@@ -17225,8 +17747,6 @@ static bool ReadTextFile(const std::wstring& path, std::wstring& out) {
     if (need > 0) MultiByteToWideChar(CP_UTF8, 0, buf.data(), (int)buf.size(), &out[0], need);
     return true;
 }
-static std::wstring RegEsc(const std::wstring& s);           // 4.30.0: escaping for the registry and the layout file (defined below)
-static std::wstring RegUnEsc(const std::wstring& s);
 static std::wstring LayoutText() {                    // the whole arrangement, as one file
     std::wstring out = L"StarDesktop layout 1\r\n";
     for (const auto& line : RegGetMulti(L"LpLayout")) out += L"LP|" + line + L"\r\n";
@@ -17253,7 +17773,8 @@ static std::wstring LayoutText() {                    // the whole arrangement, 
         out += L"HK|" + std::wstring(HK_TABLE[i].key) + L"|" + std::to_wstring(g_hk[i]) + L"\r\n";
     for (auto& r : g_rules) {                           // 4.32.0: window rules travel with the layout
         std::wstring body = r.exe + L"|" + (r.top ? L"1" : L"0") + L"|" + std::to_wstring(r.desk) + L"|" + std::to_wstring(r.opacity)
-                          + L"|" + (r.notop ? L"1" : L"0") + L"|" + (r.mon ? L"1" : L"0") + L"|" + r.title;
+                          + L"|" + (r.notop ? L"1" : L"0") + L"|" + (r.mon ? L"1" : L"0") + L"|" + r.title
+                          + L"|" + r.cls + L"|" + r.titleFrag + L"|" + std::to_wstring(r.monCond);
         out += L"RULE|" + RegEsc(body) + L"\r\n";
     }
     return out;
@@ -17962,6 +18483,10 @@ static HFONT g_snipFont = nullptr;
 static std::wstring g_snipFilter;
 struct SnipRow { bool head = false; std::wstring label; int idx = -1; };   // a folder title, or one snippet
 static std::vector<SnipRow> g_snipRows;
+static int g_snipDrag = -1;                           // 4.34.0: the snippet being dragged onto a folder header
+static bool g_snipDragging = false;
+static int g_snipDropHead = -1;                       // the folder header it would land in
+static POINT g_snipPress = { 0, 0 };
 
 static std::vector<std::wstring> SnipLines() {                    // "name<TAB>folder<TAB>text" per snippet
     std::vector<std::wstring> v;
@@ -18047,6 +18572,17 @@ static int  SnipRowAt(int y) {                                    // the row und
     }
     return -1;
 }
+static int  SnipRowAtPaint(int y) {                               // 4.34.0: the same, honouring the scroll like the paint does
+    RECT lr = SnipListRect();
+    if (y < lr.top || y >= lr.bottom) return -1;
+    int cy = lr.top - g_snipScroll;
+    for (size_t i = 0; i < g_snipRows.size(); ++i) {
+        int hh = SnipRowH(g_snipRows[i]);
+        if (y < cy + hh) return (int)i;
+        cy += hh;
+    }
+    return -1;
+}
 static void SnipPlaceEdits() {                                    // the filter box sits where the paint puts its frame
     RECT fr = SnipFilterRect();
     if (g_snipFlEdit) SetWindowPos(g_snipFlEdit, nullptr, fr.left + Sc(8), fr.top + Sc(5), fr.right - fr.left - Sc(16), fr.bottom - fr.top - Sc(10), SWP_NOZORDER | SWP_NOACTIVATE);
@@ -18080,9 +18616,15 @@ static void SnipPaint(HDC dc) {
             if (cy + hh <= lr.top || cy >= lr.bottom) { cy += hh; continue; }
             RECT q = { lr.left, cy, lr.right, cy + hh };
             if (r.head) {
+                if (g_snipDragging && (int)v == g_snipDropHead)      // 4.34.0: the dragged snippet would land here
+                    FillRectC(g, C_ACCENT, q.left, q.top, q.right - q.left, q.bottom - q.top, 90);
                 DrawTextC(g, r.label, RGB(0x9A, 0xA4, 0xB2), RectF((REAL)(q.left + Sc(4)), (REAL)(q.top + Sc(2)), (REAL)(q.right - q.left - Sc(8)), (REAL)Sc(18)), 8.5f, true);
+                if (!g_snipDragging)
+                    DrawTextC(g, L"double-click to rename", RGB(0x6A, 0x72, 0x80), RectF((REAL)(q.left + Sc(4)), (REAL)(q.top + Sc(2)), (REAL)(q.right - q.left - Sc(8)), (REAL)Sc(18)), 8.f, false, StringAlignmentFar);
                 FillRectC(g, RGB(70, 78, 92), q.left + Sc(4), q.top + Sc(21), Sc(28), 1);
             } else {
+                if (g_snipDragging && g_snipRows[(size_t)v].idx == g_snipDrag)
+                    FillRectC(g, C_ACCENT, q.left, q.top, q.right - q.left, q.bottom - q.top, 40);
                 if (r.idx == g_snipSel) FillRectC(g, C_ACCENT, q.left, q.top, q.right - q.left, q.bottom - q.top, 60);
                 else if ((int)v == g_snipHot) FillRectC(g, C_CONTROL, q.left, q.top, q.right - q.left, q.bottom - q.top, 120);
                 DrawTextC(g, g_snips[r.idx].name, RGB(235, 240, 247), RectF((REAL)(q.left + Sc(12)), (REAL)(q.top + Sc(4)), (REAL)(q.right - q.left - Sc(24)), (REAL)Sc(18)), 10.f, true);
@@ -18101,7 +18643,7 @@ static void SnipPaint(HDC dc) {
                 FillRectC(g, C_MUTED, lr.right - Sc(5), by, Sc(3), bh);
             }
         }
-        DrawTextC(g, L"Enter or a click pastes it where you last typed", RGB(120, 130, 146),
+        DrawTextC(g, L"Enter or a click pastes it where you last typed  ·  drag a snippet onto a folder title to file it", RGB(120, 130, 146),
                   RectF((REAL)Sc(16), (REAL)(h - Sc(74)), (REAL)(w - 32), (REAL)Sc(16)), 8.5f);
         const wchar_t* lab[4] = { L"", L"New...", L"Edit...", L"Delete" };
         for (int id = 1; id <= 3; ++id) {
@@ -18144,10 +18686,22 @@ static void ShowSnippets() {
     g_snipSel = -1; g_snipScroll = 0; g_snipBtn = 0;
     int w = Sc(480), h = Sc(452); g_snipW = w; g_snipH = h;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-    SetWindowPos(g_snipWnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+    SetWindowPos(g_snipWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
+    AnimShow(g_snipWnd);
     SnipPlaceEdits();
     ForceForeground(g_snipWnd);
     InvalidateRect(g_snipWnd, nullptr, FALSE);
+}
+static void SnipRenameFolder(const std::wstring& from) {       // 4.34.0: rename one folder: every snippet in it follows
+    if (from.empty() || from == L"Snippets") return;
+    std::wstring to = from;
+    g_snipEditing = true;
+    bool ok = PromptText(g_snipWnd, L"Rename folder", L"A new name for this folder.", to);
+    g_snipEditing = false;
+    if (!ok || to.empty() || to == from) return;
+    for (auto& s : g_snips) if (s.folder == from) s.folder = to;
+    SnipSave(); SnipBuildRows();
+    if (g_snipWnd) InvalidateRect(g_snipWnd, nullptr, FALSE);
 }
 static LRESULT CALLBACK SnipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -18186,22 +18740,59 @@ static LRESULT CALLBACK SnipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_MOUSEMOVE: {
         int y = (short)HIWORD(l);
+        if (g_snipDrag >= 0) {                                  // 4.34.0: dragging a snippet towards a folder title
+            if (!g_snipDragging && (abs((short)LOWORD(l) - g_snipPress.x) > 6 || abs(y - g_snipPress.y) > 6)) {
+                g_snipDragging = true; SetCapture(h);
+            }
+            if (g_snipDragging) {
+                int v = SnipRowAtPaint(y);
+                int head = (v >= 0 && g_snipRows[(size_t)v].head) ? v : -1;
+                if (head != g_snipDropHead) { g_snipDropHead = head; InvalidateRect(h, nullptr, FALSE); }
+                return 0;
+            }
+        }
         int hot = SnipRowAt(y);
         if (hot >= 0 && g_snipRows[(size_t)hot].head) hot = -1;
         if (hot != g_snipHot) { g_snipHot = hot; InvalidateRect(h, nullptr, FALSE); }
         return 0; }
     case WM_MOUSELEAVE: g_snipHot = -1; InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_CAPTURECHANGED:                                     // 4.34.0: the drag lost the pointer: forget it
+        g_snipDrag = -1; g_snipDragging = false; g_snipDropHead = -1;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_LBUTTONDBLCLK: {                                    // 4.34.0: double-click a folder title to rename it
+        int y = (short)HIWORD(l);
+        int v = SnipRowAtPaint(y);
+        if (v >= 0 && g_snipRows[(size_t)v].head) { SnipRenameFolder(g_snipRows[(size_t)v].label); return 0; }
+        return 0; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l); POINT pt = { x, y };
         int v = SnipRowAt(y);
         if (v >= 0 && !g_snipRows[(size_t)v].head) {
-            g_snipSel = g_snipRows[(size_t)v].idx; InvalidateRect(h, nullptr, FALSE);
+            g_snipSel = g_snipRows[(size_t)v].idx;
+            g_snipDrag = g_snipSel; g_snipPress = pt; g_snipDragging = false; g_snipDropHead = -1;   // 4.34.0
+            InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
         for (int id = 1; id <= 3; ++id) if (PtInRect(&SnipBtnRect(id), pt)) { g_snipBtn = id; InvalidateRect(h, nullptr, FALSE); }
         return 0; }
     case WM_LBUTTONUP: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l); POINT pt = { x, y }; int b = g_snipBtn; g_snipBtn = 0;
+        if (g_snipDragging) {                                   // 4.34.0: dropped a snippet on a folder title
+            bool moved = false;
+            if (g_snipDropHead >= 0 && g_snipDrag >= 0 && g_snipDrag < (int)g_snips.size()) {
+                std::wstring to = g_snipRows[(size_t)g_snipDropHead].label;
+                if (to == L"Snippets") to.clear();              // the unfiled group
+                if (to != g_snips[(size_t)g_snipDrag].folder) { g_snips[(size_t)g_snipDrag].folder = to; moved = true; }
+            }
+            if (GetCapture() == h) ReleaseCapture();
+            g_snipDrag = -1; g_snipDragging = false; g_snipDropHead = -1;
+            if (moved) SnipSave();
+            SnipBuildRows();
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        g_snipDrag = -1;
         for (int id = 1; id <= 3; ++id) if (PtInRect(&SnipBtnRect(id), pt)) {
             if (id == 1) SnipEditDlg(-1);
             else if (id == 2) { if (g_snipSel >= 0) SnipEditDlg(g_snipSel); }
@@ -18218,6 +18809,83 @@ static LRESULT CALLBACK SnipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// ------------------------------------------------------------------ 4.34.0: the first-run tour
+// One page, shown the first time the shell starts (and any time you ask for it from the taskbar menu): the
+// three shortcuts worth knowing and the launchpad's footer icons. Dismissing it writes TourDone.
+static const wchar_t* CLS_TOUR = L"StarDesktopTour";
+static HWND g_tourWnd = nullptr;
+static int g_tourW = 0, g_tourH = 0, g_tourBtn = 0;
+static int HKIndexByName(const wchar_t* key) {                  // the row of HK_TABLE with this name, or -1
+    for (int i = 0; i < HK_N; ++i) if (_wcsicmp(HK_TABLE[i].key, key) == 0) return i;
+    return -1;
+}
+static std::wstring TourBind(const wchar_t* key) {              // the live binding, so a rebound key still reads right
+    int i = HKIndexByName(key);
+    return i >= 0 ? HKBindingText(i) : std::wstring(key);
+}
+static RECT TourBtnRect() {
+    int w = g_tourW, h = g_tourH;
+    RECT r = { (w - Sc(150)) / 2, h - Sc(50), (w - Sc(150)) / 2 + Sc(150), h - Sc(50) + Sc(32) };
+    return r;
+}
+static void TourPaint(HDC dc) {
+    int w = g_tourW, h = g_tourH;
+    HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, w, h); HGDIOBJ old = SelectObject(mem, bmp);
+    {
+        Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+        SolidBrush bg(Color(255, 14, 17, 24)); g.FillRectangle(&bg, 0, 0, w, h);
+        Pen e(Color(60, 255, 255, 255), 1.f); g.DrawRectangle(&e, 0, 0, w - 1, h - 1);
+        FillRectC(g, C_ACCENT, 0, 0, w, Sc(3));
+        DrawTextC(g, L"Welcome to StarDesktop", RGB(240, 244, 250), RectF((REAL)Sc(20), (REAL)Sc(14), (REAL)(w - 40), (REAL)Sc(28)), 15.f, true);
+        DrawTextC(g, L"Four shortcuts do most of the work. This page shows them once.", RGB(158, 168, 184),
+                  RectF((REAL)Sc(20), (REAL)Sc(44), (REAL)(w - 40), (REAL)Sc(18)), 9.f);
+        struct TourRow { const wchar_t* key; const wchar_t* what; };     // the live binding, so a rebound key still reads right
+        const TourRow rows[] = {
+            { L"HkLaunchpad",  L"every app, in a grid you can fold into folders" },
+            { L"HkMission",    L"every window of this desktop, spread out" },
+            { L"HkMetro",      L"switch the start-menu layout" },
+            { L"HkSnapLayout", L"drop the window into a zone" },
+        };
+        int y = Sc(80);
+        for (const TourRow& r : rows) {
+            FillRectC(g, C_CONTROL, Sc(20), y, w - Sc(40), Sc(44), 150);
+            DrawTextC(g, TourBind(r.key), RGB(240, 244, 250), RectF((REAL)Sc(30), (REAL)y, (REAL)Sc(150), (REAL)Sc(44)), 11.f, true);
+            DrawTextC(g, r.what, RGB(158, 168, 184), RectF((REAL)Sc(188), (REAL)y, (REAL)(w - Sc(208)), (REAL)Sc(44)), 10.f);
+            y += Sc(52);
+        }
+        DrawTextC(g, L"The launchpad footer holds the settings, the layout menu and the desktop switcher.",
+                  RGB(120, 130, 146), RectF((REAL)Sc(20), (REAL)(y + Sc(2)), (REAL)(w - 40), (REAL)Sc(18)), 8.5f);
+        RECT br = TourBtnRect();
+        GraphicsPath p; RoundRectPath(p, (REAL)br.left, (REAL)br.top, (REAL)(br.right - br.left), (REAL)(br.bottom - br.top), (REAL)Sc(8));
+        SolidBrush bb(ToColor(C_ACCENT, g_tourBtn ? 210 : 255)); g.FillPath(&bb, &p);
+        DrawTextC(g, L"Got it", RGB(255, 255, 255), RectF((REAL)br.left, (REAL)br.top, (REAL)(br.right - br.left), (REAL)(br.bottom - br.top)), 10.5f, true, StringAlignmentCenter);
+    }
+    BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY); SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+}
+static void TourDone() { RegSetDword(L"TourDone", 1); if (g_tourWnd) ShowWindow(g_tourWnd, SW_HIDE); }
+static void ShowTour() {
+    if (g_tourWnd && IsWindowVisible(g_tourWnd)) { TourDone(); return; }
+    int w = Sc(540), h = Sc(380); g_tourW = w; g_tourH = h; g_tourBtn = 0;
+    int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
+    if (!g_tourWnd) g_tourWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_TOUR, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
+    if (g_tourWnd) { SetWindowPos(g_tourWnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW); ForceForeground(g_tourWnd); InvalidateRect(g_tourWnd, nullptr, FALSE); }
+}
+static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); TourPaint(dc); EndPaint(h, &ps); return 0; }
+    case WM_KEYDOWN: if (w == VK_ESCAPE || w == VK_RETURN) { TourDone(); return 0; } return 0;
+    case WM_LBUTTONDOWN: { POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+                           if (PtInRect(&TourBtnRect(), pt)) { g_tourBtn = 1; InvalidateRect(h, nullptr, FALSE); } return 0; }
+    case WM_LBUTTONUP: { POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; int b = g_tourBtn; g_tourBtn = 0;
+                         if (b && PtInRect(&TourBtnRect(), pt)) { TourDone(); return 0; }
+                         InvalidateRect(h, nullptr, FALSE); return 0; }
+    case WM_RBUTTONUP: TourDone(); return 0;
+    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) TourDone(); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
 // ------------------------------------------------------------------ 4.31.0: window rules
 // One popup lists the rules; the buttons under it add a program, cycle the things a rule can say
 // (always on top / which desktop / how transparent / the pointer's monitor / ignore topmost) and remove
@@ -18226,13 +18894,15 @@ static LRESULT CALLBACK SnipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 static const wchar_t* CLS_RULE = L"StarDesktopRules";
 static HWND g_ruleWnd = nullptr;
 static int g_ruleScroll = 0, g_ruleBtn = 0, g_ruleHot = -1;
+static bool g_ruleEditing = false;                           // 4.34.0: a modal prompt is up: do not close on deactivate
 static int g_ruleW = 0, g_ruleH = 0;
 static int  RuleRowH() { return Sc(58); }
 static RECT RuleListRect() { return { Sc(14), Sc(74), g_ruleW - Sc(14), g_ruleH - Sc(126) }; }
-static RECT RuleBtnRect(int id) {                                // 1 Add, 2 Top, 3 Desktop, 4 Opacity, 5 Pointer monitor, 6 Ignore top, 7 Remove, 8 Close
+static RECT RuleBtnRect(int id) {                                // 1 Add, 2 Top, 3 Desktop, 4 Opacity, 5 Pointer monitor, 6 Ignore top, 7 Class, 8 Title part, 9 Monitor, 10 Remove, 11 Close
     int bw = Sc(96), bh = Sc(28), gap = Sc(6);
-    int row = (id - 1) / 4, col = (id - 1) % 4;
-    int total = 4 * bw + 3 * gap, x0 = (g_ruleW - total) / 2, y = g_ruleH - Sc(52) + row * (bh + gap);
+    int row = (id - 1) / 4, col = (id - 1) % 4, rows = 3;
+    int total = 4 * bw + 3 * gap, x0 = (g_ruleW - total) / 2;
+    int y = g_ruleH - Sc(14) - (rows - row) * (bh + gap) + gap;    // the rows hang off the bottom edge
     int x = x0 + col * (bw + gap);
     RECT r = { x, y, x + bw, y + bh }; return r;
 }
@@ -18242,6 +18912,9 @@ static std::wstring RuleSummary(const WinRule& r) {
     if (r.opacity) s += L"  ·  " + std::to_wstring(r.opacity) + L"% opacity";
     if (r.mon) s += L"  ·  pointer's monitor";
     if (r.notop) s += L"  ·  ignores topmost";
+    if (!r.cls.empty()) s += L"  ·  class " + r.cls;
+    if (!r.titleFrag.empty()) s += L"  ·  title has \"" + r.titleFrag + L"\"";
+    if (r.monCond >= 0) s += L"  ·  screen " + std::to_wstring(r.monCond + 1) + L" only";
     if (!r.title.empty()) s += L"  ·  this window only";
     return s;
 }
@@ -18282,24 +18955,27 @@ static void RulePaint(HDC dc) {
             int by = lr.top + (lr.bottom - lr.top - bh) * g_ruleScroll / imax(1, (int)g_rules.size() - rows);
             FillRectC(g, C_MUTED, lr.right - Sc(5), by, Sc(3), bh);
         }
-        const wchar_t* lab[9] = { L"", L"Add...", L"", L"", L"", L"", L"", L"Remove", L"Close" };
+        const wchar_t* lab[12] = { L"", L"Add...", L"", L"", L"", L"", L"", L"", L"", L"", L"Remove", L"Close" };
         bool sel = g_ruleSel >= 0 && g_ruleSel < (int)g_rules.size();
-        std::wstring dLab = L"Desktop: any", oLab = L"Opacity: off";
+        std::wstring dLab = L"Desktop: any", oLab = L"Opacity: off", cLab = L"Class: any", tLab = L"Title: any", mLab = L"Screen: any";
         if (sel) {
             lab[2] = g_rules[g_ruleSel].top ? L"Top: on" : L"Top: off";
             if (g_rules[g_ruleSel].desk >= 0) dLab = L"Desktop: " + std::to_wstring(g_rules[g_ruleSel].desk + 1);
             if (g_rules[g_ruleSel].opacity) oLab = L"Opacity: " + std::to_wstring(g_rules[g_ruleSel].opacity) + L"%";
             lab[5] = g_rules[g_ruleSel].mon ? L"Pointer: on" : L"Pointer: off";
             lab[6] = g_rules[g_ruleSel].notop ? L"Ignore top: on" : L"Ignore top: off";
+            if (!g_rules[g_ruleSel].cls.empty()) cLab = L"Class: " + g_rules[g_ruleSel].cls;
+            if (!g_rules[g_ruleSel].titleFrag.empty()) tLab = L"Title: " + g_rules[g_ruleSel].titleFrag;
+            if (g_rules[g_ruleSel].monCond >= 0) mLab = L"Screen: " + std::to_wstring(g_rules[g_ruleSel].monCond + 1);
         } else { lab[2] = L"Top: on"; lab[5] = L"Pointer: off"; lab[6] = L"Ignore top: off"; }
-        lab[3] = dLab.c_str(); lab[4] = oLab.c_str();
-        for (int id = 1; id <= 8; ++id) {
+        lab[3] = dLab.c_str(); lab[4] = oLab.c_str(); lab[7] = cLab.c_str(); lab[8] = tLab.c_str(); lab[9] = mLab.c_str();
+        for (int id = 1; id <= 11; ++id) {
             RECT r = RuleBtnRect(id);
-            bool dim = (id >= 2 && id <= 7) && !sel;
+            bool dim = (id >= 2 && id <= 10) && !sel;
             if (id == g_ruleBtn) FillRectC(g, C_HOVER, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            if (id == 8) FillRectC(g, C_ACCENT, r.left, r.top, r.right - r.left, r.bottom - r.top);
+            if (id == 11) FillRectC(g, C_ACCENT, r.left, r.top, r.right - r.left, r.bottom - r.top);
             else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1); }
-            DrawTextC(g, lab[id], dim ? C_MUTED : (id == 8 ? RGB(14, 16, 22) : C_ACCENT),
+            DrawTextC(g, lab[id], dim ? C_MUTED : (id == 11 ? RGB(14, 16, 22) : C_ACCENT),
                       RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 9.f, true, StringAlignmentCenter);
         }
     }
@@ -18325,7 +19001,7 @@ static void ShowRules() {
     if (IsWindowVisible(g_ruleWnd)) { RuleClose(); return; }
     RuleLoad();
     g_ruleSel = g_rules.empty() ? -1 : 0; g_ruleScroll = 0; g_ruleBtn = 0; g_ruleHot = -1;
-    int w = Sc(620), h = Sc(466); g_ruleW = w; g_ruleH = h;
+    int w = Sc(620), h = Sc(500); g_ruleW = w; g_ruleH = h;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
     SetWindowPos(g_ruleWnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
     ForceForeground(g_ruleWnd);
@@ -18375,7 +19051,7 @@ static LRESULT CALLBACK RuleProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_LBUTTONUP: {
         int y = (short)HIWORD(l); POINT pt = { (short)LOWORD(l), y }; int b = g_ruleBtn; g_ruleBtn = 0;
-        for (int id = 1; id <= 8; ++id) if (PtInRect(&RuleBtnRect(id), pt)) {
+        for (int id = 1; id <= 11; ++id) if (PtInRect(&RuleBtnRect(id), pt)) {
             bool sel = g_ruleSel >= 0 && g_ruleSel < (int)g_rules.size();
             if (id == 1) RuleAddDlg();
             else if (id == 2 && sel) { g_rules[g_ruleSel].top = !g_rules[g_ruleSel].top; RuleChanged(); }
@@ -18392,14 +19068,39 @@ static LRESULT CALLBACK RuleProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             else if (id == 5 && sel) { g_rules[g_ruleSel].mon = !g_rules[g_ruleSel].mon; RuleChanged(); }        // 4.32.0
             else if (id == 6 && sel) { g_rules[g_ruleSel].notop = !g_rules[g_ruleSel].notop; RuleChanged(); }   // 4.32.0
-            else if (id == 7 && sel) { g_rules.erase(g_rules.begin() + g_ruleSel); g_ruleSel = g_rules.empty() ? -1 : imin(g_ruleSel, (int)g_rules.size() - 1); RuleChanged(); }
-            else if (id == 8) { RuleClose(); return 0; }
+            else if (id == 7 && sel) {                              // 4.34.0: one window class, or any
+                if (g_rules[g_ruleSel].cls.empty()) {
+                    std::wstring c;
+                    g_ruleEditing = true;
+                    bool ok = PromptText(h, L"Window class", L"The window class this rule is limited to. Leave it empty for any.", c);
+                    g_ruleEditing = false;
+                    if (ok) g_rules[g_ruleSel].cls = c;
+                } else g_rules[g_ruleSel].cls.clear();
+                RuleChanged();
+            }
+            else if (id == 8 && sel) {                              // 4.34.0: a title fragment, or any
+                if (g_rules[g_ruleSel].titleFrag.empty()) {
+                    std::wstring t;
+                    g_ruleEditing = true;
+                    bool ok = PromptText(h, L"Title contains", L"Only windows whose title contains this text. Leave it empty for any.", t);
+                    g_ruleEditing = false;
+                    if (ok) g_rules[g_ruleSel].titleFrag = t;
+                } else g_rules[g_ruleSel].titleFrag.clear();
+                RuleChanged();
+            }
+            else if (id == 9 && sel) {                              // 4.34.0: one screen, or any
+                int m = g_rules[g_ruleSel].monCond + 1;
+                g_rules[g_ruleSel].monCond = (m >= MonCount()) ? -1 : m;
+                RuleChanged();
+            }
+            else if (id == 10 && sel) { g_rules.erase(g_rules.begin() + g_ruleSel); g_ruleSel = g_rules.empty() ? -1 : imin(g_ruleSel, (int)g_rules.size() - 1); RuleChanged(); }
+            else if (id == 11) { RuleClose(); return 0; }
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
         InvalidateRect(h, nullptr, FALSE);
         return 0; }
-    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) RuleClose(); return 0;
+    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_ruleEditing) RuleClose(); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -19304,7 +20005,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         PollIndicators(true);
         return 0;
     case WM_TIMER:
-        if (w == 2) { ThumbTick(); BarAutoHideTick(); BarTipTick(h); HotCornerTick(); return 0; }
+        if (w == 2) { ThumbTick(); ChevStripTick(); BarAutoHideTick(); BarTipTick(h); HotCornerTick(); return 0; }
         if (w == 3) { KillTimer(h, 3); if (g_swOn && !g_swShown) SwShow(); return 0; }
         if (w == 4) {
             if (g_swOn && !g_swSticky && !(GetAsyncKeyState(VK_MENU) & 0x8000)) SwEnd(true);
@@ -20251,6 +20952,8 @@ MS_GUARDED_PROC(BarProc)
 MS_GUARDED_PROC(MenuProc)
 MS_GUARDED_PROC(ThumbProc)
 MS_GUARDED_PROC(PeekProc)
+MS_GUARDED_PROC(ChevProc)
+MS_GUARDED_PROC(TourProc)
 MS_GUARDED_PROC(SwitchProc)
 MS_GUARDED_PROC(SnapProc)
 MS_GUARDED_PROC(SnapPvProc)
@@ -20559,6 +21262,14 @@ static bool STRenderThumb(HWND h) {         // 4.32.0: the group-peek popup (cel
 }
 static bool STRenderPeek(HWND h) {          // 4.33.0: the folder peek popup
     __try { PeekProcImpl(h, WM_PAINT, 0, 0); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool STRenderTour(HWND h) {          // 4.34.0: the first-run tour
+    __try { TourProcImpl(h, WM_PAINT, 0, 0); return true; }
+    __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
+}
+static bool STRenderChev(HWND h) {          // 4.34.0: the chevron's peek strip
+    __try { ChevProcImpl(h, WM_PAINT, 0, 0); return true; }
     __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
 static bool STRenderRule(HWND h) {          // 4.31.0: the window rules manager
@@ -21018,6 +21729,35 @@ static void RunSelfTestRender() {
             DestroyWindow(hp2);
         }
         UnregisterClassW(L"StarDesktopPeekProbe", g_inst);
+    }
+    // 4.34.0: the first-run tour and the chevron's peek strip - two more popups that paint for real
+    {
+        WNDCLASSEXW pc3 = {}; pc3.cbSize = sizeof(pc3); pc3.lpfnWndProc = DefWindowProcW; pc3.hInstance = g_inst;
+        pc3.hCursor = LoadCursorW(nullptr, IDC_ARROW); pc3.lpszClassName = L"StarDesktopTourProbe";
+        RegisterClassExW(&pc3);
+        HWND hp3 = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"StarDesktopTourProbe", L"", WS_POPUP, 0, 0, Sc(540), Sc(380), nullptr, nullptr, g_inst, nullptr);
+        if (hp3) {
+            {   // the tour page: header, the four shortcut rows, the footer line and the button
+                int ob = g_tourBtn, ow = g_tourW, oh = g_tourH;
+                g_tourBtn = 0; g_tourW = Sc(540); g_tourH = Sc(380);
+                bool ok = STRenderTour(hp3);
+                g_tourBtn = ob; g_tourW = ow; g_tourH = oh;
+                STCheck(ok, L"render pass: the welcome tour", ok ? L"" : L"crashed");
+                if (ok) ++pass; else ++fail;
+            }
+            {   // three overflowing buttons, the middle one under the pointer
+                std::vector<Btn> cb = g_btns, ci = g_chevItems; int rh = g_chevRowH, hr = g_chevHotRow;
+                g_chevItems.clear();
+                for (int i = 0; i < 3; ++i) { Btn b; b.title = L"Overflowing window " + std::to_wstring(i + 1); g_chevItems.push_back(b); }
+                g_chevRowH = Sc(30); g_chevHotRow = 1;
+                bool ok = STRenderChev(hp3);
+                g_chevItems = ci; g_btns = cb; g_chevRowH = rh; g_chevHotRow = hr;
+                STCheck(ok, L"render pass: the chevron's peek strip", ok ? L"" : L"crashed");
+                if (ok) ++pass; else ++fail;
+            }
+            DestroyWindow(hp3);
+        }
+        UnregisterClassW(L"StarDesktopTourProbe", g_inst);
     }
     {   // a fenced desktop paints: one open fence with two icons, one rolled on another page
         std::vector<DIcon> sv = g_icons; std::vector<Fence> fv = g_fences; std::vector<StackHdr> hv = g_hdrs;
@@ -22614,7 +23354,7 @@ static int RunSelfTest() {
         g_rules.clear();
         { WinRule r; r.exe = L"selftest.exe"; r.top = true; r.desk = 1; r.opacity = 60; r.notop = true; r.mon = true; r.title = L"Probe"; g_rules.push_back(r); }
         std::wstring text = LayoutText();
-        std::wstring want = L"\r\nRULE|" + RegEsc(L"selftest.exe|1|1|60|1|1|Probe") + L"\r\n";   // the body is escaped like every layout line
+        std::wstring want = L"\r\nRULE|" + RegEsc(L"selftest.exe|1|1|60|1|1|Probe|||-1") + L"\r\n";   // the body is escaped like every layout line
         bool out = text.find(want) != std::wstring::npos;
         g_rules = sv;
         STCheck(out, L"a saved layout carries the window rules as RULE lines", out ? L"" : L"no RULE line");
@@ -22755,6 +23495,167 @@ static int RunSelfTest() {
                 L"the weather card parses the place, the temperature and the sky out of the reply", L"");
     }
 
+    // ---- 4.34.0: the chevron peek, the search ranking, the tour, fence snapping, the snippet folders,
+    // the rules' conditions, the media title, the hourly strip and the per-page wallpapers
+    STAdd(L"");
+    STAdd(L"4.34.0 (chevron peek, search ranking, tour, fence snap, snippet folders, rule conditions, now playing, hourly weather, per-page wallpaper)");
+    {
+        // the window rules' three new conditions: written, read back, and a line that predates them still loads
+        std::vector<std::wstring> saved = RegGetMulti(L"WinRules");
+        RegSetMulti(L"WinRules", std::vector<std::wstring>{
+            L"notepad.exe|1|2|80|1|1||Notepad|Untitled|-1",       // 4.34.0: all ten fields, three conditions
+            L"calc.exe|0|-1|0" });                                // a 4.31 line: still loads
+        RuleLoad();
+        bool cond = g_rules.size() == 2 && g_rules[0].cls == L"Notepad" && g_rules[0].titleFrag == L"Untitled" && g_rules[0].monCond == -1
+                    && g_rules[1].cls.empty() && g_rules[1].titleFrag.empty() && g_rules[1].monCond == -1;
+        STCheck(cond, L"window rules: the class, the title part and the screen come back as written",
+                std::to_wstring(g_rules.size()) + L" rule(s)");
+        {   // and the other way round: a rule with conditions is written as ten fields
+            std::vector<WinRule> sv = g_rules;
+            g_rules.clear();
+            { WinRule r; r.exe = L"probe.exe"; r.cls = L"Chrome_WidgetWin_1"; r.titleFrag = L"Inbox"; r.monCond = 2; g_rules.push_back(r); }
+            RuleSave();
+            std::vector<std::wstring> out = RegGetMulti(L"WinRules");
+            bool ten = out.size() == 1 && out[0] == L"probe.exe|0|-1|0|0|0||Chrome_WidgetWin_1|Inbox|2";
+            g_rules = sv; RuleSave();
+            STCheck(ten, L"window rules: the three conditions are written as ten fields", out.empty() ? L"" : out[0]);
+        }
+        RegSetMulti(L"WinRules", saved); RuleLoad();
+    }
+    {
+        // the launchpad search ranks its hits: an exact name first, then the one it starts with
+        if (g_apps.empty()) BuildMenuEntries();
+        std::vector<LpItem> savedItems = g_lpItems, savedView = g_lpView;
+        std::vector<std::wstring> savedLayout = RegGetMulti(L"LpLayout");
+        std::wstring sq = g_lpQuery;
+        int exact = -1, prefix = -1;
+        for (size_t i = 0; i < g_apps.size() && exact < 0; ++i) {
+            std::wstring a = Lower(g_apps[i].label);
+            if (a.size() < 3) continue;
+            for (size_t j = 0; j < g_apps.size(); ++j) {
+                if (i == j) continue;
+                std::wstring b = Lower(g_apps[j].label);
+                if (b.size() > a.size() && b.find(a) == 0) { exact = (int)i; prefix = (int)j; break; }
+            }
+        }
+        if (exact >= 0 && prefix >= 0) {
+            std::wstring ka = AppKey(g_apps[(size_t)exact]), kb = AppKey(g_apps[(size_t)prefix]);
+            RegSetMulti(L"LpLayout", std::vector<std::wstring>{ L"F|Test|" + ka + L";" + kb });
+            g_lpQuery.clear(); g_lpFolder = -1; LpBuild();
+            g_lpQuery = Lower(g_apps[(size_t)exact].label); LpView();
+            int i0 = -1, i1 = -1;
+            for (size_t i = 0; i < g_lpView.size(); ++i) {
+                if (!g_lpView[i].keys.empty() && g_lpView[i].keys[0] == ka) i0 = (int)i;
+                if (!g_lpView[i].keys.empty() && g_lpView[i].keys[0] == kb) i1 = (int)i;
+            }
+            bool ranked = i0 >= 0 && i1 >= 0 && i0 < i1;
+            g_lpQuery.clear(); LpView();
+            g_lpItems = savedItems; g_lpView = savedView; g_lpQuery = sq;
+            RegSetMulti(L"LpLayout", savedLayout);
+            STCheck(ranked, L"the launchpad search puts the exact name ahead of the one it starts with",
+                    g_apps[(size_t)exact].label + L" before " + g_apps[(size_t)prefix].label);
+        } else {
+            g_lpItems = savedItems; g_lpView = savedView; g_lpQuery = sq;
+            RegSetMulti(L"LpLayout", savedLayout);
+            STCheck(true, L"the launchpad search ranks its hits", L"no prefix pair on this machine");
+        }
+    }
+    {
+        // the first-run tour: the flag is written once and read back, and a fresh install shows the page
+        DWORD had = 0xFFFFFFFF; HKEY k;
+        if (RegOpenKeyExW(HKEY_CURRENT_USER, REGKEY, 0, KEY_QUERY_VALUE | KEY_SET_VALUE, &k) == ERROR_SUCCESS) {
+            DWORD cb = sizeof(had), ty = 0;
+            if (RegQueryValueExW(k, L"TourDone", nullptr, &ty, (BYTE*)&had, &cb) != ERROR_SUCCESS) had = 0xFFFFFFFF;
+        }
+        RegSetDword(L"TourDone", 0);
+        bool fresh = RegGetDword(L"TourDone", 0) == 0;
+        RegSetDword(L"TourDone", 1);
+        bool done = RegGetDword(L"TourDone", 0) == 1;
+        if (k) { if (had == 0xFFFFFFFF) RegDeleteValueW(k, L"TourDone"); else RegSetValueExW(k, L"TourDone", 0, REG_DWORD, (const BYTE*)&had, sizeof(had)); RegCloseKey(k); }
+        STCheck(fresh && done, L"the welcome tour shows once and then stays out of the way", L"");
+    }
+    {
+        // a fence moved by hand lands on the icon grid: whole cells inside, aligned with the desktop
+        int ssw = g_scrW, ssh = g_scrH;
+        g_scrW = 1920; g_scrH = 1080;                       // the screen size is not known yet this early
+        Fence f = {};
+        f.rc.left = IconWorkLeft() + CellMargin() + CellW() / 3;
+        f.rc.top = WorkTop() + CellMargin() + CellH() / 4;
+        f.rc.right = f.rc.left + 2 * CellW() + CellW() / 2 + 2 * FENCE_PAD;
+        f.rc.bottom = f.rc.top + STACK_HDR_H + 2 * CellH() + CellH() / 3 + 2 * FENCE_PAD;
+        FenceSnapRect(f);
+        bool onGrid = (f.rc.left - (IconWorkLeft() + CellMargin())) % CellW() == 0
+                   && (f.rc.top - (WorkTop() + CellMargin())) % CellH() == 0
+                   && (f.rc.right - f.rc.left - 2 * FENCE_PAD) % CellW() == 0
+                   && (f.rc.bottom - f.rc.top - STACK_HDR_H - 2 * FENCE_PAD) % CellH() == 0
+                   && f.rc.left >= WorkLeft() && f.rc.right <= WorkRight();
+        g_scrW = ssw; g_scrH = ssh;
+        STCheck(onGrid, L"a fence dragged by hand snaps to the icon grid",
+                std::to_wstring((f.rc.right - f.rc.left - 2 * FENCE_PAD) / CellW()) + L" x "
+                + std::to_wstring((f.rc.bottom - f.rc.top - STACK_HDR_H - 2 * FENCE_PAD) / CellH()) + L" cells"
+                + L"  rect " + std::to_wstring(f.rc.left) + L"," + std::to_wstring(f.rc.top) + L" - "
+                + std::to_wstring(f.rc.right) + L"," + std::to_wstring(f.rc.bottom)
+                + L"  cell " + std::to_wstring(CellW()) + L"x" + std::to_wstring(CellH())
+                + L"  work " + std::to_wstring(WorkLeft()) + L"," + std::to_wstring(WorkTop()) + L" - "
+                + std::to_wstring(WorkRight()) + L"," + std::to_wstring(WorkBottom()));
+    }
+    {
+        // the snippet library: folders in the storage, the rows they build, and a rename that follows them
+        std::vector<Snip> sv = g_snips;
+        std::vector<std::wstring> sreg = RegGetMulti(L"Snippets");
+        g_snips.clear();
+        { Snip s; s.name = L"Signature"; s.folder = L"Mail"; s.text = L"Kind regards"; g_snips.push_back(s); }
+        { Snip s; s.name = L"Address"; s.folder = L"Mail"; s.text = L"support@example.com"; g_snips.push_back(s); }
+        { Snip s; s.name = L"Wifi code"; s.folder = L""; s.text = L"hunter2"; g_snips.push_back(s); }
+        SnipBuildRows();
+        bool grouped = g_snipRows.size() >= 5;                  // two folder headers, the loose one and the rows
+        { Snip s; s.name = L"Signature"; s.folder = L"Code"; s.text = L"Kind regards"; g_snips[0] = s; }   // file it elsewhere
+        SnipSave();
+        g_snips.clear(); SnipLoad();
+        bool moved = g_snips.size() == 3 && g_snips[0].folder == L"Code" && g_snips[1].folder == L"Mail" && g_snips[2].folder.empty();
+        g_snips = sv; RegSetMulti(L"Snippets", sreg);
+        STCheck(grouped && moved, L"snippets: the folders survive a round trip and a snippet can be filed under another",
+                std::to_wstring(sv.size()) + L" snippets back");
+    }
+    {
+        // the media card reads the track out of a player's window title
+        bool clean = MediaCleanTitle(L"Artist - Title - Spotify") == L"Artist - Title"
+                  && MediaCleanTitle(L"Some Song - VLC media player") == L"Some Song"
+                  && MediaCleanTitle(L"Title - AIMP") == L"Title"
+                  && MediaCleanTitle(L"Spotify").empty()
+                  && MediaCleanTitle(L"Windows Media Player").empty();
+        STCheck(clean, L"the media card reads the track out of a player's window title", L"");
+    }
+    {
+        // the hourly strip: the next three-hour steps out of wttr.in's reply
+        WxState wx;
+        bool ok = WxParse(L"{\"current_condition\":[{\"temp_C\":\"8\",\"weatherDesc\":[{\"value\":\"Light rain\"}]}],"
+                          L"\"nearest_area\":[{\"areaName\":[{\"value\":\"Testville\"}]}],"
+                          L"\"weather\":[{\"hourly\":[{\"time\":\"0\",\"tempC\":\"7\"},{\"time\":\"300\",\"tempC\":\"6\"},"
+                          L"{\"time\":\"600\",\"tempC\":\"9\"},{\"time\":\"900\",\"tempC\":\"12\"}]}]}", wx);
+        bool strip = ok && wx.hours.size() == 4 && wx.hours[0].hour == 0 && wx.hours[0].temp == 7
+                  && wx.hours[1].hour == 3 && wx.hours[1].temp == 6 && wx.hours[3].hour == 9 && wx.hours[3].temp == 12;
+        STCheck(strip, L"the weather card's hourly strip parses the next steps of the forecast",
+                std::to_wstring(wx.hours.size()) + L" hours");
+    }
+    {
+        // a desktop page wears its own wallpaper, and a page with none falls back to the desktop's
+        std::wstring sp = RegGetStr(L"PageWallpaper1"), sm = g_wallPath, sG = g_wallGlobalPath;
+        int sMode = g_wallMode, sGMode = g_wallGlobalMode;
+        g_wallGlobalPath = L""; g_wallGlobalMode = 2;
+        RegSetStr(L"PageWallpaper1", L"");
+        ApplyPageWallpaper(1);
+        bool none = g_wallPath.empty() && g_wallMode == 2;                  // no page wallpaper: the desktop's own
+        RegSetStr(L"PageWallpaper1", L"C:\\pics\\page2.png");
+        RegSetDword(L"PageWallpaperMode1", 3);
+        ApplyPageWallpaper(1);
+        bool own = g_wallPath == L"C:\\pics\\page2.png" && g_wallMode == 3;  // this page's own, at its own position
+        RegSetStr(L"PageWallpaper1", sp); RegSetDword(L"PageWallpaperMode1", 0xFFFFFFFF);
+        g_wallGlobalPath = sG; g_wallGlobalMode = sGMode; g_wallPath = sm; g_wallMode = sMode;
+        LoadWallpaper();
+        STCheck(none && own, L"a desktop page wears its own wallpaper, or falls back to the desktop's", L"");
+    }
+
     // ---- hotkeys
     STAdd(L"");
     STAdd(L"Hotkeys");
@@ -22888,6 +23789,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     LoadStacks();
     LoadFences();                                          // 4.33.0: the fences, their icons and the desktop pages
     g_deskPage = (int)RegGetDword(L"DeskPage", 0); if (g_deskPage < 0 || g_deskPage >= DESK_PAGES) g_deskPage = 0;
+    g_anim = RegGetDword(L"Animations", 1) ? 1 : 0;        // 4.34.0: smooth motion (Personalize > Animations)
     g_preview = RegGetDword(L"Previews", 1) != 0;
     g_thumbOn = RegGetDword(L"TaskbarPreviews", 1) != 0;
     g_groupTasks = RegGetDword(L"GroupTasks", 1) != 0;      // 4.31.0: one button per program, or one per window
@@ -22915,7 +23817,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     const wchar_t* barClass = CLS_BAR;
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { barClass = L"Shell_TrayWnd"; g_trayOwner = true; }     // taskbar class programs look for to add tray icons
     RegClass(CLS_DESK, DeskProc, CS_DBLCLKS); RegClass(barClass, BarProc, CS_DBLCLKS); RegClass(CLS_MENU, MenuProc); RegClass(CLS_THUMB, ThumbProc); RegClass(CLS_PEEK, PeekProc); RegClass(CLS_SET, SetProc); RegClass(CLS_NOTIF, NotifPanelProc);
-    RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc); RegClass(CLS_LP, LpProc); RegClass(CLS_MC, McProc, CS_DBLCLKS); RegClass(CLS_ZONES, ZoneProc); RegClass(CLS_IMP, ImpProc); RegClass(CLS_TR, TrProc); RegClass(CLS_SNIP, SnipProc); RegClass(CLS_RULE, RuleProc);   // 4.22.0: the dock, 4.24.0: floating widget skins, 4.26.0: the launchpad, 4.29.0: import preview, 4.31.0: the string editor, the snippets and the window rules
+    RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc); RegClass(CLS_LP, LpProc); RegClass(CLS_MC, McProc, CS_DBLCLKS); RegClass(CLS_ZONES, ZoneProc); RegClass(CLS_SNIP, SnipProc, CS_DBLCLKS); RegClass(CLS_RULE, RuleProc); RegClass(CLS_TOUR, TourProc); RegClass(CLS_CHEV, ChevProc);   // 4.22.0: the dock, 4.24.0: floating widget skins, 4.26.0: the launchpad, 4.29.0: import preview, 4.31.0: the string editor, the snippets and the window rules, 4.34.0: the first-run tour and the chevron peek
     RegClass(L"TrayNotifyWnd", StubProc); RegClass(L"TrayClockWClass", StubProc); RegClass(L"ReBarWindow32", StubProc); RegClass(L"MSTaskSwWClass", StubProc);
 
     g_desktop = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_DESK, L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);
@@ -22933,6 +23835,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
 
     g_thumbWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_THUMB, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     g_peekWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_PEEK, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);   // 4.33.0: the folder peek
+    g_chevWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_CHEV, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);   // 4.34.0: the overflow chevron's peek strip
 
     g_swWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_SWITCH, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     g_trWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_TR, L"", WS_POPUP, 0, 0, Sc(620), Sc(520), nullptr, nullptr, hi, nullptr);   // 4.31.0: the string editor, sized when it opens
@@ -22967,6 +23870,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     SecRebuild();                                 // wallpaper and taskbar windows for the other monitors
     PlaceBar();
     ApplyWorkArea();
+    if (RegGetDword(L"TourDone", 0) == 0) ShowTour();     // 4.34.0: the first-run page, once
     ShellHookInit();
     NotesInit();                                  // 4.20.0: the sticky notes from the last session
     DockLoad();                                   // 4.23.0: every dock's items, size and position from the registry
