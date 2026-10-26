@@ -136,6 +136,8 @@ static const UINT WM_APP_RESTART  = WM_APP + 30;     // Ctrl+Alt+R / menu: resta
 static const UINT WM_APP_HKREFRESH = WM_APP + 45;    // the keyboard hook rebound a shortcut: repaint the Keys tab
 static const UINT WM_APP_UPDATE    = WM_APP + 46;    // the update worker finished (lparam = UpdateInfo*, the receiver frees it)
 static const UINT WM_APP_ZONEDROP  = WM_APP + 47;    // 4.28.0: a window was let go inside a custom zone (wparam = hwnd, lparam = screen point)
+static const UINT WM_APP_ICONCACHE = WM_APP + 51;    // 4.35.0: Ctrl+Alt+I - throw the icon and thumbnail caches away, then refresh
+static const UINT WM_APP_NEWTEXT   = WM_APP + 52;    // 4.35.0: Ctrl+Alt+N - a new text document on the desktop
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // Everything worker -> launcher window: a file search finished
 
 static const wchar_t* CLS_DESK = L"StarDesktopDesktop";
@@ -5851,6 +5853,18 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 InjectMask();                  // cancel the Alt menu-bar activation
                 return 1;
             }
+            // ---- Ctrl+Alt+I: clear the icon and thumbnail caches, then refresh (4.35.0)
+            if (down && k->vkCode == 'I' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+                PostMessageW(g_taskbar, WM_APP_ICONCACHE, 0, 0);
+                InjectMask();
+                return 1;
+            }
+            // ---- Ctrl+Alt+N: a new text document on the desktop (4.35.0)
+            if (down && k->vkCode == 'N' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+                PostMessageW(g_taskbar, WM_APP_NEWTEXT, 0, 0);
+                InjectMask();
+                return 1;
+            }
             // ---- Alt+Tab / Win+Tab window switcher
             if (down && k->vkCode == VK_TAB && (altDown || g_winDown || g_swHook) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
                 bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -6551,7 +6565,11 @@ static std::wstring RegUnEsc(const std::wstring& s);
 // 4.34.0: "exe|top|desk|opacity|notop|mon|title|class|titlepart|monitor": class limits the rule to windows
 // of one window class, titlepart to windows whose title contains it, monitor to windows on one monitor
 // (-1 = any). All three are conditions: a rule that does not match simply does not apply.
-struct WinRule { std::wstring exe, title, cls, titleFrag; HICON icon = nullptr; bool top = false; int desk = -1; int opacity = 0; bool notop = false; bool mon = false; int monCond = -1; };
+// 4.35.0: "...|hours": a time window in minutes from midnight ("540-1020" = 09:00-17:00, a range that
+// wraps midnight is allowed). Outside its hours a rule does not apply, and what it had done is undone -
+// a window it kept on top goes back to normal stacking. The rules manager re-checks the clock once a
+// minute, so the change happens while you watch.
+struct WinRule { std::wstring exe, title, cls, titleFrag; HICON icon = nullptr; bool top = false; int desk = -1; int opacity = 0; bool notop = false; bool mon = false; int monCond = -1; int tFrom = -1, tTo = -1; };
 static std::vector<WinRule> g_rules;
 static int g_ruleSel = -1;                                   // the selected rule (the manager keeps the rest)
 static void RuleSave() {
@@ -6559,7 +6577,8 @@ static void RuleSave() {
     for (auto& r : g_rules)
         v.push_back(r.exe + L"|" + (r.top ? L"1" : L"0") + L"|" + std::to_wstring(r.desk) + L"|" + std::to_wstring(r.opacity)
                     + L"|" + (r.notop ? L"1" : L"0") + L"|" + (r.mon ? L"1" : L"0") + L"|" + r.title
-                    + L"|" + RegEsc(r.cls) + L"|" + RegEsc(r.titleFrag) + L"|" + std::to_wstring(r.monCond));
+                    + L"|" + RegEsc(r.cls) + L"|" + RegEsc(r.titleFrag) + L"|" + std::to_wstring(r.monCond)
+                    + L"|" + std::to_wstring(r.tFrom) + L"-" + std::to_wstring(r.tTo));   // 4.35.0: the hours
     RegSetMulti(L"WinRules", v);
 }
 static void RuleLoad() {
@@ -6567,7 +6586,7 @@ static void RuleLoad() {
     for (const auto& line : RegGetMulti(L"WinRules")) {
         std::vector<std::wstring> f;                        // the path itself never contains '|'
         size_t p = 0;
-        for (int k = 0; k < 10; ++k) {
+        for (int k = 0; k < 11; ++k) {
             size_t b = line.find(L'|', p);
             if (b == std::wstring::npos) { f.push_back(line.substr(p)); break; }
             f.push_back(line.substr(p, b - p)); p = b + 1;
@@ -6582,6 +6601,11 @@ static void RuleLoad() {
         if (f.size() > 7) r.cls = RegUnEsc(f[7]);
         if (f.size() > 8) r.titleFrag = RegUnEsc(f[8]);
         if (f.size() > 9) { r.monCond = _wtoi(f[9].c_str()); if (r.monCond < -1 || r.monCond >= 16) r.monCond = -1; }
+        if (f.size() > 10 && f[10].find(L'-') != std::wstring::npos) {     // 4.35.0: "540-1020"
+            r.tFrom = _wtoi(f[10].substr(0, f[10].find(L'-')).c_str());
+            r.tTo = _wtoi(f[10].substr(f[10].find(L'-') + 1).c_str());
+            if (r.tFrom < 0 || r.tFrom > 1440 || r.tTo < 0 || r.tTo > 1440 || r.tFrom == r.tTo) { r.tFrom = -1; r.tTo = -1; }
+        }
         r.icon = IconForPath(r.exe);
         g_rules.push_back(r);
     }
@@ -6591,7 +6615,31 @@ static bool RuleNameMatch(const std::wstring& rule, const std::wstring& exe) {
     if (Lower(rule) == Lower(exe)) return true;
     return rule.find(L'\\') == std::wstring::npos && Lower(PathFindFileNameW(exe.c_str())) == Lower(PathFindFileNameW(rule.c_str()));
 }
-static WinRule* RuleFind(HWND w) {
+static bool RuleTimeOk(const WinRule& r, int now = -1) {      // 4.35.0: inside the rule's hours, or it has none
+    if (r.tFrom < 0 || r.tTo < 0) return true;
+    if (now < 0) { SYSTEMTIME st; GetLocalTime(&st); now = st.wHour * 60 + st.wMinute; }
+    if (r.tFrom <= r.tTo) return now >= r.tFrom && now < r.tTo;
+    return now >= r.tFrom || now < r.tTo;                    // wraps midnight: 22:00-06:00
+}
+static bool RuleParseHours(const std::wstring& s, int& from, int& to) {   // 4.35.0: "9-17", "0900-1700", "9:00-17:00"
+    size_t d = s.find(L'-');
+    if (d == std::wstring::npos) return false;
+    auto mins = [](const std::wstring& v, int& out) -> bool {
+        std::wstring t;
+        for (wchar_t c : v) if (c != L':' && c != L' ') t += c;
+        if (t.empty()) return false;
+        for (wchar_t c : t) if (c < L'0' || c > L'9') return false;
+        int n = _wtoi(t.c_str());
+        out = (t.size() <= 2) ? n * 60 : (n / 100) * 60 + (n % 100);
+        return out >= 0 && out <= 1440;
+    };
+    int a = -1, b = -1;
+    if (!mins(s.substr(0, d), a) || !mins(s.substr(d + 1), b)) return false;
+    if (a == b) return false;
+    from = a; to = b;
+    return true;
+}
+static WinRule* RuleFind(HWND w, bool anyTime = false) {
     if (!w || WinFxOurs(w) || g_rules.empty()) return nullptr;
     std::wstring exe = ExeOfWindow(w);
     if (exe.empty()) return nullptr;
@@ -6600,6 +6648,7 @@ static WinRule* RuleFind(HWND w) {
     wchar_t cn[256] = {};
     for (auto& r : g_rules) {
         if (!RuleNameMatch(r.exe, exe)) continue;
+        if (!anyTime && !RuleTimeOk(r)) continue;               // 4.35.0: outside its hours the rule does not apply
         if (!r.cls.empty()) {                                   // 4.34.0: one window class only
             if (!cn[0]) GetClassNameW(w, cn, 256);
             if (!cn[0] || _wcsicmp(cn, r.cls.c_str()) != 0) continue;
@@ -6619,12 +6668,14 @@ static WinRule* RuleFind(HWND w) {
     return prog;
 }
 static void RuleApplyWindow(HWND w) {                        // the looks: always on top and transparency
-    WinRule* r = RuleFind(w);
+    WinRule* r = RuleFind(w, true);                            // 4.35.0: the rule, even outside its hours ...
     if (!r) return;
+    bool on = RuleTimeOk(*r);                                  // ... but the hours say whether it applies now
     LONG_PTR ex = GetWindowLongPtrW(w, GWL_EXSTYLE);
     bool top = (ex & WS_EX_TOPMOST) != 0;
-    if (r->top != top) SetWindowPos(w, r->top ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    int a = r->opacity ? r->opacity * 255 / 100 : 255;
+    bool want = on && r->top;                                  // outside the hours: what the rule did is undone
+    if (want != top) SetWindowPos(w, want ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    int a = (on && r->opacity) ? r->opacity * 255 / 100 : 255;
     if (WinFxAlpha(w) != a) WinFxSetAlpha(w, a);
 }
 static void RuleApplyDesk(HWND w) {                          // the desktop a new window opens on
@@ -6662,6 +6713,15 @@ static void RuleApplyAll() {                                 // shell start, or 
     for (auto& b : g_btns) {
         if (b.hwnd) RuleApplyWindow(b.hwnd);
         for (HWND w : b.wins) RuleApplyWindow(w);
+    }
+}
+static void RuleTimeTick() {                                  // 4.35.0: the clock crossed a rule's hours
+    bool any = false;
+    for (auto& r : g_rules) if (r.tFrom >= 0 && r.tTo >= 0) { any = true; break; }
+    if (!any) return;                                         // nothing here has hours: nothing to redo
+    for (auto& b : g_btns) {
+        if (b.hwnd && IsWindow(b.hwnd)) RuleApplyWindow(b.hwnd);
+        for (HWND w : b.wins) if (IsWindow(w)) RuleApplyWindow(w);
     }
 }
 
@@ -6844,7 +6904,7 @@ static const wchar_t* g_widgetNames[WA_COUNT] = {
     L"Sticky notes", L"Media transport", L"Weather"
 };
 static bool g_wOn[WA_COUNT] = { true, true, false, false, false, false, false, false, false, false, false, false, false };
-static int  g_widgetCardH[WA_COUNT] = { 92, 86, 96, 46, 52, 66, 78, 62, 56, 62, 108, 92, 148 };
+static int  g_widgetCardH[WA_COUNT] = { 92, 86, 96, 46, 52, 66, 78, 62, 56, 62, 108, 92, 178 };   // 4.35.0: the weather card grew a rain bar
 
 // applet state that the sampling pass fills in
 static int  g_keysState = 0;                                   // bit 0 caps, 1 num, 2 scroll - sampled from GetKeyState
@@ -6862,7 +6922,7 @@ static RECT g_widgetRc = { 0, 0, 0, 0 };
 // 4.34.0: the reply also carries the next hours, which the card draws as a strip, and a second saved place
 // (registry WxPlace) you can name yourself - right-click the card to set it.
 static const UINT WM_APP_WX = WM_APP + 61;                      // the weather thread's answer
-struct WxHour { int hour, temp; };                              // one step of the hourly strip
+struct WxHour { int hour, temp, rain; };                       // 4.35.0: rain = the chance of rain, 0..100
 struct WxState { std::wstring city, desc; int temp = INT_MIN; std::vector<WxHour> hours; };
 static WxState g_wx;
 static std::wstring g_wxPlace;                                  // setting WxPlace: "" = wherever the IP says
@@ -6910,8 +6970,24 @@ static bool WxParse(const std::wstring& json, WxState& out) {   // just the thre
             size_t b = json.find(L'"', a + 1); if (b == std::wstring::npos) break;
             const wchar_t* s2 = json.c_str() + hc + 8;
             while (*s2 && *s2 != L'-' && (*s2 < L'0' || *s2 > L'9')) ++s2;
-            WxHour h; h.hour = _wtoi(json.substr(a + 1, b - a - 1).c_str()) / 100; h.temp = _wtoi(s2);   // "1500" -> 15
+            WxHour h = {}; h.hour = _wtoi(json.substr(a + 1, b - a - 1).c_str()) / 100; h.temp = _wtoi(s2);   // "1500" -> 15
             if (h.hour < 0 || h.hour > 23) break;
+            size_t nxt = json.find(L"\"time\"", hc);                      // this step ends where the next one starts
+            size_t lim = nxt == std::wstring::npos ? json.size() : nxt;
+            size_t cr = json.find(L"\"chanceofrain\"", hc);
+            if (cr != std::wstring::npos && cr < lim) {                     // "chanceofrain":"30"
+                const wchar_t* s3 = json.c_str() + cr + 15;
+                while (*s3 && (*s3 < L'0' || *s3 > L'9')) ++s3;
+                h.rain = _wtoi(s3);
+            } else {
+                size_t pm = json.find(L"\"precipMM\"", hc);               // no chance given: 1 mm in 3 h is a modest 20%
+                if (pm != std::wstring::npos && pm < lim) {
+                    const wchar_t* s3 = json.c_str() + pm + 10;
+                    while (*s3 && *s3 != L'-' && (*s3 < L'0' || *s3 > L'9') && *s3 != L'.') ++s3;
+                    h.rain = (int)imin(100, _wtof(s3) * 20);
+                }
+            }
+            if (h.rain < 0) h.rain = 0; if (h.rain > 100) h.rain = 100;
             out.hours.push_back(h);
             p = hc;
         }
@@ -7398,9 +7474,13 @@ static void DrawWidgets(Graphics& g) {
                         DrawTextC(g, std::to_wstring(hh.temp) + L"\u00B0", C_TEXT, RectF((REAL)cx, (REAL)(card.top + Sc(106)), (REAL)hw, Sc(14)), 9, false, StringAlignmentCenter);
                         int bh2 = hi > lo ? (hh.temp - lo) * Sc(12) / imax(1, hi - lo) + Sc(3) : Sc(6);
                         FillRectC(g, C_ACCENT, cx + hw / 2 - Sc(1), base - bh2, Sc(2), bh2, 130);
+                        int rb = hh.rain ? imax(Sc(2), hh.rain * Sc(10) / 100) : 0;      // 4.35.0: the chance of rain
+                        if (rb) FillRectC(g, RGB(96, 165, 250), cx + hw / 2 - Sc(2), base + Sc(14) - rb, Sc(4), rb, 200);
                     }
                     DrawTextC(g, L"next " + std::to_wstring(n) + L" h   (right-click: another place)", C_MUTED,
-                              RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(134)), (REAL)(w - Sc(24)), Sc(14)), 8, false, StringAlignmentNear);
+                              RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(150)), (REAL)(w - Sc(24)), Sc(14)), 8, false, StringAlignmentNear);
+                    DrawTextC(g, L"the blue bar is the chance of rain", RGB(96, 165, 250),
+                              RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(164)), (REAL)(w - Sc(24)), Sc(14)), 8, false, StringAlignmentNear);
                 }
             } else {
                 DrawTextC(g, g_wxFailTick ? L"Weather unavailable (offline?)" : L"Fetching the weather...", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(10)), (REAL)(w - Sc(24)), Sc(40)), 12, false, StringAlignmentNear);
@@ -8387,21 +8467,33 @@ static void LoadStacks() { g_stackClosed.clear(); for (auto& e : RegGetMulti(L"D
 // bottom-right corner to resize. Icons belong to a fence by name (like IconPos), so a refresh keeps them in it;
 // dropping an icon inside a fence puts it there, dropping it on the open desktop makes it free again.
 // Every fence and every free icon also has a desktop page (1..4); Ctrl+Wheel on the desktop turns the pages.
-// Settings: Fences ("name|left|top|right|bottom|rolled|page"), FenceItems ("fence|icon name"), IconPage ("name|page"),
-// DeskPage (the page you are on, 0-based).
-struct Fence { std::wstring name; RECT rc; bool rolled; int page; std::set<std::wstring> items; };
+// Settings: Fences ("name|left|top|right|bottom|rolled|page|tint|alpha"), FenceItems ("fence|icon name"),
+// IconPage ("name|page"), DeskPage (the page you are on, 0-based). Since 4.35.0 a fence also has a
+// colour and an opacity of its own: tint -1 = the theme's dark glass, or 0xRRGGBB; alpha 0 = the
+// theme's own, or 20..100 percent. Right-click a fence > Appearance sets them.
+struct Fence { std::wstring name; RECT rc; bool rolled; int page; std::set<std::wstring> items; int tint = -1; int alpha = 0; };
 static std::vector<Fence> g_fences;
 static std::map<std::wstring, int> g_iconPage;           // free icons that live on page 2..4 (absent = page 1)
 static const int FENCE_PAD = 6;
 static const int ID_PAGE0 = 58;                          // "Desktop page" items, shared by the desktop, fence and icon menus
 static void SetDeskPage(HWND h, int pg);                 // defined with the desktop menus, below
+static int  IconCacheFlush();                            // 4.35.0: Ctrl+Alt+I - defined beside the bar's message loop
+static bool NewTextDocument();                           // 4.35.0: Ctrl+Alt+N
 
+static void FenceColors(const Fence& f, Color& fill, Color& edge) {   // 4.35.0: the theme's own, or the fence's
+    int rr = 20, gg = 20, bb = 24;                               // the theme's dark glass
+    if (f.tint >= 0) { rr = (f.tint >> 16) & 255; gg = (f.tint >> 8) & 255; bb = f.tint & 255; }
+    fill = Color((BYTE)(f.alpha ? f.alpha * 255 / 100 : 70), (BYTE)rr, (BYTE)gg, (BYTE)bb);
+    if (f.tint >= 0) edge = Color(200, (BYTE)rr, (BYTE)gg, (BYTE)bb);
+    else edge = Color(90, 255, 255, 255);
+}
 static void SaveFences() {
     std::vector<std::wstring> v;
     for (auto& f : g_fences)
         v.push_back(f.name + L"|" + std::to_wstring(f.rc.left) + L"|" + std::to_wstring(f.rc.top) + L"|" +
                     std::to_wstring(f.rc.right) + L"|" + std::to_wstring(f.rc.bottom) + L"|" +
-                    (f.rolled ? L"1" : L"0") + L"|" + std::to_wstring(f.page));
+                    (f.rolled ? L"1" : L"0") + L"|" + std::to_wstring(f.page) + L"|" +
+                    std::to_wstring(f.tint) + L"|" + std::to_wstring(f.alpha));   // 4.35.0
     RegSetMulti(L"Fences", v);
     std::vector<std::wstring> it;
     for (auto& f : g_fences) for (auto& n : f.items) it.push_back(f.name + L"|" + n);
@@ -8410,22 +8502,57 @@ static void SaveFences() {
 static void LoadFences() {
     g_fences.clear();
     for (auto& e : RegGetMulti(L"Fences")) {
-        // "name|left|top|right|bottom|rolled|page": the six trailing fields parse from the end; the name may contain '|'
-        Fence f = {}; int vals[5] = { 0, 0, 0, 0, 0 }; bool ok = true; size_t end = e.size();
-        for (int k = 0; k < 6; ++k) {
+        // "name|left|top|right|bottom|rolled|page" and, since 4.35.0, "|tint|alpha". The trailing fields
+        // parse from the end, so the name may contain '|'; a line from before 4.35.0 still loads.
+        auto num = [](const std::wstring& t, int& v) {
+            if (t.empty()) return false;
+            size_t i = (t[0] == L'-') ? 1 : 0;
+            if (i >= t.size()) return false;
+            for (size_t k = i; k < t.size(); ++k) if (t[k] < L'0' || t[k] > L'9') return false;
+            v = _wtoi(t.c_str());
+            return true;
+        };
+        Fence f = {};
+        std::vector<std::wstring> t;                         // the trailing fields, the last one first
+        size_t end = e.size();
+        for (int k = 0; k < 8; ++k) {
             size_t p = e.rfind(L'|', end - 1);
-            if (p == std::wstring::npos || p == 0) { ok = false; break; }
-            std::wstring fld = e.substr(p + 1, end - p - 1);
-            if (k == 0) f.page = _wtoi(fld.c_str());
-            else if (k == 1) f.rolled = fld == L"1";
-            else vals[k - 2] = _wtoi(fld.c_str());
+            if (p == std::wstring::npos || p == 0) break;
+            t.push_back(e.substr(p + 1, end - p - 1));
             end = p;
         }
-        if (!ok) continue;
-        f.name = e.substr(0, end);
-        if (f.name.empty()) continue;
+        bool ok = false;
+        if (t.size() == 8) {                                 // the 4.35.0 line: every field has to make sense
+            int vals[8]; bool good = true;
+            for (int k = 4; k < 8; ++k) if (!num(t[(size_t)k], vals[k])) { good = false; break; }
+            int pg = 0, tn = -1, al = 0;
+            if (good) good = num(t[2], pg) && num(t[1], tn) && num(t[0], al) && (t[3] == L"0" || t[3] == L"1")
+                          && pg >= 0 && pg < DESK_PAGES && (tn == -1 || (tn >= 0 && tn <= 0xFFFFFF))
+                          && (al == 0 || (al >= 20 && al <= 100));
+            if (good) {
+                f.rc = { vals[7], vals[6], vals[5], vals[4] };   // left, top, right, bottom
+                f.rolled = t[3] == L"1"; f.page = pg; f.tint = tn; f.alpha = al;
+                f.name = e.substr(0, end);
+                ok = !f.name.empty();
+            }
+        }
+        if (!ok) {                                           // the older line: six trailing fields
+            int vals[5] = { 0, 0, 0, 0, 0 }; size_t end2 = e.size(); bool ok2 = true;
+            for (int k = 0; k < 6; ++k) {
+                size_t p = e.rfind(L'|', end2 - 1);
+                if (p == std::wstring::npos || p == 0) { ok2 = false; break; }
+                std::wstring fld = e.substr(p + 1, end2 - p - 1);
+                if (k == 0) f.page = _wtoi(fld.c_str());
+                else if (k == 1) f.rolled = fld == L"1";
+                else vals[k - 2] = _wtoi(fld.c_str());
+                end2 = p;
+            }
+            if (!ok2) continue;
+            f.name = e.substr(0, end2);
+            if (f.name.empty()) continue;
+            f.rc = { vals[3], vals[2], vals[1], vals[0] };
+        }
         if (f.page < 0 || f.page >= DESK_PAGES) f.page = 0;
-        f.rc = { vals[3], vals[2], vals[1], vals[0] };       // left, top, right, bottom
         if (f.rc.right - f.rc.left < CellW()) f.rc.right = f.rc.left + CellW() + 2 * FENCE_PAD;
         if (f.rc.bottom - f.rc.top < STACK_HDR_H + CellH()) f.rc.bottom = f.rc.top + STACK_HDR_H + CellH() + 2 * FENCE_PAD;
         g_fences.push_back(f);
@@ -8913,6 +9040,42 @@ static int g_dragIdx = -1; static bool g_dragging = false; static POINT g_dragSt
 static int g_fenceDrag = -1; static bool g_fenceMoving = false, g_fenceResize = false; static POINT g_fenceOff = { 0, 0 }, g_fenceStart = { 0, 0 };   // 4.33.0: move / resize a fence
 static HWND g_renameEdit = nullptr; static int g_renameIdx = -1; static WNDPROC g_renameOrig = nullptr; static HFONT g_renameFont = nullptr; static bool g_renameBusy = false;
 
+static bool FenceJoinIcon(int fi, int di) {              // 4.35.0: a tile joins a fence, and leaves the one it was in
+    if (fi < 0 || fi >= (int)g_fences.size() || di < 0 || di >= (int)g_icons.size()) return false;
+    std::wstring k = Lower(g_icons[(size_t)di].name);
+    if (k.empty()) return false;
+    for (auto& f : g_fences) f.items.erase(k);
+    g_icons[(size_t)di].fence = fi;
+    g_fences[(size_t)fi].items.insert(k);
+    SaveFences();
+    return true;
+}
+static int IconAddExe(const std::wstring& exe) {              // 4.35.0: a tile for a program, or the one it already has
+    if (exe.empty()) return -1;
+    std::wstring want = Lower(exe);
+    for (size_t i = 0; i < g_icons.size(); ++i) {              // already on the desktop: it just moves
+        wchar_t p[MAX_PATH] = {};
+        if (g_icons[i].pidl && SHGetPathFromIDListW(g_icons[i].pidl, p) && Lower(p) == want) return (int)i;
+    }
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (FAILED(SHParseDisplayName(exe.c_str(), nullptr, &pidl, 0, nullptr)) || !pidl)
+        pidl = ILCreateFromPathW(exe.c_str());
+    if (!pidl) return -1;
+    DIcon d = {};
+    d.pidl = pidl;
+    d.name = PathFindFileNameW(exe.c_str());
+    size_t dot = d.name.rfind(L'.');
+    if (dot != std::wstring::npos && dot > 0) d.name = d.name.substr(0, dot);
+    if (d.name.empty()) d.name = L"Program";
+    wchar_t pth[MAX_PATH] = {};
+    if (SHGetPathFromIDListW(pidl, pth)) {
+        d.fs = true;
+        const wchar_t* ex = PathFindExtensionW(pth); if (ex && *ex == L'.') d.ext = Lower(ex + 1);
+    }
+    d.icon = DesktopIconCached(pidl, Lower(d.name).c_str());
+    g_icons.push_back(d);
+    return (int)g_icons.size() - 1;
+}
 static void DropIcon(int di) {
     if (di < 0 || di >= (int)g_icons.size()) return;
     if (g_deskGroup == 4) {                             // fences: where you drop it decides whose it is
@@ -9229,6 +9392,19 @@ static void FenceMenu(HWND h, int fi, POINT pt) {          // pt in screen coord
     AppendMenuW(m, MF_STRING, 571, f.rolled ? L"Expand" : L"Roll up (click the title bar)");
     AppendMenuW(m, MF_STRING, 572, L"Rename");
     AppendMenuW(m, MF_STRING, 574, L"Snap the box to the icon grid");       // 4.34.0: whole cells, aligned icons
+    HMENU ap = CreatePopupMenu();                                       // 4.35.0: its own colour and opacity
+    static const int kTints[6] = { 0x3B82F6, 0x22C55E, 0xF59E0B, 0xEF4444, 0xA855F7, 0x14B8A6 };
+    static const wchar_t* kTintNames[6] = { L"Blue", L"Green", L"Amber", L"Red", L"Violet", L"Teal" };
+    AppendMenuW(ap, MF_STRING | (f.tint < 0 ? MF_CHECKED : 0), 580, L"Theme colour");
+    AppendMenuW(ap, MF_SEPARATOR, 0, nullptr);
+    for (int i = 0; i < 6; ++i)
+        AppendMenuW(ap, MF_STRING | (f.tint == kTints[i] ? MF_CHECKED : 0), (UINT)(581 + i), kTintNames[i]);
+    AppendMenuW(ap, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(ap, MF_STRING | (f.alpha == 0 ? MF_CHECKED : 0), 590, L"Opacity: theme");
+    AppendMenuW(ap, MF_STRING | (f.alpha == 100 ? MF_CHECKED : 0), 591, L"Opacity: solid");
+    AppendMenuW(ap, MF_STRING | (f.alpha == 70 ? MF_CHECKED : 0), 592, L"Opacity: 70%");
+    AppendMenuW(ap, MF_STRING | (f.alpha == 40 ? MF_CHECKED : 0), 593, L"Opacity: 40%");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)ap, L"Appearance");
     HMENU pm = CreatePopupMenu();
     for (int i = 0; i < DESK_PAGES; ++i) {
         wchar_t lbl[32]; swprintf_s(lbl, L"Page %d%s", i + 1, f.page == i ? L"  (this)" : (i == g_deskPage ? L"  (shown)" : L""));
@@ -9243,6 +9419,15 @@ static void FenceMenu(HWND h, int fi, POINT pt) {          // pt in screen coord
     if (id == 571) { for (size_t k = 0; k < g_hdrs.size(); ++k) if (g_hdrs[k].mode == 4 && g_hdrs[k].idx == fi) { ToggleStack(h, (int)k); break; } }
     else if (id == 572) FenceStartRename(h, fi);
     else if (id == 574) { FenceSnapRect(f); SaveFences(); LayoutIcons(); InvalidateRect(h, nullptr, FALSE); }   // 4.34.0
+    else if (id == 580) { f.tint = -1; SaveFences(); InvalidateRect(h, nullptr, FALSE); }                      // 4.35.0
+    else if (id >= 581 && id <= 586) {                                                                       // 4.35.0
+        static const int kTints[6] = { 0x3B82F6, 0x22C55E, 0xF59E0B, 0xEF4444, 0xA855F7, 0x14B8A6 };
+        f.tint = kTints[id - 581]; SaveFences(); InvalidateRect(h, nullptr, FALSE);
+    }
+    else if (id == 590) { f.alpha = 0; SaveFences(); InvalidateRect(h, nullptr, FALSE); }                     // 4.35.0
+    else if (id == 591) { f.alpha = 100; SaveFences(); InvalidateRect(h, nullptr, FALSE); }
+    else if (id == 592) { f.alpha = 70; SaveFences(); InvalidateRect(h, nullptr, FALSE); }
+    else if (id == 593) { f.alpha = 40; SaveFences(); InvalidateRect(h, nullptr, FALSE); }
     else if (id == 573) DeleteFence(h, fi);
     else if (id >= ID_PAGE0 && id < ID_PAGE0 + DESK_PAGES) FenceSetPage(h, fi, id - ID_PAGE0);
 }
@@ -9267,6 +9452,7 @@ static void NewFence(HWND h) {
 
 enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, ID_WP_SYSTEM = 31, ID_WP_CLEAR = 32,
        ID_GROUP0 = 50, ID_STACKS_CLOSE = 54, ID_STACKS_OPEN = 55, ID_FENCE_NEW = 57, ID_REFRESH = 40, ID_PIN_APP = 41, ID_TASKMGR = 42, ID_FM = 43, ID_ARRANGE = 44, ID_RESTART = 45,
+       ID_ICONCACHE = 46, ID_NEWTEXT = 47,                  // 4.35.0: Ctrl+Alt+I and Ctrl+Alt+N
        ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80,
        ID_REGBAK = 81, ID_REGRES = 82,                     // 4.30.0: full registry backup / restore
        ID_PAGEWP_SET = 62, ID_PAGEWP_CLEAR = 63,           // 4.34.0: the wallpaper of one desktop page
@@ -9297,6 +9483,8 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(m, MF_POPUP, (UINT_PTR)wm, L"Wallpaper");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPersonalizeMenu(), L"Personalize");
     AppendMenuW(m, MF_STRING, ID_REFRESH, L"Refresh");
+    AppendMenuW(m, MF_STRING, ID_NEWTEXT, L"New text document\tCtrl+Alt+N");                 // 4.35.0
+    AppendMenuW(m, MF_STRING, ID_ICONCACHE, L"Clear the icon and thumbnail caches\tCtrl+Alt+I");
     AppendMenuW(m, MF_STRING, ID_PIN_APP, L"Pin a program or file to taskbar...");
     AppendMenuW(m, MF_STRING, ID_TASKMGR, L"Task Manager");
     AppendMenuW(m, MF_STRING, ID_FM, (L"Open " + FileManagerName()).c_str());
@@ -9392,6 +9580,8 @@ static void DesktopMenu(HWND h, POINT pt) {
         ApplyPageWallpaper(g_deskPage);
     }
     else if (id == ID_REFRESH) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
+    else if (id == ID_NEWTEXT) NewTextDocument();                                             // 4.35.0
+    else if (id == ID_ICONCACHE) IconCacheFlush();
     else if (id == ID_PIN_APP) {
         std::wstring f;
         if (PickFile(h, L"Programs and shortcuts\0*.exe;*.lnk\0All files\0*.*\0", f)) PinPath(f);
@@ -9625,8 +9815,9 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_deskGroup == 4) for (auto& fe : g_fences) {   // 4.33.0: fence bodies - a translucent box with a grip in the corner
                 if (fe.page != g_deskPage || fe.rolled) continue;
                 int fw = fe.rc.right - fe.rc.left, fh = fe.rc.bottom - fe.rc.top;
-                { SolidBrush b(Color(70, 20, 20, 24)); g.FillRectangle(&b, (INT)fe.rc.left, (INT)fe.rc.top, (INT)fw, (INT)fh); }
-                { Pen p(Color(90, 255, 255, 255), 1.f); g.DrawRectangle(&p, (INT)fe.rc.left, (INT)fe.rc.top, (INT)(fw - 1), (INT)(fh - 1)); }
+                Color fc, fe2; FenceColors(fe, fc, fe2);          // 4.35.0: the theme's own, or the fence's
+                { SolidBrush b(fc); g.FillRectangle(&b, (INT)fe.rc.left, (INT)fe.rc.top, (INT)fw, (INT)fh); }
+                { Pen p(fe2, 1.f); g.DrawRectangle(&p, (INT)fe.rc.left, (INT)fe.rc.top, (INT)(fw - 1), (INT)(fh - 1)); }
                 Pen gp(Color(120, 255, 255, 255), 1.5f);
                 for (int k = 1; k <= 3; ++k) g.DrawLine(&gp, (INT)(fe.rc.right - 2 - 4 * k), (INT)(fe.rc.bottom - 2), (INT)(fe.rc.right - 2), (INT)(fe.rc.bottom - 2 - 4 * k));
             }
@@ -9927,7 +10118,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == 11) { KillTimer(h, 11); if (g_hot >= 0 && g_hot < (int)g_icons.size() && g_icons[g_hot].dir) PeekShow(h, g_hot); }   // 4.33.0: the hover held: show the folder peek
         else if (w == 13) DeskFadeTick(h);                     // 4.34.0: one frame of the desktop crossfade
         else if (w == 14) FenceRollTick(h);                    // 4.34.0: one frame of the eased fence roll
-        else if (w == 9) AutoThemeCheck();                       // 4.30.0: auto light/dark by time
+        else if (w == 9) { AutoThemeCheck(); RuleTimeTick(); }     // 4.30.0: auto light/dark by time, 4.35.0: the rules' hours
     }
     return 0;
     case 0x0320:      // WM_DWMCOLORIZATIONCOLORCHANGED: the Windows accent colour changed
@@ -14678,6 +14869,23 @@ static int  g_lpHot = -1;                 // cell under the cursor on the curren
 static int  g_lpSel = -1;                 // cell the keyboard is on
 static int  g_lpPage = 0;
 static std::wstring g_lpQuery;
+static std::vector<std::wstring> g_lpQueries;                      // 4.35.0: what you have searched for before, newest first
+static int g_lpQueryHot = -1;                                     // 4.35.0: the hovered recent-search chip
+static const int LP_QUERY_MAX = 12;
+static void LpLoadQueries() {                                     // 4.35.0: the searches survive a restart
+    g_lpQueries.clear();
+    for (auto& q : RegGetMulti(L"LpQueries")) if (!q.empty()) g_lpQueries.push_back(q);
+    if ((int)g_lpQueries.size() > LP_QUERY_MAX) g_lpQueries.resize(LP_QUERY_MAX);
+}
+static void LpSaveQueries() { RegSetMulti(L"LpQueries", g_lpQueries); }
+static void LpRememberQuery() {                                   // 4.35.0: a search that opened something is worth keeping
+    if (g_lpQuery.empty()) return;
+    for (size_t i = 0; i < g_lpQueries.size(); ++i)
+        if (Lower(g_lpQueries[i]) == Lower(g_lpQuery)) { g_lpQueries.erase(g_lpQueries.begin() + i); break; }
+    g_lpQueries.insert(g_lpQueries.begin(), g_lpQuery);
+    if ((int)g_lpQueries.size() > LP_QUERY_MAX) g_lpQueries.resize(LP_QUERY_MAX);
+    LpSaveQueries();
+}
 static Bitmap* g_lpBack = nullptr;        // the blurred desktop behind the grid
 static bool g_lpAnim = false;
 static ULONGLONG g_lpAnimT0 = 0, g_lpHiddenAt = 0;
@@ -14700,14 +14908,16 @@ static int g_lpRecHot = -1;                                                     
 static int g_lpRecSel = -1;                                                                   // 4.30.0: the keyboard-selected Recents tile
 static bool g_lpEdit = false;                                                                  // 4.30.0: visual edit mode - drag to rearrange, drop on a folder to add
 
-struct LpGeo { int w, h, pad, cols, rows, per, cellW, cellH, icon, recTop, recH, gridTop, gridH; RECT search; };
+struct LpGeo { int w, h, pad, cols, rows, per, cellW, cellH, icon, recTop, recH, gridTop, gridH, qTop, qH; RECT search; };   // 4.35.0: qTop/qH = the recent-search chips
 static LpGeo LpCalc(int w, int h) {
     LpGeo g = {};
     g.w = w; g.h = h;
     g.pad = imax(Sc(20), imin(w / 14, Sc(72)));
     g.search = { g.pad, g.pad, w - g.pad, g.pad + Sc(50) };
+    g.qH = (g_lpQueries.empty() || !g_lpQuery.empty() || g_lpFolder >= 0) ? 0 : Sc(44);   // 4.35.0: only with an empty field
+    g.qTop = g.search.bottom + Sc(22);
     g.recH = g_lpRecents.empty() ? 0 : Sc(92);                     // 4.29.0: the most-used strip above the grid
-    g.recTop = g.search.bottom + Sc(22);
+    g.recTop = g.qTop + g.qH + (g.qH ? Sc(6) : 0);
     g.gridTop = g.recTop + g.recH;
     g.gridH = imax(Sc(96), h - g.gridTop - Sc(40));                 // the last 40 px belong to the page dots
     g.cols = imax(3, imin(8, (w - 2 * g.pad) / imax(1, Sc(170))));   // a cell is never narrower than ~170 px
@@ -14748,6 +14958,26 @@ static RECT LpCellRect(const LpGeo& g, int slot) {                  // slot 0..p
     RECT q = { g.pad + c * g.cellW, g.gridTop + r * g.cellH,
                g.pad + (c + 1) * g.cellW, g.gridTop + (r + 1) * g.cellH };
     return q;
+}
+static int LpQueryChipW(const std::wstring& t) {                   // 4.35.0: a chip is as wide as its text
+    return (int)t.size() * Sc(46) / 10 + Sc(18);                  // ~4.6 px per character at 9 pt, plus padding
+}
+static RECT LpQueryChipRect(const LpGeo& g, int i) {                // 4.35.0: one recent search
+    RECT r = { g.pad, g.qTop + Sc(16), g.pad, g.qTop + Sc(16) + Sc(24) };
+    for (int k = 0; k <= i; ++k) {
+        r.left = k == 0 ? g.pad : r.right + Sc(8);
+        r.right = r.left + LpQueryChipW(g_lpQueries[(size_t)imin(k, (int)g_lpQueries.size() - 1)]);
+        if (r.right > g.w - g.pad) { r.right = g.w - g.pad; if (r.left >= r.right) r.left = r.right - Sc(8); }
+    }
+    return r;
+}
+static int LpQueryChipAt(int x, int y) {                            // 4.35.0: the chip under the pointer, or -1
+    LpGeo g = LpGeoNow();
+    if (!g.qH) return -1;
+    POINT p = { x, y };
+    int n = imin(8, (int)g_lpQueries.size());
+    for (int i = 0; i < n; ++i) if (PtInRect(&LpQueryChipRect(g, i), p)) return i;
+    return -1;
 }
 static int LpSlotToIdx(const LpGeo& g, int slot) {                  // slot on this page -> index into g_lpView
     int i = g_lpPage * g.per + slot;
@@ -15007,6 +15237,7 @@ static void LpOpenItem(int slot) {                                  // a click: 
     LpItem it = g_lpView[idx];
     if (it.isLink) {                                                // 4.29.0: a dropped file - open it with the shell
         HideLaunchpad();
+        LpRememberQuery();                                          // 4.35.0: the search that found it is worth keeping
         ShellExecuteW(nullptr, L"open", it.link.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
@@ -15021,6 +15252,7 @@ static void LpOpenItem(int slot) {                                  // a click: 
     if (ai < 0) return;
     Entry e = g_apps[ai];                                           // copy: hiding may rebuild the list
     HideLaunchpad();
+    LpRememberQuery();                                              // 4.35.0
     BumpAppUsage(AppKey(e));
     RunEntry(e);
 }
@@ -15277,6 +15509,21 @@ static void LpPaint(HDC dc, int w, int h) {
         DrawTextC(g, g_lpFolder >= 0 ? Tr(T_LP_BACK) : Tr(T_LP_NAME), RGB(235, 240, 246),
                   RectF((REAL)(geo.search.right - Sc(240)), (REAL)geo.search.top, (REAL)Sc(224), (REAL)(geo.search.bottom - geo.search.top)),
                   10.f, true, StringAlignmentFar);
+        if (geo.qH && !g_lpQueries.empty()) {                       // 4.35.0: the searches you ran before
+            DrawTextC(g, L"Recent searches", RGB(150, 160, 176),
+                      RectF((REAL)geo.pad, (REAL)(geo.search.bottom + Sc(3)), (REAL)(geo.w - 2 * geo.pad), (REAL)Sc(14)), 8.5f, false, StringAlignmentNear);
+            int n = imin(8, (int)g_lpQueries.size());
+            for (int i = 0; i < n; ++i) {
+                RECT q = LpQueryChipRect(geo, i);
+                if (q.right <= q.left + Sc(8)) break;                // no room for another one
+                GraphicsPath p; RoundRectPath(p, (REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top), (REAL)Sc(12));
+                if (i == g_lpQueryHot) { SolidBrush f(Color(40, 255, 255, 255)); g.FillPath(&f, &p); }
+                else { SolidBrush f(Color(22, 255, 255, 255)); g.FillPath(&f, &p); }
+                Pen e(Color(40, 255, 255, 255), 1.f); g.DrawPath(&e, &p);
+                DrawTextC(g, g_lpQueries[(size_t)i], RGB(215, 222, 232),
+                          RectF((REAL)(q.left + Sc(9)), (REAL)q.top, (REAL)(q.right - q.left - Sc(14)), (REAL)(q.bottom - q.top)), 9.f, false, StringAlignmentNear);
+            }
+        }
         // 4.29.0: the Recents strip - the most-used apps, above the grid (hidden while searching or in a folder)
         if (!g_lpRecents.empty()) {
             DrawTextC(g, L"Recent", RGB(180, 188, 198),
@@ -15448,6 +15695,7 @@ static void ShowLaunchpad() {
     RefreshTasks();                                                 // current running dots
     g_lpQuery.clear(); g_lpPage = 0; g_lpHot = -1; g_lpFolder = -1;
     g_lpPress = -1; g_lpDrag = false; g_lpDrop = -1; g_lpDropMode = 0; g_lpRecHot = -1;   // 4.29.0
+    g_lpQueryHot = -1; LpLoadQueries();                                // 4.35.0: the recent searches
     LpBuild(); LpView();
     g_lpSel = g_lpView.empty() ? -1 : 0;
     POINT cp; GetCursorPos(&cp);
@@ -15484,7 +15732,7 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_lpAnim && !g_lpDrag) HideLaunchpad(); return 0;
     case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
-                         bool on = g_lpDrag || LpHit(p.x, p.y) >= 0 || LpRecHit(p.x, p.y) >= 0;   // 4.29.0
+                         bool on = g_lpDrag || LpHit(p.x, p.y) >= 0 || LpRecHit(p.x, p.y) >= 0 || LpQueryChipAt(p.x, p.y) >= 0;   // 4.29.0, 4.35.0
                          SetCursor(LoadCursorW(nullptr, on ? IDC_HAND : IDC_ARROW)); return TRUE; }
     case WM_MOUSEMOVE: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
@@ -15521,6 +15769,8 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (hit != g_lpHot) { g_lpHot = hit; if (hit >= 0) g_lpSel = hit; InvalidateRect(h, nullptr, FALSE); }
         int rh = LpRecHit(x, y);                                                        // 4.29.0: hover the Recents strip
         if (rh != g_lpRecHot) { g_lpRecHot = rh; InvalidateRect(h, nullptr, FALSE); }
+        int qh = LpQueryChipAt(x, y);                                                  // 4.35.0: hover a recent search
+        if (qh != g_lpQueryHot) { g_lpQueryHot = qh; InvalidateRect(h, nullptr, FALSE); }
         return 0; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
@@ -15538,6 +15788,8 @@ static LRESULT CALLBACK LpProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         int rhit = LpRecHit(x, y);                                   // 4.29.0: open a most-used app straight from the strip
         if (rhit >= 0) { LpOpenApp(g_lpRecents[rhit]); return 0; }
+        int qhit = LpQueryChipAt(x, y);                               // 4.35.0: run a search you ran before
+        if (qhit >= 0) { g_lpQuery = g_lpQueries[(size_t)qhit]; LpRefresh(); return 0; }
         if (g_lpFolder >= 0) { LpBack(); return 0; }                 // a click on the backdrop leaves the folder
         HideLaunchpad();                                             // ... and out here it closes the launchpad
         return 0; }
@@ -15722,6 +15974,7 @@ static std::wstring g_mcQuery;                          // 4.28.0: the search fi
 static bool g_mcMine = false;                           // 4.28.0: only the windows on one screen
 static int  g_mcMon = 0;                                // ... that screen
 static int g_mcSel = -1, g_mcHot = -1, g_mcDrag = -1, g_mcDropDesk = -1, g_mcPress = -1, g_mcClosePress = -1;
+static int g_mcDropFence = -1;                             // 4.35.0: the fence a dragged card is over
 static int g_mcRename = -1;                              // 4.29.0: the desktop dot being renamed (-1 = none)
 static std::wstring g_mcRenameBuf;                        // 4.29.0: the text being typed into that rename
 static int g_mcDropMon = -1;                              // 4.29.0: the monitor a dragged card is over (-1 = none)
@@ -15740,6 +15993,22 @@ static RECT McDotRect(int i, int w, int h) {                        // the virtu
     int total = n * d + (n > 0 ? (n - 1) * McDotGap() : 0);
     int x = (w - total) / 2 + i * (d + McDotGap()), y = McDotsY(h) - d / 2;
     RECT r = { x, y, x + d, y + d }; return r;
+}
+static int McFenceAt(int x, int y) {                          // 4.35.0: the fence under the pointer, or -1
+    if (!g_desktop || !g_mcWnd) return -1;
+    POINT p = { x, y };
+    ClientToScreen(g_mcWnd, &p);
+    ScreenToClient(g_desktop, &p);
+    return FenceAt(p.x, p.y);
+}
+static RECT McFenceRect(int fi) {                              // 4.35.0: that fence, in Mission Control's own coordinates
+    RECT r = {};
+    if (fi < 0 || fi >= (int)g_fences.size() || !g_desktop || !g_mcWnd) return r;
+    r = g_fences[(size_t)fi].rc;
+    POINT a = { r.left, r.top }, b = { r.right, r.bottom };
+    ClientToScreen(g_desktop, &a); ClientToScreen(g_desktop, &b);
+    ScreenToClient(g_mcWnd, &a); ScreenToClient(g_mcWnd, &b);
+    return { a.x, a.y, b.x, b.y };
 }
 static int McDotAt(int x, int y, int w, int h) {
     if (g_vdCount < 2) return -1;
@@ -16067,11 +16336,18 @@ static void McPaint(HDC dc, int w, int h) {
                           RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 8.5f, false, StringAlignmentCenter);
             }
         }
-        if (g_mcDrag >= 0 && g_mcDrag < n) {                        // 4.29.0: where the card will land - a desktop or a monitor
+        if (g_mcDrag >= 0 && g_mcDropFence >= 0 && g_mcDropFence < (int)g_fences.size()) {   // 4.35.0: the fence it would join
+            RECT fr = McFenceRect(g_mcDropFence);
+            Pen fp(ToColor(C_ACCENT), 2.f);
+            g.DrawRectangle(&fp, (INT)fr.left, (INT)fr.top, (INT)(fr.right - fr.left - 1), (INT)(fr.bottom - fr.top - 1));
+        }
+        if (g_mcDrag >= 0 && g_mcDrag < n) {                        // 4.29.0: where the card will land - a desktop, a monitor or a fence
             std::wstring t = g_mc[g_mcDrag].title;
             if (t.size() > 40) t = t.substr(0, 39) + L"\u2026";
             wchar_t b2[400];
-            if (g_mcDropMon >= 0) swprintf_s(b2, L"Move \u201C%s\u201D to Monitor %d", t.c_str(), g_mcDropMon + 1);
+            if (g_mcDropFence >= 0 && g_mcDropFence < (int)g_fences.size())
+                swprintf_s(b2, L"Add \u201C%s\u201D to the fence \u201C%s\u201D", t.c_str(), g_fences[(size_t)g_mcDropFence].name.c_str());
+            else if (g_mcDropMon >= 0) swprintf_s(b2, L"Move \u201C%s\u201D to Monitor %d", t.c_str(), g_mcDropMon + 1);
             else if (g_mcDropDesk >= 0) swprintf_s(b2, Tr(T_MC_MOVE), g_mcDropDesk + 1, t.c_str());
             else b2[0] = 0;
             if (b2[0]) DrawTextC(g, b2, RGB(255, 255, 255),
@@ -16092,7 +16368,7 @@ static void HideMission() {
     McFree();
     g_mcOpen = false;
     g_mcSel = g_mcHot = g_mcDrag = g_mcPress = g_mcDropDesk = g_mcClosePress = -1;
-    g_mcRename = -1; g_mcRenameBuf.clear(); g_mcDropMon = -1; g_mcDotPending = -1;
+    g_mcRename = -1; g_mcRenameBuf.clear(); g_mcDropMon = -1; g_mcDropFence = -1; g_mcDotPending = -1;
     if (g_mcWnd) KillTimer(g_mcWnd, 2);
 }
 static void ShowMission() {
@@ -16112,7 +16388,7 @@ static void ShowMission() {
     RECT wa = MonWork(g_mcMon);
     g_mcPW = wa.right - wa.left; g_mcPH = wa.bottom - wa.top;
     McLayout(g_mcPW, g_mcPH);
-    g_mcSel = g_mc.empty() ? -1 : 0; g_mcHot = -1; g_mcDrag = -1; g_mcPress = -1; g_mcDropDesk = -1;
+    g_mcSel = g_mc.empty() ? -1 : 0; g_mcHot = -1; g_mcDrag = -1; g_mcPress = -1; g_mcDropDesk = -1; g_mcDropFence = -1;
     g_mcRename = -1; g_mcRenameBuf.clear(); g_mcDropMon = -1; g_mcDotPending = -1;
     g_mcOpen = true;
     SetWindowPos(g_mcWnd, HWND_TOPMOST, wa.left, wa.top, g_mcPW, g_mcPH, SWP_NOACTIVATE);
@@ -16219,8 +16495,9 @@ static LRESULT CALLBACK McProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (g_mcDrag >= 0) {
                 int d = McDotAt(x, y, g_mcPW, g_mcPH);
                 int mm = McMonAt(x, y, g_mcPW, g_mcPH);
-                if (d != g_mcDropDesk || mm != g_mcDropMon) {
-                    g_mcDropDesk = d; g_mcDropMon = mm;
+                int fn = (d < 0 && mm < 0) ? McFenceAt(x, y) : -1;      // 4.35.0: a fence under the card
+                if (d != g_mcDropDesk || mm != g_mcDropMon || fn != g_mcDropFence) {
+                    g_mcDropDesk = d; g_mcDropMon = mm; g_mcDropFence = fn;
                     InvalidateRect(h, nullptr, FALSE);
                 }
                 return 0;
@@ -16243,7 +16520,7 @@ static LRESULT CALLBACK McProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (PtInRect(&McSearchRect(g_mcPW), mp)) return 0;           // the field is where you type, not a card
         g_mcPress = McHit(x, y);
-        g_mcDrag = -1; g_mcDropDesk = -1;
+        g_mcDrag = -1; g_mcDropDesk = -1; g_mcDropFence = -1;
         if (g_mcPress >= 0) { g_mcSel = g_mcPress; SetCapture(h); InvalidateRect(h, nullptr, FALSE); }
         return 0; }
     case WM_LBUTTONUP: {
@@ -16257,10 +16534,26 @@ static LRESULT CALLBACK McProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             else InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
-        int press = g_mcPress, drag = g_mcDrag, drop = g_mcDropDesk, mon = g_mcDropMon;
-        g_mcPress = -1; g_mcDrag = -1; g_mcDropDesk = -1; g_mcDropMon = -1;
+        int press = g_mcPress, drag = g_mcDrag, drop = g_mcDropDesk, mon = g_mcDropMon, fence = g_mcDropFence;
+        g_mcPress = -1; g_mcDrag = -1; g_mcDropDesk = -1; g_mcDropMon = -1; g_mcDropFence = -1;
         if (GetCapture() == h) ReleaseCapture();
         if (drag >= 0) {                                             // a card was dragged
+            if (fence >= 0 && fence < (int)g_fences.size()) {         // 4.35.0: dropped on a fence: the program joins it
+                HWND t = g_mc[drag].hwnd;
+                std::wstring exe = (t && IsWindow(t)) ? ExeOfWindow(t) : std::wstring();
+                std::wstring fn = g_fences[(size_t)fence].name;
+                HideMission();
+                if (!exe.empty()) {
+                    int di = IconAddExe(exe);
+                    if (di >= 0 && FenceJoinIcon(fence, di)) {
+                        LayoutIcons();
+                        if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+                        NotifAdd(L"StarDesktop", L"Fence", g_icons[(size_t)di].name + L" now has a tile in \u201C" + fn + L"\u201D",
+                                 g_icons[(size_t)di].icon, NIIF_INFO, nullptr);
+                    }
+                }
+                return 0;
+            }
             if (mon >= 0) {                                          // 4.29.0: dropped on a monitor chip
                 HWND t = g_mc[drag].hwnd;
                 HideMission();
@@ -16308,7 +16601,7 @@ static LRESULT CALLBACK McProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         HideMission(); return 0; }
-    case WM_CAPTURECHANGED: if ((HWND)l != h) { g_mcPress = -1; g_mcDrag = -1; g_mcDropDesk = -1; InvalidateRect(h, nullptr, FALSE); } return 0;
+    case WM_CAPTURECHANGED: if ((HWND)l != h) { g_mcPress = -1; g_mcDrag = -1; g_mcDropDesk = -1; g_mcDropFence = -1; InvalidateRect(h, nullptr, FALSE); } return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
         McPaint(dc, r.right, r.bottom);
@@ -17774,7 +18067,8 @@ static std::wstring LayoutText() {                    // the whole arrangement, 
     for (auto& r : g_rules) {                           // 4.32.0: window rules travel with the layout
         std::wstring body = r.exe + L"|" + (r.top ? L"1" : L"0") + L"|" + std::to_wstring(r.desk) + L"|" + std::to_wstring(r.opacity)
                           + L"|" + (r.notop ? L"1" : L"0") + L"|" + (r.mon ? L"1" : L"0") + L"|" + r.title
-                          + L"|" + r.cls + L"|" + r.titleFrag + L"|" + std::to_wstring(r.monCond);
+                          + L"|" + r.cls + L"|" + r.titleFrag + L"|" + std::to_wstring(r.monCond)
+                          + L"|" + std::to_wstring(r.tFrom) + L"-" + std::to_wstring(r.tTo);   // 4.35.0: the hours
         out += L"RULE|" + RegEsc(body) + L"\r\n";
     }
     return out;
@@ -18506,6 +18800,39 @@ static void SnipLoad() {
     }
 }
 static void SnipSave() { RegSetMulti(L"Snippets", SnipLines()); }
+// 4.35.0: placeholders. {date}, {longdate}, {time}, {datetime} and {clipboard} are expanded when the
+// snippet is pasted, not when it is saved - so a "meeting notes {date}" always reads the day you paste it.
+static std::wstring ClipReadText() {
+    if (!OpenClipboard(nullptr)) return std::wstring();
+    std::wstring out;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) { const wchar_t* t = (const wchar_t*)GlobalLock(h); if (t) out = t; GlobalUnlock(h); }
+    CloseClipboard();
+    return out;
+}
+static std::wstring SnipExpand(const std::wstring& t) {
+    std::wstring o;
+    for (size_t i = 0; i < t.size(); ) {
+        if (t[i] == L'{') {
+            size_t e = t.find(L'}', i + 1);
+            if (e != std::wstring::npos && e - i <= 18) {
+                std::wstring tag = Lower(t.substr(i + 1, e - i - 1));
+                SYSTEMTIME st; GetLocalTime(&st);
+                wchar_t b[128] = L"";
+                if (tag == L"date")            GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, b, 128);
+                else if (tag == L"longdate")   GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &st, nullptr, b, 128);
+                else if (tag == L"time")       GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, nullptr, b, 128);
+                else if (tag == L"datetime") { GetDateFormatW(LOCALE_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, b, 128);
+                                              std::wstring d = b; GetTimeFormatW(LOCALE_USER_DEFAULT, 0, &st, nullptr, b, 128);
+                                              wcscpy_s(b, (d + L" " + b).c_str()); }
+                else if (tag == L"clipboard")  wcscpy_s(b, ClipReadText().c_str());
+                if (b[0] || tag == L"clipboard") { o += b; i = e + 1; continue; }
+            }
+        }
+        o += t[i++];
+    }
+    return o;
+}
 static void ClipSaveAsSnippet(const std::wstring& text) {      // 4.32.0: a clipboard entry becomes a reusable snippet
     if (Trim(text).empty()) return;
     SnipLoad();
@@ -18643,7 +18970,7 @@ static void SnipPaint(HDC dc) {
                 FillRectC(g, C_MUTED, lr.right - Sc(5), by, Sc(3), bh);
             }
         }
-        DrawTextC(g, L"Enter or a click pastes it where you last typed  ·  drag a snippet onto a folder title to file it", RGB(120, 130, 146),
+        DrawTextC(g, L"Enter or a click pastes it where you last typed  ·  {date} {time} {datetime} {clipboard} expand on paste", RGB(120, 130, 146),
                   RectF((REAL)Sc(16), (REAL)(h - Sc(74)), (REAL)(w - 32), (REAL)Sc(16)), 8.5f);
         const wchar_t* lab[4] = { L"", L"New...", L"Edit...", L"Delete" };
         for (int id = 1; id <= 3; ++id) {
@@ -18662,7 +18989,7 @@ static void SnipClose() { if (g_snipWnd) ShowWindow(g_snipWnd, SW_HIDE); }
 static void SnipPaste(int i) {                                    // copy it, then Ctrl+V into the window you came from
     if (i < 0 || i >= (int)g_snips.size()) return;
     g_selfClipUntil = GetTickCount64() + 800;                     // our own copy is not clipboard history
-    CopyText(g_taskbar ? g_taskbar : g_snipWnd, g_snips[i].text);
+    CopyText(g_taskbar ? g_taskbar : g_snipWnd, SnipExpand(g_snips[i].text));
     SnipClose();
     if (g_taskbar) SetTimer(g_taskbar, 6, 180, nullptr);          // the taskbar's paste timer sends Ctrl+V
 }
@@ -18671,7 +18998,7 @@ static void SnipEditDlg(int i) {                                  // -1 = a new 
     g_snipEditing = true;
     bool ok = PromptText(g_snipWnd, L"Snippet name", L"A short name for this snippet.", name) && !name.empty()
            && PromptText(g_snipWnd, L"Snippet folder", L"A folder to group it under. Leave it empty for none.", folder)
-           && PromptText(g_snipWnd, L"Snippet text", L"The text to paste. Newlines are kept.", text) && !text.empty();
+           && PromptText(g_snipWnd, L"Snippet text", L"The text to paste. Newlines are kept. {date} {time} {datetime} {clipboard} expand when it is pasted.", text) && !text.empty();
     g_snipEditing = false;
     if (!ok) return;
     if (i >= 0) { g_snips[i].name = name; g_snips[i].folder = folder; g_snips[i].text = text; }
@@ -18916,7 +19243,18 @@ static std::wstring RuleSummary(const WinRule& r) {
     if (!r.titleFrag.empty()) s += L"  ·  title has \"" + r.titleFrag + L"\"";
     if (r.monCond >= 0) s += L"  ·  screen " + std::to_wstring(r.monCond + 1) + L" only";
     if (!r.title.empty()) s += L"  ·  this window only";
+    if (r.tFrom >= 0 && r.tTo >= 0) {                     // 4.35.0: the hours the rule applies in
+        wchar_t b[48];
+        if (r.tFrom == 0 && r.tTo >= 1440) s += L"  ·  all day";
+        else { swprintf_s(b, L"  ·  %02d:%02d-%02d:%02d only", r.tFrom / 60, r.tFrom % 60, r.tTo / 60, r.tTo % 60); s += b; }
+    }
     return s;
+}
+static std::wstring RuleHoursLab(const WinRule& r) {           // 4.35.0: the hours button's label
+    if (r.tFrom < 0 || r.tTo < 0) return L"Hours: any";
+    if (r.tFrom == 0 && r.tTo >= 1440) return L"Hours: all day";
+    wchar_t b[48]; swprintf_s(b, L"Hours: %02d:%02d-%02d:%02d", r.tFrom / 60, r.tFrom % 60, r.tTo / 60, r.tTo % 60);
+    return b;
 }
 static void RulePaint(HDC dc) {
     int w = g_ruleW, h = g_ruleH;
@@ -18955,9 +19293,9 @@ static void RulePaint(HDC dc) {
             int by = lr.top + (lr.bottom - lr.top - bh) * g_ruleScroll / imax(1, (int)g_rules.size() - rows);
             FillRectC(g, C_MUTED, lr.right - Sc(5), by, Sc(3), bh);
         }
-        const wchar_t* lab[12] = { L"", L"Add...", L"", L"", L"", L"", L"", L"", L"", L"", L"Remove", L"Close" };
+        const wchar_t* lab[13] = { L"", L"Add...", L"", L"", L"", L"", L"", L"", L"", L"", L"", L"Remove", L"Close" };
         bool sel = g_ruleSel >= 0 && g_ruleSel < (int)g_rules.size();
-        std::wstring dLab = L"Desktop: any", oLab = L"Opacity: off", cLab = L"Class: any", tLab = L"Title: any", mLab = L"Screen: any";
+        std::wstring dLab = L"Desktop: any", oLab = L"Opacity: off", cLab = L"Class: any", tLab = L"Title: any", mLab = L"Screen: any", hLab = L"Hours: any";
         if (sel) {
             lab[2] = g_rules[g_ruleSel].top ? L"Top: on" : L"Top: off";
             if (g_rules[g_ruleSel].desk >= 0) dLab = L"Desktop: " + std::to_wstring(g_rules[g_ruleSel].desk + 1);
@@ -18967,11 +19305,12 @@ static void RulePaint(HDC dc) {
             if (!g_rules[g_ruleSel].cls.empty()) cLab = L"Class: " + g_rules[g_ruleSel].cls;
             if (!g_rules[g_ruleSel].titleFrag.empty()) tLab = L"Title: " + g_rules[g_ruleSel].titleFrag;
             if (g_rules[g_ruleSel].monCond >= 0) mLab = L"Screen: " + std::to_wstring(g_rules[g_ruleSel].monCond + 1);
+            if (g_rules[g_ruleSel].tFrom >= 0) hLab = RuleHoursLab(g_rules[g_ruleSel]);
         } else { lab[2] = L"Top: on"; lab[5] = L"Pointer: off"; lab[6] = L"Ignore top: off"; }
-        lab[3] = dLab.c_str(); lab[4] = oLab.c_str(); lab[7] = cLab.c_str(); lab[8] = tLab.c_str(); lab[9] = mLab.c_str();
-        for (int id = 1; id <= 11; ++id) {
+        lab[3] = dLab.c_str(); lab[4] = oLab.c_str(); lab[7] = cLab.c_str(); lab[8] = tLab.c_str(); lab[9] = mLab.c_str(); lab[12] = hLab.c_str();
+        for (int id = 1; id <= 12; ++id) {
             RECT r = RuleBtnRect(id);
-            bool dim = (id >= 2 && id <= 10) && !sel;
+            bool dim = (id >= 2 && id <= 12) && !sel;
             if (id == g_ruleBtn) FillRectC(g, C_HOVER, r.left, r.top, r.right - r.left, r.bottom - r.top);
             if (id == 11) FillRectC(g, C_ACCENT, r.left, r.top, r.right - r.left, r.bottom - r.top);
             else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1); }
@@ -19047,11 +19386,11 @@ static LRESULT CALLBACK RuleProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (v >= 0 && g_ruleScroll + v < (int)g_rules.size()) { g_ruleSel = g_ruleScroll + v; InvalidateRect(h, nullptr, FALSE); }
             return 0;
         }
-        for (int id = 1; id <= 8; ++id) if (PtInRect(&RuleBtnRect(id), pt)) { g_ruleBtn = id; InvalidateRect(h, nullptr, FALSE); }
+        for (int id = 1; id <= 12; ++id) if (PtInRect(&RuleBtnRect(id), pt)) { g_ruleBtn = id; InvalidateRect(h, nullptr, FALSE); }
         return 0; }
     case WM_LBUTTONUP: {
         int y = (short)HIWORD(l); POINT pt = { (short)LOWORD(l), y }; int b = g_ruleBtn; g_ruleBtn = 0;
-        for (int id = 1; id <= 11; ++id) if (PtInRect(&RuleBtnRect(id), pt)) {
+        for (int id = 1; id <= 12; ++id) if (PtInRect(&RuleBtnRect(id), pt)) {
             bool sel = g_ruleSel >= 0 && g_ruleSel < (int)g_rules.size();
             if (id == 1) RuleAddDlg();
             else if (id == 2 && sel) { g_rules[g_ruleSel].top = !g_rules[g_ruleSel].top; RuleChanged(); }
@@ -19094,6 +19433,23 @@ static LRESULT CALLBACK RuleProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 RuleChanged();
             }
             else if (id == 10 && sel) { g_rules.erase(g_rules.begin() + g_ruleSel); g_ruleSel = g_rules.empty() ? -1 : imin(g_ruleSel, (int)g_rules.size() - 1); RuleChanged(); }
+            else if (id == 12 && sel) {                             // 4.35.0: the hours the rule applies in
+                WinRule& r = g_rules[g_ruleSel];
+                if (r.tFrom < 0)                { r.tFrom = 540;  r.tTo = 1020; }   // 09:00-17:00
+                else if (r.tFrom == 540)        { r.tFrom = 480;  r.tTo = 1080; }   // 08:00-18:00
+                else if (r.tFrom == 480)        { r.tFrom = 0;    r.tTo = 1440; }   // all day
+                else if (r.tFrom == 0)          {                                             // ... or your own
+                    std::wstring t = L"0900-1700";
+                    g_ruleEditing = true;
+                    bool ok = PromptText(h, L"Hours", L"The hours this rule applies in, as 0900-1700 (or 9-17). Leave it empty for any.", t);
+                    g_ruleEditing = false;
+                    int a = -1, b = -1;
+                    if (ok && !t.empty() && RuleParseHours(t, a, b)) { r.tFrom = a; r.tTo = b; }
+                    else if (ok) { r.tFrom = -1; r.tTo = -1; }
+                }
+                else                            { r.tFrom = -1;   r.tTo = -1; }     // a custom range: back to any
+                RuleChanged();
+            }
             else if (id == 11) { RuleClose(); return 0; }
             InvalidateRect(h, nullptr, FALSE);
             return 0;
@@ -19996,6 +20352,75 @@ static void HotCornerTick() {
     }
 }
 
+// 4.35.0: Ctrl+Alt+I. Every cached icon and thumbnail is dropped and then re-read from disk, which is
+// what "my icons are wrong" needs: the shell keeps its own icon and thumbnail databases, and the two
+// maps below keep the handles we have already asked it for. Only *.db files whose name starts with
+// iconcache or thumbcache are removed - nothing else in that folder is touched - and a file Explorer
+// still holds open simply stays (DeleteFile fails, we count what actually went).
+static bool IconCacheName(const std::wstring& lower) {          // is this one of the shell's cache databases?
+    if (lower.size() < 8) return false;
+    if (lower.compare(lower.size() - 3, 3, L".db") != 0) return false;
+    return lower.compare(0, 9, L"iconcache") == 0 || lower.compare(0, 10, L"thumbcache") == 0;
+}
+static int IconCacheFlush() {
+    g_iconCache.clear();                                        // the handles stay alive for whoever holds one (the bar, the
+    g_extIconCache.clear();                                     // launchpad): dropping the map is enough to re-ask the shell
+    int gone = 0;
+    PWSTR base = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
+        std::wstring dir = std::wstring(base) + L"\\Microsoft\\Windows\\Explorer";
+        CoTaskMemFree(base);
+        WIN32_FIND_DATAW fd;
+        HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+        if (f != INVALID_HANDLE_VALUE) {
+            do {
+                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                if (!IconCacheName(Lower(fd.cFileName))) continue;
+                if (DeleteFileW((dir + L"\\" + fd.cFileName).c_str())) ++gone;
+            } while (FindNextFileW(f, &fd));
+            FindClose(f);
+        }
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);   // what makes the shell rebuild its own cache
+    EnumDesktop(g_desktop);                                     // and our own list, icon by icon
+    if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+    std::wstring note = gone ? (std::to_wstring(gone) + L" cache file" + (gone == 1 ? L"" : L"s") + L" removed, the rest were in use")
+                             : std::wstring(L"every cache file was in use; the icons were re-read anyway");
+    NotifAdd(L"StarDesktop", L"Icon cache", note, nullptr, NIIF_INFO, nullptr);
+    return gone;
+}
+// 4.35.0: Ctrl+Alt+N. The name a new text document gets: the one Windows uses, then (2), (3) ...
+static std::wstring NewTextPathIn(const std::wstring& dir) {
+    std::wstring path = dir + L"\\New Text Document.txt";
+    for (int i = 2; i < 1000 && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES; ++i)
+        path = dir + L"\\New Text Document (" + std::to_wstring(i) + L").txt";
+    return path;
+}
+static bool NewTextDocument() {
+    PWSTR base = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Desktop, 0, nullptr, &base)) && base) { dir = base; CoTaskMemFree(base); }
+    if (dir.empty()) return false;
+    std::wstring path = NewTextPathIn(dir);
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    CloseHandle(f);
+    SHChangeNotify(SHCNE_CREATE, SHCNF_PATHW, path.c_str(), nullptr);
+    EnumDesktop(g_desktop);
+    std::wstring leaf = path.substr(dir.size() + 1);
+    if (g_deskPage > 0) {                                       // it is born on the page you are looking at
+        g_iconPage[Lower(leaf)] = g_deskPage; SaveIconPage(); LayoutIcons();
+    }
+    int idx = -1;
+    for (int i = 0; i < (int)g_icons.size(); ++i)
+        if (_wcsicmp(g_icons[(size_t)i].name.c_str(), leaf.c_str()) == 0) { idx = i; break; }
+    if (g_desktop) {
+        InvalidateRect(g_desktop, nullptr, FALSE);
+        if (idx >= 0) StartRename(g_desktop, idx);               // the name is selected, ready to type over
+    }
+    return true;
+}
+
 static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (g_wmShellHook && m == g_wmShellHook) return ShellHookMsg(w, l);
     switch (m) {
@@ -20037,6 +20462,8 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         LogProto(L"unhandled WM_COPYDATA", cds);
         return FALSE; }
     case WM_APP_RESTART: RequestRestart(); return 0;
+    case WM_APP_ICONCACHE: IconCacheFlush(); return 0;
+    case WM_APP_NEWTEXT: NewTextDocument(); return 0;
     case WM_APP_SECREBUILD: SecRebuild(); return 0;
     case WM_CLIPBOARDUPDATE: ReadClipboardHistory(h); return 0;
     case WM_APP_START: if (w == 1) HideMenu(); else ToggleMenu(); return 0;
@@ -21768,7 +22195,9 @@ static void RunSelfTestRender() {
         { DIcon d = {}; d.name = L"Beta.jpg"; g_icons.push_back(d); }
         Fence f1 = {}; f1.name = L"Main"; f1.rc = { 60, 60, 60 + 3 * CellW() + 12, 60 + STACK_HDR_H + 2 * CellH() + 12 }; f1.page = 0;
         f1.items.insert(L"alpha.txt"); f1.items.insert(L"beta.jpg");
+        f1.tint = 0x3B82F6; f1.alpha = 70;                       // 4.35.0: its own colour, at its own opacity
         Fence f2 = {}; f2.name = L"Rolled away"; f2.rc = { 700, 60, 700 + 2 * CellW() + 12, 400 }; f2.page = 1; f2.rolled = true;
+        f2.tint = 0x22C55E;
         g_fences.push_back(f1); g_fences.push_back(f2);
         g_deskGroup = 4; g_deskPage = 0; g_sel = g_hot = -1;
         LayoutIcons();
@@ -21785,6 +22214,8 @@ static void RunSelfTestRender() {
         g_widgetsOn = 1;
         g_wOn[WA_MEDIA] = g_wOn[WA_WEATHER] = true;
         g_wx.city = L"Test City"; g_wx.desc = L"Clear"; g_wx.temp = 21;
+        g_wx.hours.clear();                                     // 4.35.0: a strip with a chance of rain on every step
+        for (int i = 0; i < 4; ++i) { WxHour h = {}; h.hour = i * 3; h.temp = 18 + i; h.rain = i * 25; g_wx.hours.push_back(h); }
         bool ok = STRenderWidgets();
         g_widgetsOn = won;
         g_wOn[WA_MEDIA] = m; g_wOn[WA_WEATHER] = w; g_wx = wx;
@@ -23354,7 +23785,7 @@ static int RunSelfTest() {
         g_rules.clear();
         { WinRule r; r.exe = L"selftest.exe"; r.top = true; r.desk = 1; r.opacity = 60; r.notop = true; r.mon = true; r.title = L"Probe"; g_rules.push_back(r); }
         std::wstring text = LayoutText();
-        std::wstring want = L"\r\nRULE|" + RegEsc(L"selftest.exe|1|1|60|1|1|Probe|||-1") + L"\r\n";   // the body is escaped like every layout line
+        std::wstring want = L"\r\nRULE|" + RegEsc(L"selftest.exe|1|1|60|1|1|Probe|||-1|-1--1") + L"\r\n";   // the body is escaped like every layout line
         bool out = text.find(want) != std::wstring::npos;
         g_rules = sv;
         STCheck(out, L"a saved layout carries the window rules as RULE lines", out ? L"" : L"no RULE line");
@@ -23516,7 +23947,7 @@ static int RunSelfTest() {
             { WinRule r; r.exe = L"probe.exe"; r.cls = L"Chrome_WidgetWin_1"; r.titleFrag = L"Inbox"; r.monCond = 2; g_rules.push_back(r); }
             RuleSave();
             std::vector<std::wstring> out = RegGetMulti(L"WinRules");
-            bool ten = out.size() == 1 && out[0] == L"probe.exe|0|-1|0|0|0||Chrome_WidgetWin_1|Inbox|2";
+            bool ten = out.size() == 1 && out[0] == L"probe.exe|0|-1|0|0|0||Chrome_WidgetWin_1|Inbox|2|-1--1";   // 4.35.0: the hours are the eleventh
             g_rules = sv; RuleSave();
             STCheck(ten, L"window rules: the three conditions are written as ten fields", out.empty() ? L"" : out[0]);
         }
@@ -23654,6 +24085,155 @@ static int RunSelfTest() {
         g_wallGlobalPath = sG; g_wallGlobalMode = sGMode; g_wallPath = sm; g_wallMode = sMode;
         LoadWallpaper();
         STCheck(none && own, L"a desktop page wears its own wallpaper, or falls back to the desktop's", L"");
+    }
+
+    // ---- 4.35.0: the launchpad's recent searches, the snippet placeholders, a fence's own colour,
+    // the weather card's rain bar, a card dropped on a fence and the rules' hours
+    STAdd(L"");
+    STAdd(L"4.35.0 (search history, snippet placeholders, fence colour, rain bar, fence drop, rule hours, icon cache, new text document)");
+    {
+        // the launchpad keeps what you searched for: newest first, no duplicates, and it is written down
+        std::vector<std::wstring> sq = RegGetMulti(L"LpQueries");
+        std::wstring sQuery = g_lpQuery; std::vector<std::wstring> sQueries = g_lpQueries;
+        RegSetMulti(L"LpQueries", std::vector<std::wstring>{ L"note", L"calc", L"paint" });
+        LpLoadQueries();
+        bool loaded = g_lpQueries.size() == 3 && g_lpQueries[0] == L"note";
+        g_lpQuery = L"calc"; LpRememberQuery();                 // searched again: it comes back to the front
+        g_lpQuery = L"word"; LpRememberQuery();                 // a new one goes on top
+        g_lpQuery.clear();    LpRememberQuery();                // nothing typed: nothing kept
+        bool kept = g_lpQueries.size() == 4 && g_lpQueries[0] == L"word" && g_lpQueries[1] == L"calc"
+                 && g_lpQueries[2] == L"note" && g_lpQueries[3] == L"paint";
+        std::vector<std::wstring> out = RegGetMulti(L"LpQueries");
+        bool written = out.size() == 4 && out[0] == L"word";
+        g_lpQuery.clear();                                       // the strip shows with an empty field ...
+        LpGeo g1 = LpCalc(1280, 800);
+        bool strip = g1.qH > 0;
+        int chip = LpQueryChipAt(g1.pad + 4, g1.qTop + Sc(28));
+        g_lpQuery = L"word";                                     // ... and is not there while you type
+        LpGeo g2 = LpCalc(1280, 800);
+        bool hidden = g2.qH == 0;
+        g_lpQueries = sQueries; g_lpQuery = sQuery; RegSetMulti(L"LpQueries", sq);
+        STCheck(loaded && kept && written && strip && hidden && chip == 0,
+                L"the launchpad keeps your recent searches and offers them as chips",
+                std::to_wstring(g_lpQueries.size()) + L" kept, chip " + std::to_wstring(chip));
+    }
+    {
+        // the placeholders expand when the snippet is pasted, and an unknown tag is left alone
+        bool dated = SnipExpand(L"notes {date}").find(L'{') == std::wstring::npos
+                  && SnipExpand(L"notes {date}") != L"notes {date}";
+        bool timed = SnipExpand(L"at {time}").find(L'{') == std::wstring::npos;
+        bool both = SnipExpand(L"{datetime}").find(L'{') == std::wstring::npos;
+        bool longd = SnipExpand(L"{longdate}").find(L'{') == std::wstring::npos;
+        bool clip = SnipExpand(L"{clipboard}").find(L'{') == std::wstring::npos;
+        bool unknown = SnipExpand(L"a {nope} b") == L"a {nope} b";
+        bool plain = SnipExpand(L"no placeholders here") == L"no placeholders here";
+        STCheck(dated && timed && both && longd && clip && unknown && plain,
+                L"snippets: {date} {time} {datetime} {longdate} {clipboard} expand on paste, an unknown tag stays", L"");
+    }
+    {
+        // a fence keeps its own colour and opacity, and a line from before 4.35.0 still loads
+        std::vector<std::wstring> sv = RegGetMulti(L"Fences");
+        std::vector<Fence> fv = g_fences;
+        RegSetMulti(L"Fences", std::vector<std::wstring>{
+            L"Work|100|200|500|600|1|2|" + std::to_wstring(0x3B82F6) + L"|70",   // 4.35.0: nine fields
+            L"Old|10|20|300|400|0|0" });                                       // the older seven-field line
+        LoadFences();
+        bool own = g_fences.size() == 2 && g_fences[0].tint == 0x3B82F6 && g_fences[0].alpha == 70
+                && g_fences[1].tint == -1 && g_fences[1].alpha == 0;
+        g_fences[1].tint = 0x22C55E; g_fences[1].alpha = 40;
+        SaveFences();
+        std::vector<std::wstring> out = RegGetMulti(L"Fences");
+        bool written = out.size() == 2 && out[1] == L"Old|10|20|300|400|0|0|" + std::to_wstring(0x22C55E) + L"|40";
+        g_fences.clear();
+        { Fence f = {}; f.name = L"Colours"; f.tint = 0xEF4444; f.alpha = 40; g_fences.push_back(f); }
+        Color fill, edge; FenceColors(g_fences[0], fill, edge);
+        bool painted = fill.GetA() == 102 && fill.GetR() == 0xEF && fill.GetG() == 0x44 && fill.GetB() == 0x44
+                    && edge.GetR() == 0xEF && edge.GetA() == 200;
+        g_fences = fv; RegSetMulti(L"Fences", sv); LoadFences();
+        STCheck(own && written && painted, L"a fence wears its own colour and opacity, and an older fence line still loads", L"");
+    }
+    {
+        // the chance of rain for every step of the hourly strip, straight out of the reply
+        WxState wx;
+        bool ok = WxParse(L"{\"current_condition\":[{\"temp_C\":\"8\",\"weatherDesc\":[{\"value\":\"Light rain\"}]}],"
+                          L"\"weather\":[{\"hourly\":["
+                          L"{\"time\":\"0\",\"tempC\":\"7\",\"chanceofrain\":\"80\",\"precipMM\":\"2.0\"},"
+                          L"{\"time\":\"300\",\"tempC\":\"6\",\"chanceofrain\":\"0\"},"
+                          L"{\"time\":\"600\",\"tempC\":\"9\",\"precipMM\":\"1.0\"}]}]}", wx);
+        bool bar = ok && wx.hours.size() == 3 && wx.hours[0].rain == 80 && wx.hours[1].rain == 0 && wx.hours[2].rain == 20;
+        STCheck(bar, L"the weather card reads the chance of rain for every hour of the strip",
+                std::to_wstring(wx.hours.size()) + L" hours, rain " + std::to_wstring(wx.hours.empty() ? -1 : wx.hours[0].rain));
+    }
+    {
+        // a card dropped on a fence: that fence gets a tile for the program, and the old fence lets go
+        std::vector<Fence> fv = g_fences; std::vector<DIcon> iv = g_icons;
+        std::vector<std::wstring> sf = RegGetMulti(L"Fences"), sfi = RegGetMulti(L"FenceItems");
+        g_fences.clear(); g_icons.clear();
+        { Fence a = {}; a.name = L"One"; a.rc = { 0, 0, 300, 300 }; g_fences.push_back(a); }
+        { Fence b = {}; b.name = L"Two"; b.rc = { 400, 0, 700, 300 }; g_fences.push_back(b); }
+        { DIcon d = {}; d.name = L"notepad"; d.fence = 0; g_icons.push_back(d); }
+        g_fences[0].items.insert(L"notepad");
+        bool moved = FenceJoinIcon(1, 0);
+        bool there = g_icons[0].fence == 1 && g_fences[1].items.count(L"notepad") == 1 && g_fences[0].items.empty();
+        bool bad = !FenceJoinIcon(9, 0) && !FenceJoinIcon(-1, 0) && !FenceJoinIcon(0, 5) && !FenceJoinIcon(0, -1);
+        std::vector<std::wstring> out = RegGetMulti(L"FenceItems");
+        bool saved = false; for (auto& l : out) if (l == L"Two|notepad") saved = true;
+        g_fences = fv; g_icons = iv; RegSetMulti(L"Fences", sf); RegSetMulti(L"FenceItems", sfi);
+        STCheck(moved && there && bad && saved, L"a card dropped on a fence gives that fence a tile for the program", L"");
+    }
+    {
+        // a window rule that only applies between certain hours
+        std::vector<std::wstring> saved = RegGetMulti(L"WinRules");
+        int a = 0, b = 0;
+        bool p1 = RuleParseHours(L"9-17", a, b) && a == 540 && b == 1020;
+        bool p2 = RuleParseHours(L"0900-1700", a, b) && a == 540 && b == 1020;
+        bool p3 = RuleParseHours(L"9:00-17:00", a, b) && a == 540 && b == 1020;
+        bool p4 = !RuleParseHours(L"nonsense", a, b) && !RuleParseHours(L"9", a, b) && !RuleParseHours(L"9-9", a, b);
+        WinRule r; r.tFrom = 540; r.tTo = 1020;
+        bool in1 = RuleTimeOk(r, 600) && RuleTimeOk(r, 540) && !RuleTimeOk(r, 300) && !RuleTimeOk(r, 1020);
+        WinRule w; w.tFrom = 1320; w.tTo = 360;                       // 22:00 - 06:00, wrapping midnight
+        bool wrap = RuleTimeOk(w, 60) && RuleTimeOk(w, 1380) && !RuleTimeOk(w, 700);
+        WinRule n; bool any = RuleTimeOk(n, 60) && RuleTimeOk(n, 1000);
+        RegSetMulti(L"WinRules", std::vector<std::wstring>{
+            L"notepad.exe|1|-1|0|0|0|" + std::wstring(4, L'|') + L"540-1020",   // eleven fields: the hours are the eleventh
+            L"calc.exe|0|-1|0" });                                            // an older line: still loads
+        RuleLoad();
+        bool back = g_rules.size() == 2 && g_rules[0].tFrom == 540 && g_rules[0].tTo == 1020
+                 && g_rules[1].tFrom == -1 && g_rules[1].tTo == -1;
+        std::vector<WinRule> svr = g_rules;
+        g_rules.clear();
+        { WinRule x; x.exe = L"probe.exe"; x.tFrom = 480; x.tTo = 1080; g_rules.push_back(x); }
+        RuleSave();
+        std::vector<std::wstring> out = RegGetMulti(L"WinRules");
+        bool eleven = out.size() == 1 && out[0] == L"probe.exe|0|-1|0|0|0|" + std::wstring(3, L'|') + L"-1|480-1080";
+        g_rules = svr; RuleSave();
+        RegSetMulti(L"WinRules", saved); RuleLoad();
+        STCheck(p1 && p2 && p3 && p4 && in1 && wrap && any && back && eleven,
+                L"a window rule can apply only between certain hours", L"");
+    }
+
+    {
+        // the two new shortcuts: what counts as one of the shell's cache files, and the name a new
+        // text document gets (the first free one, never an overwrite)
+        bool names = IconCacheName(L"iconcache_32.db") && IconCacheName(L"thumbcache_256.db") && IconCacheName(L"iconcache.db")
+                  && !IconCacheName(L"notes.db") && !IconCacheName(L"iconcache_32.txt") && !IconCacheName(L"db");
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring dir = std::wstring(tmp) + L"sd-newtext-test";
+        CreateDirectoryW(dir.c_str(), nullptr);
+        std::wstring p1 = NewTextPathIn(dir);
+        bool first = Lower(p1) == Lower(dir + L"\\New Text Document.txt");
+        HANDLE f = CreateFileW(p1.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        std::wstring p2 = NewTextPathIn(dir);
+        bool second = Lower(p2) == Lower(dir + L"\\New Text Document (2).txt");
+        HANDLE g = CreateFileW(p2.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (g != INVALID_HANDLE_VALUE) CloseHandle(g);
+        bool third = Lower(NewTextPathIn(dir)) == Lower(dir + L"\\New Text Document (3).txt");
+        DeleteFileW(p1.c_str()); DeleteFileW(p2.c_str()); RemoveDirectoryW(dir.c_str());
+        STCheck(names && first && second && third,
+                L"Ctrl+Alt+I knows a shell cache file, Ctrl+Alt+N takes the next free name",
+                std::to_wstring((int)names) + L" " + std::to_wstring((int)first) + std::to_wstring((int)second) + std::to_wstring((int)third));
     }
 
     // ---- hotkeys
