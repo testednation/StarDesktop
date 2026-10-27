@@ -9208,6 +9208,7 @@ static const struct { const wchar_t* label; const wchar_t* uri; } g_persPages[] 
 static const int PERS_PAGES = (int)(sizeof(g_persPages) / sizeof(g_persPages[0]));
 enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 232, ID_MS_LIGHT = 233, ID_MS_FOLLOW = 234, ID_MS_AUTO = 243,
        ID_ACC_FOLLOW = 235, ID_WALL_FOLLOW = 236, ID_THEME0 = 260, ID_THEME_MAX = 40,
+       ID_PACK0 = 300, ID_PACK_MAX = 16,
        // 4.13.0: Aero / Metro. 240..244 are free (245-248 are the start-icon ids, 260..299 the Windows themes).
        ID_BAR_AERO = 237, ID_MENU_AERO = 238, ID_METRO = 239, ID_ANIM = 240, ID_AERO_TINT0 = 410, ID_AERO_TINT_MAX = 5,
        // 4.20.0: window effects on the foreground window
@@ -9253,6 +9254,12 @@ static void SetWindowsAppMode(bool light) {
     SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"ImmersiveColorSet", SMTO_ABORTIFHUNG, 250, &r);
 }
 
+// 4.37.0: one-click looks that evoke classic Windows themes. The table and ApplyThemePack are defined
+// after MenuTakeOwn() (below), because they call it; these are just the forward declarations.
+static int PackCount();
+static const wchar_t* PackName(int i);
+static void ApplyThemePack(int i);
+
 // the "Personalize" submenu (desktop menu and taskbar menu share it)
 static HMENU BuildPersonalizeMenu() {
     ScanThemes();
@@ -9277,6 +9284,10 @@ static HMENU BuildPersonalizeMenu() {
     AppendMenuW(sm, MF_STRING | (g_accentFollow ? MF_CHECKED : 0), ID_ACC_FOLLOW, L"Use Windows accent color");
     AppendMenuW(sm, MF_STRING | (g_wallFollow ? MF_CHECKED : 0), ID_WALL_FOLLOW, L"Use Windows wallpaper");
     AppendMenuW(p, MF_POPUP, (UINT_PTR)sm, L"StarDesktop colors");
+    // 4.37.0: one-click looks that bundle the existing knobs into a recognizable Windows XP / 11 flavour
+    HMENU pk = CreatePopupMenu();
+    for (int i = 0; i < PackCount(); ++i) AppendMenuW(pk, MF_STRING, ID_PACK0 + i, PackName(i));
+    AppendMenuW(p, MF_POPUP, (UINT_PTR)pk, L"Windows XP / 11 looks");
     AppendMenuW(p, MF_SEPARATOR, 0, nullptr);
     // 4.13.0: the Aero / Metro surface controls. Aero gets its own submenu so the tint is one click away.
     HMENU am = CreatePopupMenu();
@@ -9300,6 +9311,7 @@ static bool HandlePersonalize(HWND desk, int id) {
         if (i < g_themes.size()) ShellExecuteW(nullptr, L"open", g_themes[i].path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);   // Windows applies it, exactly as double-clicking the .theme file
         return true;
     }
+    if (id >= ID_PACK0 && id < ID_PACK0 + ID_PACK_MAX) { ApplyThemePack(id - ID_PACK0); return true; }   // 4.37.0
     switch (id) {
     case ID_BAR_AERO:  SetBarAero(!g_barAero); return true;
     case ID_MENU_AERO: SetMenuAero(!g_menuAero); return true;
@@ -12918,6 +12930,31 @@ static void ShowLookTab(int tab) {
 static void ShowBarLook() { ShowLookTab(0); }
 static void ShowMenuLook() { ShowLookTab(1); }
 static void MenuTakeOwn() { if (g_menuMode != 2) { g_menuOpacity = MenuOpacityPct(); SetMenuMode(2); } }      // switch to "Own colors", starting from what is on screen now
+
+// 4.37.0: one-click looks that evoke classic Windows themes. Each packs the existing knobs
+// (layout mode + colour scheme + custom colour + light/dark + aero) into a single choice, so no new
+// geometry is needed. Faithful XP (gradient taskbar, green Start orb) and Windows 11 (centred taskbar,
+// Mica) layouts are a separate, larger effort and are left for a later release.
+struct ThemePack { const wchar_t* name; int uiMode, barScheme, menuScheme, themeMode; bool barAero, menuAero; COLORREF barCustom, menuCustom; };
+static const ThemePack g_packs[] = {
+    { L"Windows XP - Luna Blue",   0, 9, 9, 1, false, false, RGB(0x24,0x5E,0xD6), RGB(0x24,0x5E,0xD6) },
+    { L"Windows XP - Luna Silver", 0, 9, 9, 1, false, false, RGB(0x9F,0xB0,0xC0), RGB(0x9F,0xB0,0xC0) },
+    { L"Windows XP - Luna Olive",  0, 9, 9, 1, false, false, RGB(0x6E,0x8B,0x3D), RGB(0x6E,0x8B,0x3D) },
+    { L"Windows 11 - Light",       0, 9, 9, 1, true,  true,  RGB(0xF3,0xF3,0xF3), RGB(0xEC,0xEC,0xEC) },
+    { L"Windows 11 - Dark",        0, 9, 9, 0, true,  true,  RGB(0x20,0x20,0x20), RGB(0x2B,0x2B,0x2B) },
+};
+static int PackCount() { return (int)(sizeof(g_packs) / sizeof(g_packs[0])); }
+static const wchar_t* PackName(int i) { return (i >= 0 && i < PackCount()) ? g_packs[i].name : L""; }
+static void ApplyThemePack(int i) {
+    if (i < 0 || i >= PackCount()) return;
+    const ThemePack& p = g_packs[i];
+    SetUIMode(p.uiMode);
+    g_barCustom = p.barCustom; RegSetDword(L"BarCustom", (DWORD)p.barCustom); SetBarScheme(p.barScheme);
+    g_menuCustom = p.menuCustom; RegSetDword(L"MenuCustom", (DWORD)p.menuCustom); MenuTakeOwn(); SetMenuScheme(p.menuScheme);
+    g_themeMode = p.themeMode; RegSetDword(L"ThemeMode", (DWORD)p.themeMode);
+    SetBarAero(p.barAero); SetMenuAero(p.menuAero);
+    RefreshTheme();
+}
 static void PickLookColor() {
     int tab = g_lookTab;
     HideBarLook();
@@ -24538,6 +24575,16 @@ static int RunSelfTest() {
         RegSetDword(vk.c_str(), sa);
         g_fences = fv;
         STCheck(accent && follows && themed, L"a fence can wear the desktop's accent colour instead of a fixed one", L"");
+    }
+    {
+        // 4.37.0: a theme pack bundles a look from the existing knobs
+        int ob = g_barScheme, om = g_themeMode; COLORREF oc = g_barCustom, mc = g_menuCustom; int ou = UIMode(); bool oa = g_barAero;
+        ApplyThemePack(0);                                                   // Windows XP - Luna Blue
+        bool luna = g_barScheme == 9 && g_barCustom == RGB(0x24,0x5E,0xD6) && g_themeMode == 1;
+        ApplyThemePack(4);                                                   // Windows 11 - Dark
+        bool w11 = g_themeMode == 0 && g_barAero;
+        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa; SetUIMode(ou); RefreshTheme();
+        STCheck(luna && w11, L"a theme pack applies its bundled scheme, custom colour, light/dark and aero", L"");
     }
     {
         // the clipboard, line by line: one line, a range, and a line that is not there

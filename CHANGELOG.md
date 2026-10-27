@@ -1,5 +1,9 @@
 # StarDesktop changelog
 
+## 4.37.0
+- **One-click Windows XP and Windows 11 looks.** The Personalize menu (desktop and taskbar) gained a **Windows XP / 11 looks** submenu with five bundled looks - **Windows XP - Luna Blue**, **Luna Silver**, **Luna Olive**, **Windows 11 - Light** and **Windows 11 - Dark**. Each applies a ready-made combination of layout mode, colour scheme, custom colour, light/dark and aero in a single click (`ApplyThemePack`), so StarDesktop can wear a recognizable Luna or Windows 11 flavour without hand-editing the registry. These bundle the shell's existing knobs - they add no new geometry, so the faithful XP gradient taskbar / green Start orb and the centred Windows 11 taskbar remain a separate, larger effort.
+- Verified by the self-test - **316 checks, 0 failures, 39 render passes**. A new **"4.37.0 (theme packs)"** group confirms a pack applies its bundled scheme, custom colour, light/dark and aero (Luna Blue sets the blue custom colour and light mode; Windows 11 Dark sets dark mode and aero glass).
+
 ## 4.36.0
 - **Ctrl+Alt+T opens a terminal here.** It opens `wt.exe -d "<dir>"` (Windows Terminal) inside the folder of the foreground window's program - or the desktop folder, or your user profile when nothing is focused - and falls back to `powershell.exe` and then `cmd.exe` if Windows Terminal is not installed. So the shell you reach for is already in the folder of whatever you were just working on, instead of your home directory.
 - **A fence can follow the desktop's accent colour.** Right-click a fence > **Appearance** > **Accent colour (follows this desktop)**: the fence now wears the accent of the virtual desktop it sits on (`tint = -2`), so when you switch desktops and the accent changes, the fence changes with it - and it keeps its own opacity. The theme colour and the six fixed colours are still there for fences that should not move (`FenceColors` reads `AmbientAccent()`).
