@@ -38,3 +38,8 @@ desktop.ini
 
 # Agent workspace data (local notes, not part of the source)
 .workbuddy-ai/
+
+# Local agent-session scratch state (not part of the source)
+.freebuff/
+.zcode/
+blankicon.png

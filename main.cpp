@@ -104,8 +104,11 @@ static COLORREF C_MUTED   = RGB(0x85,0x85,0x85);
 
 static bool g_metro    = false;        // Metro tablet mode: bigger targets everywhere
 static bool g_win7     = false;        // 4.19.0: Windows 7 / OpenShell-style two-column start menu (menu-only layout; the rest of the shell stays classic-sized)
-static bool g_win7AllProg = false;     // 4.19.0: the left column shows the full A-Z app list instead of the pinned programs
+static bool g_xp       = false;        // 4.42.0: the Windows XP two-column start menu (Luna blues, green All Programs pill, no idle search field)
+static bool g_vista    = false;        // 4.42.0: the Windows Vista dark-glass start menu (search field at the bottom, links on the right)
+static bool g_win7AllProg = false;     // 4.19.0: the left column shows the full A-Z app list instead of the pinned programs (the XP pill and the Vista list share it)
 static int  g_jumpTop = 0;             // 4.19.0: first visible jump-link row in the Windows 7 menu
+static int  g_idleSel = -1;            // 4.42.0: the keyboard's row in the XP / Vista program list (virtual g_idleRows index, -1 = none)
 static bool g_barAero  = false;        // the taskbar wears the glass treatment
 static bool g_menuAero = false;        // the start menu / launcher wears it
 static int  g_aeroTint = 0;            // index into g_aeroTints (setting AeroTint)
@@ -577,9 +580,11 @@ static std::map<std::wstring, HICON> g_iconCache;
 // An icon for a plain file is a function of its extension, not of the file: one shell round-trip per
 // extension instead of one per file. Items whose picture lives in the file itself, folders and
 // cloud-placeholder files (reparse points, OneDrive placeholders) still get their real per-path icon.
-static const wchar_t* const g_iconPerPathExt[] = { L"exe", L"ico", L"ani", L"cur", L"lnk", L"url", L"dll", L"scr", L"cpl", L"msi" };
+static const wchar_t* const g_iconPerPathExt[] = { L"exe", L"ico", L"ani", L"cur", L"lnk", L"url", L"dll", L"scr", L"cpl", L"msi", L"appref-ms" };
 static bool IconIsPerPathExt(const std::wstring& ext) {
-    for (const wchar_t* e : g_iconPerPathExt) if (ext == e) return true;
+    const wchar_t* s = ext.c_str();
+    if (*s == L'.') ++s;
+    for (const wchar_t* e : g_iconPerPathExt) if (_wcsicmp(s, e) == 0) return true;
     return false;
 }
 static bool IconNeedsRealPath(const std::wstring& ext, DWORD attr) {
@@ -592,17 +597,49 @@ static bool IconNeedsRealPath(const std::wstring& ext, DWORD attr) {
 static std::map<std::wstring, HICON> g_extIconCache;
 
 static HICON ExtIconFor(const std::wstring& ext, bool large) {
-    std::wstring key = (large ? L"L|" : L"S|") + ext;
+    const wchar_t* e = ext.c_str();
+    if (*e == L'.') ++e;
+    std::wstring pure = Lower(e);
+    std::wstring key = (large ? L"L|" : L"S|") + pure;
     auto it = g_extIconCache.find(key);
     if (it != g_extIconCache.end()) return it->second;
     wchar_t name[64] = L"x.";
-    wcscat_s(name, ext.c_str());                          // the shell only looks at the extension
+    wcscat_s(name, pure.c_str());                          // the shell only looks at the extension
     SHFILEINFOW sfi = {};
     HICON ic = nullptr;
     if (SafeGetFileInfo(name, FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
                         SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
-    g_extIconCache[key] = ic;
+    if (ic) g_extIconCache[key] = ic;                      // 4.41.0: a failed lookup is retried next time, so a transient shell state cannot poison the cache
     return ic;
+}
+
+// 4.41.0: the generic white page. SHGFI_USEFILEATTRIBUTES only follows classic ProgIDs - when an extension's
+// association lives only in an AppX package (Photos, Media Player, the Windows 11 Notepad) or its DefaultIcon
+// has gone missing, the shell hands back the plain white page instead of the file's real icon. That is spotted
+// the same way a person would: ask for a nonsense extension too, and when both land on the same system icon,
+// the extension told us nothing and the caller reads the icon from the real file instead.
+static int g_blankSysIcon = -2;                            // the white page's system icon index; -2 = not resolved yet, -1 = no index available
+static std::map<std::wstring, int> g_extSysIcon;
+static int ExtSysIcon(const std::wstring& pure) {
+    auto it = g_extSysIcon.find(pure);
+    if (it != g_extSysIcon.end()) return it->second;
+    wchar_t name[64] = L"x.";
+    wcscat_s(name, pure.c_str());
+    SHFILEINFOW sfi = {};
+    int idx = -1;
+    if (SafeGetFileInfo(name, FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                        SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | SHGFI_LARGEICON)) idx = sfi.iIcon;
+    g_extSysIcon[pure] = idx;
+    return idx;
+}
+static bool ExtIconIsGeneric(const std::wstring& pure) {
+    if (g_blankSysIcon == -2) {
+        SHFILEINFOW sfi = {};
+        g_blankSysIcon = SafeGetFileInfo(L"x.sdblank", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                                         SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES | SHGFI_LARGEICON) ? sfi.iIcon : -1;
+    }
+    if (g_blankSysIcon < 0) return false;
+    return ExtSysIcon(pure) == g_blankSysIcon;
 }
 
 static HICON IconForPath(const std::wstring& path, bool large = false) {
@@ -619,10 +656,15 @@ static HICON IconForPath(const std::wstring& path, bool large = false) {
         }
         g_iconCache[key] = ic;
     } else {
-        std::wstring ext = Lower(std::wstring(PathFindExtensionW(path.c_str())));
+        const wchar_t* pExt = PathFindExtensionW(path.c_str());
+        std::wstring pure = (pExt && *pExt == L'.') ? Lower(pExt + 1) : Lower(pExt ? pExt : L"");
         DWORD attr = GetFileAttributesW(path.c_str());
-        if (!IconNeedsRealPath(ext, attr)) return ExtIconFor(ext, large);       // cached per extension; nothing per-path to remember
+        if (!IconNeedsRealPath(pure, attr) && !ExtIconIsGeneric(pure)) {      // 4.41.0: a white-page extension answer is no answer
+            ic = ExtIconFor(pure, large);
+            if (ic) return ic;
+        }
         if (SafeGetFileInfo(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
+        if (!ic && !pure.empty()) ic = ExtIconFor(pure, large);              // better the page than nothing (stale search hits, gone files)
         g_iconCache[key] = ic;
     }
     return ic;
@@ -641,6 +683,7 @@ static std::wstring ExeOfWindow(HWND h) {
 static HICON WindowIcon(HWND h) {
     DWORD_PTR r = 0;
     if (SendMessageTimeoutW(h, WM_GETICON, ICON_SMALL2, 0, SMTO_ABORTIFHUNG, 30, &r) && r) return (HICON)r;
+    if (SendMessageTimeoutW(h, WM_GETICON, ICON_SMALL, 0, SMTO_ABORTIFHUNG, 30, &r) && r) return (HICON)r;
     if (SendMessageTimeoutW(h, WM_GETICON, ICON_BIG, 0, SMTO_ABORTIFHUNG, 30, &r) && r) return (HICON)r;
     HICON i = (HICON)GetClassLongPtrW(h, GCLP_HICONSM);
     if (!i) i = (HICON)GetClassLongPtrW(h, GCLP_HICON);
@@ -893,6 +936,51 @@ static BarCols ColsForScheme(int scheme, COLORREF custom) {
 }
 static BarCols GetBarCols() { return ColsForScheme(g_barThemeOn ? g_barScheme : 0, g_barCustom); }
 
+// ---- 4.39.0: taskbar skins - the faithful Luna gradient (Windows XP) and the centred Windows 11 look -------
+// A skin repaints the whole bar on top of the colour scheme, the way Aero is painted *in addition* to the flat
+// fill: the three Luna skins draw the classic vertical gradient, a darker foot line and a glossy green Start
+// orb; the Windows 11 skin flattens the Start button into a plain logo, rounds the hover fills into pills and
+// (with BarCenter) centres the buttons in the middle of the bar. A skin is a painting, not DWM - switching it
+// off returns the bar to the scheme's own flat fill, and the scheme stays underneath for the translucent edges.
+struct BarSkinCols {
+    const wchar_t* name;
+    COLORREF top, mid, bottom, edge;        // the vertical gradient and the 1-px foot line
+    COLORREF text, hover;                   // ink and hover fill that read on the gradient
+    COLORREF orb, orbHi, orbEdge;           // the Start orb: body, glossy highlight, rim
+};
+static const BarSkinCols g_barSkins[] = {
+    { L"Windows XP - Luna Blue",   RGB(0x9A,0xB5,0xE4), RGB(0x4A,0x7A,0xD9), RGB(0x29,0x52,0xB9), RGB(0x1B,0x39,0x8F),
+                                   RGB(0xFF,0xFF,0xFF), RGB(0x6E,0x94,0xDC),
+                                   RGB(0x54,0x96,0x3C), RGB(0x9B,0xD1,0x76), RGB(0x2E,0x5C,0x24) },
+    { L"Windows XP - Luna Silver", RGB(0xF6,0xF7,0xF4), RGB(0xC3,0xC9,0xCF), RGB(0x8E,0x99,0xA5), RGB(0x64,0x70,0x7C),
+                                   RGB(0x1F,0x1F,0x1F), RGB(0xE2,0xE6,0xEA),
+                                   RGB(0x54,0x96,0x3C), RGB(0x9B,0xD1,0x76), RGB(0x2E,0x5C,0x24) },
+    { L"Windows XP - Luna Olive",  RGB(0xC8,0xD7,0xAE), RGB(0x8E,0xAC,0x6C), RGB(0x5C,0x7A,0x44), RGB(0x3F,0x54,0x2E),
+                                   RGB(0xFF,0xFF,0xFF), RGB(0xA9,0xC2,0x8C),
+                                   RGB(0x54,0x96,0x3C), RGB(0x9B,0xD1,0x76), RGB(0x2E,0x5C,0x24) },
+    { L"Windows 11",               RGB(0,0,0), RGB(0,0,0), RGB(0,0,0), RGB(0,0,0),
+                                   RGB(0,0,0), RGB(0,0,0), RGB(0,0,0), RGB(0,0,0), RGB(0,0,0) },
+    { L"Windows Vista",            RGB(0x5A,0x5E,0x64), RGB(0x3A,0x3E,0x44), RGB(0x24,0x28,0x2E), RGB(0x12,0x14,0x18),
+                                   RGB(0xF0,0xF3,0xF7), RGB(0x4A,0x52,0x5C),
+                                   RGB(0,0,0), RGB(0,0,0), RGB(0,0,0) },
+};
+static int g_barSkin = 0;                               // 0 the colour scheme, 1 Luna Blue, 2 Luna Silver, 3 Luna Olive, 4 Windows 11 (BarSkin)
+static bool g_barCenter = false;                        // centre the taskbar buttons - the Windows 11 layout (BarCenter)
+static int SkinCount() { return (int)(sizeof(g_barSkins) / sizeof(g_barSkins[0])); }
+static const wchar_t* SkinName(int s) { return (s >= 1 && s <= SkinCount()) ? g_barSkins[s - 1].name : L"None (the colour scheme)"; }
+static const BarSkinCols* SkinCols(int s) { return (s >= 1 && s <= SkinCount()) ? &g_barSkins[s - 1] : nullptr; }
+static bool BarLunaOn() { return g_barSkin >= 1 && g_barSkin <= 3; }            // the gradient + green orb skins
+static bool BarSkinGradient() { return g_barSkin >= 1 && g_barSkin <= SkinCount() && g_barSkin != 4; }   // every painted-gradient skin (Luna 1-3, Vista 5)
+static void SetBarSkin(int s) {                         // persists and repaints
+    if (s < 0 || s > SkinCount()) s = 0;
+    g_barSkin = s; RegSetDword(L"BarSkin", (DWORD)s);
+    InvalidateBar(); if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
+}
+static void SetBarCenter(bool on) {
+    g_barCenter = on; RegSetDword(L"BarCenter", on ? 1 : 0);
+    InvalidateBar(); if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
+}
+
 // ---- Aero glass painting -----------------------------------------------------------------------------------
 // The aero look is painted *in addition to* the flat fills, so switching it off is a pure no-op: every routine
 // here returns immediately when the flag is off, or when the caller's own toggle is off.
@@ -956,6 +1044,52 @@ static void AeroBtnGlass(Graphics& g, int x, int y, int w, int h, int strength, 
     g.FillRectangle(&br, (INT)x, (INT)y, (INT)w, (INT)cap);
     Pen p(Color((BYTE)(a / 2), 255, 255, 255), 1.f);
     g.DrawLine(&p, x, y, x + w, y);                          // int overload: no PointF/REAL ambiguity
+}
+
+// ---- 4.39.0: the Luna skins, painted like Aero is - over the flat fills, so switching a skin off is a no-op.
+// The Luna bar is the classic three-stop vertical gradient with a darker foot line; the Start orb is a glossy
+// green circle where the old flag button sat; the Windows 11 skin rounds hover fills into pills.
+static void PaintLunaBar(Graphics& g, int W, int H, int s) {
+    const BarSkinCols* sk = SkinCols(s);
+    if (!sk || W <= 0 || H <= 0) return;
+    Color stops[3] = { ToColor(sk->top), ToColor(sk->mid), ToColor(sk->bottom) };
+    LinearGradientBrush br(PointF(0, 0), PointF(0, (REAL)H), stops[0], stops[2]);
+    REAL pos[3] = { 0.f, 0.5f, 1.f };
+    br.SetInterpolationColors(stops, pos, 3);
+    br.SetWrapMode(WrapModeTileFlipXY);
+    g.FillRectangle(&br, 0, 0, W, H);
+    FillRectC(g, sk->edge, 0, H - 1, W, 1);                  // the darker foot line the Luna themes carry
+}
+static void FillRectRound(Graphics& g, COLORREF col, int x, int y, int w, int h, BYTE a = 255) {
+    if (w < 2 || h < 2) return;
+    int d = imin(w, h) / 2;                                  // a full pill when the radius is half the height
+    GraphicsPath pth;
+    pth.AddArc(x, y, 2 * d, 2 * d, 180, 90);
+    pth.AddArc(x + w - 2 * d, y, 2 * d, 2 * d, 270, 90);
+    pth.AddArc(x + w - 2 * d, y + h - 2 * d, 2 * d, 2 * d, 0, 90);
+    pth.AddArc(x, y + h - 2 * d, 2 * d, 2 * d, 90, 90);
+    pth.CloseFigure();
+    SolidBrush br(ToColor(col, a));
+    g.FillPath(&br, &pth);
+}
+static void PaintLunaStartOrb(Graphics& g, int x, int y, int w, int h, bool hot) {
+    const BarSkinCols* sk = SkinCols(g_barSkin);
+    if (!sk || w < 10 || h < 10) return;
+    int d = imin(w, h) - 6; if (d < 8) return;
+    int ox = x + (w - d) / 2, oy = y + (h - d) / 2;
+    LinearGradientBrush br(PointF((REAL)ox, (REAL)oy), PointF((REAL)(ox + d), (REAL)(oy + d)),
+                           ToColor(hot ? Lighten(sk->orbHi) : sk->orbHi), ToColor(hot ? Lighten(sk->orb) : sk->orb));
+    br.SetWrapMode(WrapModeTileFlipXY);
+    GraphicsPath ball; ball.AddEllipse((REAL)ox, (REAL)oy, (REAL)d, (REAL)d);
+    g.FillPath(&br, &ball);
+    Pen rim(ToColor(sk->orbEdge, 220), 1.f);
+    g.DrawPath(&rim, &ball);
+    int gd = d * 55 / 100;                                   // the glossy highlight: a soft ellipse across the top
+    GraphicsPath gloss; gloss.AddEllipse((REAL)(ox + (d - gd) / 2), (REAL)(oy + 1), (REAL)gd, (REAL)(d * 38 / 100));
+    LinearGradientBrush gl(PointF((REAL)ox, (REAL)oy), PointF((REAL)ox, (REAL)(oy + d * 40 / 100)),
+                           Color(140, 255, 255, 255), Color(0, 255, 255, 255));
+    gl.SetWrapMode(WrapModeTileFlipXY);
+    g.FillPath(&gl, &gloss);
 }
 
 static void SetBarOpacity(int pct, bool remember, bool persist = true) {
@@ -1143,21 +1277,22 @@ static bool MetroOn() { return g_metro; }
 // and the icon grid too), 2 = Windows 7 / OpenShell (two-column menu: pinned programs left with an All Programs
 // expander, jump links right, search field at the bottom - the start menu only, the shell keeps classic metrics).
 // UIMode() is the projection the rest of the code reads; SetUIMode() keeps g_metro / g_win7 consistent.
-static int  UIMode() { return g_metro ? 1 : (g_win7 ? 2 : 0); }
+static int  UIMode() { return g_metro ? 1 : (g_win7 ? 2 : (g_xp ? 3 : (g_vista ? 4 : 0))); }
 static void SetUIMode(int m) {
-    if (m < 0 || m > 2) m = 0;
+    if (m < 0 || m > 4) m = 0;
     if (m == 1) {                       // Metro is shell-wide: let SetMetro do the taskbar / grid / wallpaper work
         if (!g_metro) SetMetro(true);
-        g_win7 = false;
+        g_win7 = g_xp = g_vista = false;
     } else {
         if (g_metro) SetMetro(false);
-        g_win7 = (m == 2);
+        g_win7 = m == 2; g_xp = m == 3; g_vista = m == 4;
     }
+    g_idleSel = -1;
     RegSetDword(L"UIMode", (DWORD)m);
     if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
     if (g_menuWnd && IsWindowVisible(g_menuWnd)) PlaceMenu(false);
 }
-static void CycleUI() { SetUIMode((UIMode() + 1) % 3); }            // the footer button and Win+Shift+U
+static void CycleUI() { SetUIMode((UIMode() + 1) % 5); }           // the footer button and Win+Shift+U: classic, Metro, Win7, XP, Vista
 
 // ------------------------------------------------------------------ notification area (Shell_TrayWnd protocol) and indicators
 struct TrayIcon { HWND hwnd; UINT uid; UINT cb; HICON icon; std::wstring tip; bool hidden; int ver; RECT rc; GUID guid; bool hasGuid; bool showTip; };
@@ -1360,7 +1495,9 @@ static int g_vdCount = 4;          // number of desktops, 1 = switched off
 static int g_vdCur = 0;            // the desktop you are on (0-based)
 static int g_hotVd = -1;           // strip cell under the pointer
 static int VdStripW() { return g_vdCount > 1 ? g_vdCount * (VD_CELL + VD_GAP) + 8 : 0; }
-static RECT VdCell(int i) { RECT r = { START_W + 6 + i * (VD_CELL + VD_GAP), (TASKBAR_H - 24) / 2, 0, (TASKBAR_H + 24) / 2 }; r.right = r.left + VD_CELL; return r; }
+static int g_vdOrigin = -1;                            // 4.39.0: where the desktop strip starts (the start button's right edge, or the far left when the buttons are centred)
+static int VdOrigin() { return g_vdOrigin >= 0 ? g_vdOrigin : START_W + 6; }
+static RECT VdCell(int i) { RECT r = { VdOrigin() + i * (VD_CELL + VD_GAP), (TASKBAR_H - 24) / 2, 0, (TASKBAR_H + 24) / 2 }; r.right = r.left + VD_CELL; return r; }
 static int VdHit(int x, int y) {
     if (g_vdCount < 2) return -1;
     POINT p = { x, y };
@@ -1442,8 +1579,9 @@ static void RefreshTasks() {
     }
 }
 
+static RECT g_startRect = { 0, 0, 0, 0 };   // 4.39.0: where the Start button sits (the left edge, or inside the centred group)
+
 static void LayoutBtns(int barW) {
-    int x = START_W + 8 + VdStripW();
     int right = barW - RightW() - SHOWD_W - 8;
     int npin = 0, nun = 0, nsp = 0;
     for (auto& b : g_btns) {
@@ -1452,12 +1590,34 @@ static void LayoutBtns(int barW) {
     }
     g_btnOver.clear(); g_chevRect = {}; g_chevHot = 0;
     for (auto& b : g_btns) b.over = false;
+    // 4.39.0: the centred group (BarCenter, the Windows 11 layout). The start tile joins the buttons in the
+    // middle of the bar and every button is a pinned square (icons only), so the strip reads as one cluster.
+    // When the group does not fit between the desktop strip and the right side, the bar falls back to the
+    // left-aligned layout with its overflow chevron.
+    bool center = g_barCenter;
+    int x = START_W + 8 + VdStripW();
+    if (center) {
+        int vdEnd = g_vdCount > 1 ? 6 + g_vdCount * (VD_CELL + VD_GAP) + 6 : 0;
+        int span = right - vdEnd;
+        int gw = START_W + 8 + npin * (PIN_W + 2) + nsp * (SPACER_W + 2) + nun * (PIN_W + 2);
+        if (gw > 2) gw -= 2;                            // no trailing gap after the last button
+        if (gw <= span && span > 0) {
+            int gx = vdEnd + (span - gw) / 2;           // the start tile begins here
+            g_vdOrigin = 6;                             // the desktop strip moves to the far left to keep the middle free
+            g_startRect = { gx, 0, gx + START_W, TASKBAR_H };
+            x = gx + START_W + 8;
+        } else center = false;
+    }
+    if (!center) {
+        g_startRect = { 0, 0, START_W, TASKBAR_H };
+        g_vdOrigin = START_W + 6;
+        x = START_W + 8 + VdStripW();
+    }
     int avail = right - x - npin * (PIN_W + 2) - nsp * (SPACER_W + 2);
-    int w = nun ? avail / nun - 2 : 0;
-    if (w > 180) w = 180;
-    if (w < 40) w = 40;
+    int w = center ? PIN_W : (nun ? avail / nun - 2 : 0);
+    if (!center) { if (w > 180) w = 180; if (w < 40) w = 40; }
     int chev = 0;
-    if (nun && npin * (PIN_W + 2) + nsp * (SPACER_W + 2) + nun * (w + 2) > right - x) {
+    if (!center && nun && npin * (PIN_W + 2) + nsp * (SPACER_W + 2) + nun * (w + 2) > right - x) {
         // 4.31.0: the bar is full. Shrink to the minimum width, and what still does not fit goes behind the chevron.
         chev = CHEV_W + 2;
         int room = right - x - chev - npin * (PIN_W + 2) - nsp * (SPACER_W + 2);
@@ -1962,11 +2122,15 @@ static const int MENU_W = 520, HDR_H = 48, SEARCH_H = 48, ROW_H = 38, FOOT_H = 5
 // 4.19.0: the Windows 7 menu sits between them - close to the classic metrics, with a taller header
 // (the user picture lives in it) and the search field moved to the bottom, like the real Windows 7 menu.
 static const int WIN7_W = 620, WIN7_HDR = 54, WIN7_SRCH = 40, WIN7_ROW = 32, WIN7_FOOT = 46;
-static int MenuW()    { if (g_metro) return 800; if (g_win7) return WIN7_W; return MENU_W; }
-static int MenuRowH() { if (g_metro) return 58; if (g_win7) return WIN7_ROW; return ROW_H; }
-static int MenuHdrH() { if (g_metro) return 64; if (g_win7) return WIN7_HDR; return HDR_H; }
-static int MenuSrchH(){ if (g_metro) return 64; if (g_win7) return WIN7_SRCH; return SEARCH_H; }
-static int MenuFootH(){ if (g_metro) return 70; if (g_win7) return WIN7_FOOT; return FOOT_H; }
+// 4.42.0: the Windows XP menu (compact two-column Luna layout, no idle search field) and the Windows Vista
+// menu (a taller dark-glass panel whose search field lives at the bottom, like the Win7 menu's).
+static const int XP_W = 420, XP_HDR = 62, XP_SRCH = 48, XP_ROW = 34, XP_FOOT = 44;
+static const int VISTA_W = 560, VISTA_HDR = 54, VISTA_SRCH = 40, VISTA_ROW = 36, VISTA_FOOT = 46;
+static int MenuW()    { if (g_metro) return 800; if (g_xp) return XP_W; if (g_vista) return VISTA_W; if (g_win7) return WIN7_W; return MENU_W; }
+static int MenuRowH() { if (g_metro) return 58; if (g_xp) return XP_ROW; if (g_vista) return VISTA_ROW; if (g_win7) return WIN7_ROW; return ROW_H; }
+static int MenuHdrH() { if (g_metro) return 64; if (g_xp) return XP_HDR; if (g_vista) return VISTA_HDR; if (g_win7) return WIN7_HDR; return HDR_H; }
+static int MenuSrchH(){ if (g_metro) return 64; if (g_xp) return XP_SRCH; if (g_vista) return VISTA_SRCH; if (g_win7) return WIN7_SRCH; return SEARCH_H; }
+static int MenuFootH(){ if (g_metro) return 70; if (g_xp) return XP_FOOT; if (g_vista) return VISTA_FOOT; if (g_win7) return WIN7_FOOT; return FOOT_H; }
 static int MenuColW() { if (g_metro) return 340; return COLW; }
 static int MenuIconPx(){ return g_metro ? 40 : 24; }
 // 4.16.0: Metro start menu = tile grid. 4 columns, deterministic accent colours per app index.
@@ -4604,6 +4768,9 @@ static int VisRows() {
 }
 // 4.20.0: how many rows actually fit between the column top and the footer (defined after MenuHeight).
 static int BodyRows();
+// 4.42.0: the XP and Vista list lengths (defined in the geometry block below).
+static int VistaRows();
+static int XpLeftVis();
 static const int LAUNCH_WP = 900, LIST_R = 572, PREV_MIN_H = 330;     // wide launcher with preview pane
 static bool LaunchWide() { return g_launch && g_preview; }
 static const int START_PREV_W = 380;                                 // the start menu grows to the right by this much while it shows search results and a preview
@@ -4618,7 +4785,9 @@ static int MenuWidth() {
     if (g_launch) return g_preview ? LAUNCH_WP : LAUNCH_W;
     return PreviewOn() ? MenuBaseW() + START_PREV_W : MenuBaseW();
 }
-static int ColTop() { return MenuHdrH() + (g_win7 ? 8 : MenuSrchH() + 8); }   // 4.19.0: the Win7 search field sits at the bottom, so both columns start under the header
+static int ColTop() {   // 4.19.0: the Win7 field sits at the bottom, so both columns start under the header; 4.42.0: Vista always, XP while it shows no results
+    return MenuHdrH() + ((g_win7 || g_vista || (g_xp && !ShowingResults())) ? 8 : MenuSrchH() + 8);
+}
 static int ResTop() { return g_launch ? LAUNCH_TOP : ColTop(); }
 static int MenuHeight() {
     if (g_launch) {
@@ -4628,6 +4797,19 @@ static int MenuHeight() {
         return LAUNCH_TOP + body + LAUNCH_STATUS_H;
     }
     if (g_menuUserH > 0) return imin(MENU_H_MAX, imax(MENU_H_MIN, g_menuUserH));
+    if (g_vista) {                                                            // 4.42.0: header + list + bottom search field + footer
+        int rows = ShowingResults() ? VisRows() : imax(VistaRows(), (int)g_jumps.size());
+        int body = rows * MenuRowH();
+        if (PreviewOn()) body = imax(body, PREV_MIN_H);
+        return ColTop() + body + 10 + MenuSrchH() + MenuFootH();
+    }
+    if (g_xp) {                                                               // 4.42.0: two columns; the search field appears with the results
+        int rows = ShowingResults() ? imax(VisRows(), 10)
+                                    : imax((int)g_jumps.size(), g_win7AllProg ? imax(IdleVisRows(), 10) : XpLeftVis());
+        int body = rows * MenuRowH();
+        if (PreviewOn()) body = imax(body, PREV_MIN_H);
+        return ColTop() + body + 8 + (ShowingResults() ? MenuSrchH() : 0) + MenuFootH();
+    }
     if (g_win7) {                                                             // 4.19.0: header + columns + search field + footer
         int rows = imax((int)g_apps.size() + 1, (int)g_jumps.size());         // pinned programs + the All Programs expander, against the jump list
         if (ShowingResults()) rows = imax(rows, VisRows());
@@ -4650,7 +4832,7 @@ static int BodyRows() {
 static RECT FieldRect() {
     RECT r;
     if (g_launch) { r.left = 14; r.top = 12; r.right = MenuWidth() - 14; r.bottom = LAUNCH_TOP - 8; }
-    else if (g_win7) { r.left = 12; r.top = MenuHeight() - MenuFootH() - 8 - MenuSrchH() + 4; r.right = MenuBaseW() - 40; r.bottom = MenuHeight() - MenuFootH() - 6; }   // 4.19.0: bottom of the menu, clear of the resize grip
+    else if (g_win7 || g_vista) { r.left = 12; r.top = MenuHeight() - MenuFootH() - 8 - MenuSrchH() + 4; r.right = MenuBaseW() - 40; r.bottom = MenuHeight() - MenuFootH() - 6; }   // 4.19.0 / 4.42.0 Vista: bottom of the menu, clear of the resize grip
     else          { r.left = 12; r.top = MenuHdrH() + 4; r.right = MenuBaseW() - 12; r.bottom = MenuHdrH() + MenuSrchH() - 6; }
     return r;
 }
@@ -4681,6 +4863,33 @@ static RECT Win7AllProgRect()    { int y = ColTop() + Win7ProgVis() * MenuRowH()
 static RECT Win7IdleRect(int v)  { int y = ColTop() + v * MenuRowH();            RECT r = { 6, y, Win7Split() - 6, y + MenuRowH() }; return r; }
 static RECT Win7JumpRect(int i)  { int y = ColTop() + (i - g_jumpTop) * MenuRowH(); RECT r = { Win7Split() + 6, y, MenuBaseW() - 6, y + MenuRowH() }; return r; }
 static RECT Win7UserRect()       { int s = MenuHdrH() - 14; RECT r = { MenuBaseW() - 12 - s, 7, MenuBaseW() - 12, 7 + s }; return r; }
+// ---- 4.42.0: Windows XP menu geometry. Left column = the pinned programs, a separator, the menu's own
+// Recent strip (the frequent programs) and the green All Programs pill at its foot; right column = the jump
+// links. While the expanded list is out, the left column is the A-Z rows, exactly like the Win7 menu.
+static int  XpSplit()     { return MenuBaseW() * 48 / 100; }
+static int  XpPinnedVis() { return imin((int)g_apps.size(), 6); }
+static int  XpBodyH()     { return imax(60, MenuHeight() - ColTop() - MenuFootH() - (ShowingResults() ? MenuSrchH() : 0) - 8); }
+static int  XpRecentCount() { return (g_idleRecFirst >= 0 && g_idleRecLast >= g_idleRecFirst) ? g_idleRecLast - g_idleRecFirst + 1 : 0; }
+static int  XpLeftVis()   { return XpPinnedVis() + 1 + imin(XpRecentCount(), 5) + 1; }   // pinned + separator row + recent + the All Programs pill
+static RECT XpProgRect(int i)    { int y = ColTop() + i * MenuRowH(); RECT r = { 6, y, XpSplit() - 6, y + MenuRowH() }; return r; }
+static RECT XpRecentRect(int i)  { int y = ColTop() + (XpPinnedVis() + 1 + i) * MenuRowH(); RECT r = { 6, y, XpSplit() - 6, y + MenuRowH() }; return r; }
+static RECT XpAllProgRect()      { int y = ColTop() + (XpPinnedVis() + 1 + imin(XpRecentCount(), 5)) * MenuRowH(); RECT r = { 6, y, XpSplit() - 6, y + MenuRowH() }; return r; }
+static RECT XpIdleRect(int v)    { int y = ColTop() + v * MenuRowH(); RECT r = { 6, y, XpSplit() - 6, y + MenuRowH() }; return r; }
+static int  XpVisIdle()   { return imax(1, XpBodyH() / MenuRowH()); }
+static RECT XpJumpRect(int i)    { int y = ColTop() + (i - g_jumpTop) * MenuRowH(); RECT r = { XpSplit() + 6, y, MenuBaseW() - 6, y + MenuRowH() }; return r; }
+static int  XpVisJumps()  { return imax(1, XpBodyH() / MenuRowH()); }
+static RECT XpUserRect()  { int s = MenuHdrH() - 16; RECT r = { 10, 8, 10 + s, 8 + s }; return r; }   // the avatar sits top-left, XP style
+// ---- 4.42.0: Windows Vista menu geometry. One program list (the Recent strip alone until the expander is
+// pressed, then the full A-Z rows), the links column on the right, the search field at the bottom.
+static int  VistaSplit()  { return MenuBaseW() * 62 / 100; }
+static int  VistaBodyH()  { return imax(60, MenuHeight() - ColTop() - MenuFootH() - MenuSrchH() - 10); }
+static int  VistaVisIdle(){ return imax(1, VistaBodyH() / MenuRowH()); }
+static int  VistaVisJumps(){ return imax(1, VistaBodyH() / MenuRowH()); }
+static int  VistaFrom()   { return g_win7AllProg ? g_idleTop : (g_idleRecFirst >= 0 ? g_idleRecFirst + g_idleTop : g_idleTop); }
+static int  VistaRows()   { return (g_win7AllProg || g_idleRecFirst < 0) ? (int)g_idleRows.size() : imin(XpRecentCount(), (int)g_idleRows.size()); }
+static RECT VistaIdleRect(int v) { int y = ColTop() + v * MenuRowH(); RECT r = { 6, y, VistaSplit() - 6, y + MenuRowH() }; return r; }
+static RECT VistaJumpRect(int i) { int y = ColTop() + (i - g_jumpTop) * MenuRowH(); RECT r = { VistaSplit() + 6, y, MenuBaseW() - 6, y + MenuRowH() }; return r; }
+static RECT VistaUserRect()      { int s = MenuHdrH() - 16; RECT r = { MenuBaseW() - 12 - s, 7, MenuBaseW() - 12, 7 + s }; return r; }
 // 4.18.0: two icon buttons at the right of the footer - the settings gear and the UI (Metro) toggle.
 // 4.26.0: a third one - the launchpad grid.
 static const int FOOT_ICON = 34;
@@ -4695,6 +4904,11 @@ static RECT PowerRect(int i) {
     int rightP = MenuBaseW() - 6 - 3 * (FOOT_ICON + 4) - 8;   // power buttons stop before the three footer icons
     int w = imax((rightP - 8) / 4, 60);
     RECT r = { 8 + i * w, top, 8 + (i + 1) * w - 4, top + MenuFootH() - 20 }; return r;
+}
+static RECT XpPowerRect(int i) {   // 4.42.0: the XP footer's two buttons (i=0 Log Off, i=1 Turn Off), stopping short of the footer's own icons
+    int rightP = MenuBaseW() - 6 - 3 * (FOOT_ICON + 4) - 10;
+    int w = (rightP - 12 - 4) / 2, top = MenuHeight() - MenuFootH() + 5;
+    RECT r = { 12 + i * (w + 4), top, 12 + i * (w + 4) + w, top + MenuFootH() - 10 }; return r;
 }
 // ---- 4.16.0 Metro start menu geometry: a 4-column tile grid that fills the start-menu body when g_metro is on
 static int  MetroTileSize()  { return (MenuBaseW() - 2 * METRO_PAD - (METRO_COLS - 1) * METRO_GAP) / METRO_COLS; }
@@ -4742,6 +4956,32 @@ static int MenuHit(int x, int y) {
         }
         for (int i = 0; i < (int)g_jumps.size(); ++i) { RECT r = Win7JumpRect(i); if (r.top < ColTop() - 1 || r.bottom > ColTop() + Win7BodyH() + 1) continue; if (PtInRect(&r, p)) return 7500 + i; }
         { RECT r = Win7UserRect(); if (PtInRect(&r, p)) return 8200; }
+    } else if (g_xp && !g_launch) {                    // 4.42.0: the Windows XP two-column menu
+        if (g_win7AllProg) {                           // left column: the expanded A-Z list
+            int vis = XpVisIdle();
+            for (int v = 0; v < vis; ++v) {
+                int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                if (g_idleRows[vr].kind == IR_APP) { RECT r = XpIdleRect(v); if (PtInRect(&r, p)) return 5000 + vr; }
+            }
+        } else {                                       // left column: pinned programs, the Recent strip, the All Programs pill
+            for (int i = 0; i < XpPinnedVis(); ++i) { RECT r = XpProgRect(i); if (PtInRect(&r, p)) return 8000 + i; }
+            for (int i = 0; i < imin(XpRecentCount(), 5); ++i) {
+                int vr = g_idleRecFirst + i;
+                if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) { RECT r = XpRecentRect(i); if (PtInRect(&r, p)) return 5000 + vr; }
+            }
+            { RECT r = XpAllProgRect(); if (PtInRect(&r, p)) return 8100; }
+        }
+        for (int i = 0; i < (int)g_jumps.size(); ++i) { RECT r = XpJumpRect(i); if (r.top < ColTop() - 1 || r.bottom > ColTop() + XpBodyH() + 1) continue; if (PtInRect(&r, p)) return 7500 + i; }
+        { RECT r = XpUserRect(); if (PtInRect(&r, p)) return 8200; }
+        for (int i = 0; i < 2; ++i) { RECT r = XpPowerRect(i); if (PtInRect(&r, p)) return i == 0 ? 2001 : 2003; }   // Log Off / Turn Off
+    } else if (g_vista && !g_launch) {                 // 4.42.0: the Windows Vista panel
+        { RECT r = VistaUserRect(); if (PtInRect(&r, p)) return 8200; }
+        int vis = VistaVisIdle();
+        for (int v = 0; v < vis; ++v) {
+            int vr = VistaFrom() + v; if (vr < 0 || vr >= (int)g_idleRows.size()) break;
+            if (g_idleRows[vr].kind == IR_APP) { RECT r = VistaIdleRect(v); if (PtInRect(&r, p)) return 5000 + vr; }
+        }
+        for (int i = 0; i < (int)g_jumps.size(); ++i) { RECT r = VistaJumpRect(i); if (r.top < ColTop() - 1 || r.bottom > ColTop() + VistaBodyH() + 1) continue; if (PtInRect(&r, p)) return 7500 + i; }
     } else {
         int vis = imin(VisRows(), BodyRows());                        // 4.20.0: only the rows that are actually painted are clickable
         for (int v = 0; v < vis; ++v) {
@@ -4751,7 +4991,7 @@ static int MenuHit(int x, int y) {
         for (int i = 0; i < imin((int)g_places.size(), vis); ++i) { RECT r = PlaceRect(i); if (PtInRect(&r, p)) return 1000 + i; }
     }
     if (!g_launch) for (int i = 0; i < 3; ++i) { RECT r = FootIconRect(i); if (PtInRect(&r, p)) return 7000 + i; }   // 4.18.0: settings gear + UI toggle, 4.26.0: launchpad
-    if (!g_launch) for (int i = 0; i < 4; ++i) { RECT r = PowerRect(i); if (PtInRect(&r, p)) return 2000 + i; }
+    if (!g_launch && !g_xp) for (int i = 0; i < 4; ++i) { RECT r = PowerRect(i); if (PtInRect(&r, p)) return 2000 + i; }   // the XP menu's footer has its own two buttons
     return -1;
 }
 
@@ -4937,6 +5177,9 @@ static void PlaceMenu(bool show) {
     g_menuBaseX = x; g_menuBaseY = y;
     RECT er = EditRect();
     SetWindowPos(g_edit, nullptr, er.left, er.top, er.right - er.left, er.bottom - er.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    // 4.42.0: the XP menu has no search field while it is idle (the real one did not either); typing still
+    // works - the field appears the moment the menu switches to its results view.
+    ShowWindow(g_edit, (g_xp && !g_launch && !ShowingResults()) ? SW_HIDE : SW_SHOW);
     SetWindowPos(g_menuWnd, HWND_TOPMOST, x, y + MenuAnimOffset(), w, h, SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0));
     InvalidateRect(g_menuWnd, nullptr, FALSE);
 }
@@ -5033,12 +5276,14 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         if (v.empty()) ToggleDock();
         else DockUseProfile(v);
     }
-    else if (n == L"ui") {                                  // 4.19.0: ":ui classic|metro|win7"
+    else if (n == L"ui") {                                  // 4.19.0: ":ui classic|metro|win7"; 4.42.0: |xp|vista
         std::wstring v = Lower(Trim(a));
         if (v == L"win7" || v == L"windows7" || v == L"windows 7" || v == L"classic7" || v == L"openshell") SetUIMode(2);
         else if (v == L"metro" || v == L"modern" || v == L"tiles") SetUIMode(1);
+        else if (v == L"xp" || v == L"windowsxp" || v == L"windows xp" || v == L"luna") SetUIMode(3);
+        else if (v == L"vista" || v == L"windowsvista" || v == L"windows vista" || v == L"aero") SetUIMode(4);
         else if (v == L"classic" || v == L"default") SetUIMode(0);
-        else SetUIMode((UIMode() + 1) % 3);                  // an unknown (or missing) argument cycles, like the button
+        else SetUIMode((UIMode() + 1) % 5);                  // an unknown (or missing) argument cycles, like the button
     }
 }
 static void ShowCommandOutput(const std::wstring& cmd, bool ps);
@@ -5132,9 +5377,56 @@ static void MoveSel(int d) {
 
 // Edit-control subclass: arrow keys, Enter variants, Esc
 static WNDPROC g_editOrig = nullptr;
+// 4.42.0: keyboard walking in the XP / Vista program lists (the idle menu had no selection before). The
+// selection is a virtual g_idleRows index; Up/Down step over the app rows that are on screen, Enter opens.
+static int XpVistaVisIdle() { return g_vista ? VistaVisIdle() : XpVisIdle(); }
+static int IdleListFrom() {                          // the first virtual row on screen in the XP / Vista list
+    if (g_vista) return VistaFrom();
+    return g_win7AllProg ? g_idleTop : (g_idleRecFirst >= 0 ? g_idleRecFirst + g_idleTop : g_idleTop);
+}
+static int IdleSelFrom(int vr) {                     // the next selectable row at or after vr (-1 when there is none)
+    for (int i = imax(0, vr); i < (int)g_idleRows.size(); ++i) if (g_idleRows[i].kind == IR_APP) return i;
+    return -1;
+}
+static void IdleMoveSel(int dir) {
+    if (g_idleRows.empty()) return;
+    int vis = XpVistaVisIdle();
+    int from = IdleListFrom();
+    int sel = g_idleSel;
+    if (sel < from || sel >= from + vis) sel = IdleSelFrom(from);       // the selection follows the scrolled view
+    for (int step = 0; step < imax(1, dir > 0 ? dir : -dir); ++step) {
+        if (dir > 0) { int nxt = IdleSelFrom(sel + 1); if (nxt < 0) break; sel = nxt; }
+        else { int prv = -1; for (int i = imax(0, sel - 1); i >= 0; --i) if (g_idleRows[i].kind == IR_APP) { prv = i; break; } if (prv < 0) break; sel = prv; }
+    }
+    g_idleSel = sel;
+    if (sel >= 0) {                                // keep the selection on screen where the list scrolls
+        int from2 = IdleListFrom();
+        if (sel < from2) g_idleTop = imax(0, g_idleTop - (from2 - sel));
+        else if (sel >= from2 + vis) g_idleTop += sel - (from2 + vis - 1);
+    }
+    if (g_menuWnd) InvalidateRect(g_menuWnd, nullptr, FALSE);
+}
+static void IdleActivateSel() {
+    int vr = g_idleSel;
+    if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) {
+        int ai = g_idleRows[vr].appIdx;
+        BumpAppUsage(AppKey(g_apps[ai]));
+        RunEntry(g_apps[ai]);
+    }
+}
 static LRESULT CALLBACK EditProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_KEYDOWN) {
         bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
+        if ((g_xp || g_vista) && !g_launch && g_results.empty()) {          // 4.42.0: the idle XP / Vista lists take the arrows
+            switch (w) {
+            case VK_DOWN: IdleMoveSel(1); return 0;
+            case VK_UP:   IdleMoveSel(-1); return 0;
+            case VK_NEXT: IdleMoveSel(XpVistaVisIdle()); return 0;
+            case VK_PRIOR: IdleMoveSel(-XpVistaVisIdle()); return 0;
+            case VK_TAB:  g_win7AllProg = !g_win7AllProg; g_idleTop = 0; g_idleSel = -1; if (g_menuWnd) InvalidateRect(g_menuWnd, nullptr, FALSE); return 0;
+            case VK_RETURN: IdleActivateSel(); return 0;
+            }
+        }
         switch (w) {
         case VK_DOWN: MoveSel(1); return 0;
         case VK_UP:   MoveSel(-1); return 0;
@@ -5942,6 +6234,209 @@ static int g_slideMin = 0;
 static std::vector<std::wstring> g_slide;
 static const wchar_t* g_modeNames[5] = { L"Fill", L"Fit", L"Stretch", L"Center", L"Tile" };
 
+// 4.38.0: the desktop background can also be a solid colour, a gradient, or a photo pulled from a feed.
+// WallKind says which it is: 0 the picture (the wallpaper file), 1 a solid colour, 2 a gradient,
+// 3 a photo from the feed (the file the feed thread saved, drawn like any picture).
+static int g_wallKind = 0;
+static COLORREF g_wallColor = RGB(0x1E, 0x1E, 0x1E);        // WallColor
+static COLORREF g_wallGradA = RGB(0x14, 0x1E, 0x30);        // WallGradA / WallGradB: the gradient's two ends
+static COLORREF g_wallGradB = RGB(0x24, 0x3B, 0x55);
+static int g_wallGradDir = 0;                               // WallGradDir: 0 top to bottom, 1 left to right, 2 diagonal
+struct WallPreset { const wchar_t* name; COLORREF a, b; };
+static const WallPreset kWallSolids[] = {
+    { L"Dark slate",    RGB(0x1E, 0x1E, 0x1E), 0 },
+    { L"Graphite",      RGB(0x2B, 0x2B, 0x2B), 0 },
+    { L"Midnight blue", RGB(0x0E, 0x1E, 0x2E), 0 },
+    { L"Deep forest",   RGB(0x10, 0x24, 0x1C), 0 },
+    { L"Plum",          RGB(0x24, 0x14, 0x28), 0 },
+    { L"Paper",         RGB(0xF2, 0xF2, 0xF2), 0 },
+};
+static const WallPreset kWallGrads[] = {
+    { L"Dusk",            RGB(0x14, 0x1E, 0x30), RGB(0x24, 0x3B, 0x55) },
+    { L"Sunset",          RGB(0xFF, 0x51, 0x2F), RGB(0xDD, 0x24, 0x76) },
+    { L"Ocean",           RGB(0x21, 0x93, 0xB0), RGB(0x6D, 0xD5, 0xED) },
+    { L"Forest",          RGB(0x13, 0x4E, 0x5E), RGB(0x71, 0xB2, 0x80) },
+    { L"Graphite",        RGB(0x23, 0x25, 0x26), RGB(0x41, 0x43, 0x45) },
+    { L"Windows 11 dark", RGB(0x20, 0x20, 0x20), RGB(0x0A, 0x0A, 0x0A) },
+};
+static const wchar_t* g_gradDirs[3] = { L"Top to bottom", L"Left to right", L"Diagonal" };
+static const wchar_t* kWallFeedDefault = L"https://www.reddit.com/r/EarthPorn/.rss";
+static std::wstring g_wallFeed;                             // WallFeed ("" = the r/EarthPorn default)
+static std::vector<std::wstring> g_feedImgs;                // the picture links the last fetch found
+static std::wstring g_feedUrl;                              // the link of the photo on the desktop now
+static bool g_feedBusy = false;
+static const UINT WM_APP_WALLFEED = WM_APP + 62;            // the feed thread's answer (lParam = FeedPkg*)
+
+static std::wstring WallFeedUrl() { return g_wallFeed.empty() ? std::wstring(kWallFeedDefault) : g_wallFeed; }
+static std::wstring WallFeedHost() {
+    std::wstring u = WallFeedUrl();
+    size_t p = u.find(L"//"); if (p != std::wstring::npos) u = u.substr(p + 2);
+    size_t e = u.find_first_of(L"/?#"); if (e != std::wstring::npos) u = u.substr(0, e);
+    return u;
+}
+static COLORREF RegGetColor(const wchar_t* n, COLORREF def) {        // a colour saved as 0x00BBGGRR
+    DWORD v = RegGetDword(n, 0xFFFFFFFF);
+    return v == 0xFFFFFFFF ? def : (COLORREF)(v & 0xFFFFFF);
+}
+static std::wstring HtmlUnescape(const std::wstring& s) {            // &amp; and friends, as feeds write them inside URLs
+    std::wstring o; o.reserve(s.size());
+    for (size_t i = 0; i < s.size(); ++i) {
+        if (s[i] == L'&') {
+            if (s.compare(i, 5, L"&amp;") == 0)  { o += L'&'; i += 4; continue; }
+            if (s.compare(i, 4, L"&#38;") == 0)  { o += L'&'; i += 3; continue; }
+            if (s.compare(i, 5, L"&#x26;") == 0) { o += L'&'; i += 4; continue; }
+            if (s.compare(i, 6, L"&quot;") == 0) { o += L'"'; i += 5; continue; }
+        }
+        o += s[i];
+    }
+    return o;
+}
+static bool WallIsImageUrl(const std::wstring& u) {
+    std::wstring b = u;
+    size_t q = b.find_first_of(L"?#");
+    if (q != std::wstring::npos) b = b.substr(0, q);
+    std::wstring e = ExtOf(b);
+    return e == L".jpg" || e == L".jpeg" || e == L".png" || e == L".bmp" || e == L".gif" || e == L".tif" || e == L".tiff";
+}
+// Every http(s) link in the feed text that is a picture. Feeds spell the link in an <img src>, an <enclosure url>,
+// a <media:content url> or a JSON field, so the text is scanned rather than parsed: any URL that ends in an image
+// extension counts, which covers RSS, Atom and Reddit's own JSON alike.
+static std::vector<std::wstring> FeedImageUrls(const std::wstring& text) {
+    std::vector<std::wstring> all;
+    for (size_t i = 0; i < text.size(); ) {
+        size_t at = text.find(L"http", i);
+        if (at == std::wstring::npos) break;
+        size_t j = at;
+        while (j < text.size()) {
+            wchar_t c = text[j];
+            if (c == L'"' || c == L'\'' || c == L'<' || c == L'>' || c == L' ' || c == L'\t' || c == L'\r' ||
+                c == L'\n' || c == L')' || c == L'(' || c == L']' || c == L'}' || c == L',' || c == L'\\') break;
+            ++j;
+        }
+        std::wstring u = HtmlUnescape(text.substr(at, j - at));
+        i = j > at ? j : at + 4;
+        if (u.size() < 12 || !WallIsImageUrl(u)) continue;
+        if (std::find(all.begin(), all.end(), u) == all.end()) all.push_back(u);
+        if (all.size() >= 40) break;
+    }
+    // a preview thumbnail (preview.redd.it, 640 px wide) is only used when the feed offers no full-size picture at all
+    bool full = false;
+    for (auto& u : all) if (u.find(L"preview.redd.it") == std::wstring::npos) full = true;
+    std::vector<std::wstring> out;
+    for (auto& u : all) if (!full || u.find(L"preview.redd.it") == std::wstring::npos) out.push_back(u);
+    return out;
+}
+static bool WallFileIsImage(const std::wstring& p) {          // the first bytes decide: a feed can still link to a web page
+    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    BYTE b[12] = {}; DWORD got = 0;
+    bool rd = ReadFile(h, b, 12, &got, nullptr) && got >= 4;
+    CloseHandle(h);
+    if (!rd) return false;
+    if (b[0] == 0xFF && b[1] == 0xD8) return true;                                  // JPEG
+    if (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return true;      // PNG
+    if (b[0] == 'G' && b[1] == 'I' && b[2] == 'F') return true;                      // GIF
+    if (b[0] == 'B' && b[1] == 'M') return true;                                     // BMP
+    return false;
+}
+static std::wstring WallFeedDir() {                           // %LOCALAPPDATA%\StarDesktop\wallfeed
+    wchar_t la[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, la))) return L"";
+    std::wstring d = std::wstring(la) + L"\\StarDesktop";
+    CreateDirectoryW(d.c_str(), nullptr);
+    d += L"\\wallfeed";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d;
+}
+static void FeedPrune(const std::wstring& dir, int keep) {     // the feed's photos are a cache: the newest few stay
+    if (dir.empty()) return;
+    std::vector<std::pair<FILETIME, std::wstring>> all;
+    WIN32_FIND_DATAW fd;
+    HANDLE h = FindFirstFileExW((dir + L"\\feed-*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+        all.push_back(std::make_pair(fd.ftLastWriteTime, dir + L"\\" + fd.cFileName));
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    if ((int)all.size() <= keep) return;
+    std::sort(all.begin(), all.end(), [](const std::pair<FILETIME, std::wstring>& a, const std::pair<FILETIME, std::wstring>& b) {
+        return CompareFileTime(&a.first, &b.first) < 0; });
+    for (int i = 0; i < (int)all.size() - keep; ++i) DeleteFileW(all[i].second.c_str());
+}
+struct FeedPkg { bool ok; bool manual; std::wstring path, url, err; std::vector<std::wstring> imgs; };
+static DWORD WINAPI WallFeedThread(LPVOID p) {
+    FeedPkg* out = new FeedPkg(); out->ok = false; out->manual = (p != nullptr);
+    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    wchar_t tmp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tmp);
+    std::wstring feed = WallFeedUrl();
+    std::wstring ffile = std::wstring(tmp) + L"StarDesktop-wallfeed.txt";
+    std::wstring text;
+    if (URLDownloadToFileW(nullptr, feed.c_str(), ffile.c_str(), 0, nullptr) != S_OK || !ReadTextFile(ffile, text)) {
+        DeleteFileW(ffile.c_str());
+        out->err = L"Could not download the feed:\n" + feed + L"\n\nCheck the address and the internet connection.";
+    } else {
+        DeleteFileW(ffile.c_str());
+        std::vector<std::wstring> imgs = FeedImageUrls(text);
+        if (imgs.empty()) out->err = L"The feed holds no picture links:\n" + feed + L"\n\nAn RSS feed needs image addresses (.jpg, .png ...) in its items.";
+        else {
+            out->imgs = imgs;
+            std::wstring dir = WallFeedDir();
+            size_t start = (size_t)(GetTickCount64() % imgs.size());     // a photo you have not seen, in a spot of your own choosing
+            if (!g_feedUrl.empty())
+                for (size_t i = 0; i < imgs.size(); ++i)
+                    if (imgs[i] == g_feedUrl) { start = (i + 1) % imgs.size(); break; }
+            for (size_t n = 0; n < imgs.size() && n < 4 && !out->ok; ++n) {
+                const std::wstring& iu = imgs[(start + n) % imgs.size()];
+                std::wstring ext = ExtOf(iu);
+                if (ext == L".jpeg") ext = L".jpg";
+                if (ext.empty() || ext.size() > 5) ext = L".img";
+                wchar_t nm[64] = {};
+                swprintf_s(nm, L"feed-%llu%s", (unsigned long long)GetTickCount64(), ext.c_str());
+                std::wstring f = dir.empty() ? std::wstring(tmp) + nm : dir + L"\\" + nm;
+                if (URLDownloadToFileW(nullptr, iu.c_str(), f.c_str(), 0, nullptr) == S_OK) {
+                    if (WallFileIsImage(f)) { out->ok = true; out->path = f; out->url = iu; }
+                    else DeleteFileW(f.c_str());
+                }
+            }
+            if (out->ok) FeedPrune(dir, 6);
+            else out->err = L"None of the feed's pictures could be downloaded from:\n" + feed;
+        }
+    }
+    if (SUCCEEDED(ci)) CoUninitialize();
+    if (!g_desktop || !PostMessageW(g_desktop, WM_APP_WALLFEED, 0, (LPARAM)out)) delete out;
+    return 0;
+}
+static void FeedStart(bool manual) {
+    if (g_feedBusy) return;
+    g_feedBusy = true;
+    HANDLE th = CreateThread(nullptr, 0, WallFeedThread, manual ? (LPVOID)1 : nullptr, 0, nullptr);
+    if (th) CloseHandle(th); else g_feedBusy = false;
+}
+static void WallKindSave() {                                  // 4.38.0: the background's kind and its colours
+    RegSetDword(L"WallKind", (DWORD)g_wallKind);
+    RegSetDword(L"WallColor", (DWORD)g_wallColor);
+    RegSetDword(L"WallGradA", (DWORD)g_wallGradA);
+    RegSetDword(L"WallGradB", (DWORD)g_wallGradB);
+    RegSetDword(L"WallGradDir", (DWORD)g_wallGradDir);
+    RegSetStr(L"WallFeed", g_wallFeed);
+}
+static bool PickColor(HWND owner, COLORREF& c) {
+    static COLORREF cust[16] = {};
+    CHOOSECOLORW cc = {}; cc.lStructSize = sizeof(cc); cc.hwndOwner = owner;
+    cc.rgbResult = c; cc.lpCustColors = cust; cc.Flags = CC_FULLOPEN | CC_RGBINIT | CC_ANYCOLOR;
+    if (!ChooseColorW(&cc)) return false;
+    c = cc.rgbResult;
+    return true;
+}
+static void WallApply(HWND desk) {                            // a colour / gradient / feed choice replaces "follow Windows"
+    g_wallFollow = false; RegSetDword(L"WallpaperFollow", 0);
+    WallKindSave();
+    FreeWallCache();
+    if (desk) InvalidateRect(desk, nullptr, FALSE);
+    if (g_desktop && g_desktop != desk) InvalidateRect(g_desktop, nullptr, FALSE);
+}
+
 static int g_wallGen = 0;                      // counts wallpaper changes: the wallpaper windows of other monitors rebuild their picture when it moves on
 static void FreeWallCache() { delete g_wallCache; g_wallCache = nullptr; ++g_wallGen; SecWallChanged(); }
 
@@ -6017,6 +6512,19 @@ static Bitmap* MakeWallBitmap(int w, int h) {
     if (g_metro) {                                                    // 4.16.0: Metro tablet mode owns the desktop wallpaper
         delete bm; return MakeMetroBitmap(w, h);
     }
+    if (g_wallKind == 1) {                                            // 4.38.0: a solid colour
+        FillRectC(g, g_wallColor, 0, 0, w, h);
+        return bm;
+    }
+    if (g_wallKind == 2) {                                            // 4.38.0: a two-colour gradient
+        PointF p0(0.f, 0.f), p1;
+        if (g_wallGradDir == 1) p1 = PointF((REAL)w, 0.f);
+        else if (g_wallGradDir == 2) p1 = PointF((REAL)w, (REAL)h);
+        else p1 = PointF(0.f, (REAL)h);
+        LinearGradientBrush br(p0, p1, ToColor(g_wallGradA), ToColor(g_wallGradB));
+        g.FillRectangle(&br, 0, 0, w, h);
+        return bm;
+    }
     if (!g_wall) {
         LinearGradientBrush br(Point(0, 0), Point(0, h), ToColor(RGB(0x1E,0x1E,0x1E)), ToColor(RGB(0x14,0x14,0x14)));
         g.FillRectangle(&br, 0, 0, w, h);
@@ -6068,6 +6576,7 @@ static void SetSlideshow(HWND desk, int minutes) {
     if (minutes > 0) SetTimer(desk, 2, (UINT)minutes * 60000, nullptr);
 }
 static void NextWallpaper(HWND desk) {
+    if (g_wallKind == 3) { FeedStart(false); return; }    // 4.38.0: the feed's next photo (rotation or "Next wallpaper")
     if (g_slide.empty()) BuildSlideList();
     if (g_slide.empty()) return;
     size_t idx = 0;
@@ -7044,6 +7553,211 @@ static void EnsureWeather() {
     g_wxBusy = true;
     HANDLE th = CreateThread(nullptr, 0, WxThread, nullptr, 0, nullptr);
     if (th) CloseHandle(th); else g_wxBusy = false;
+}
+
+// ---- 4.40.0: time sync and the time zone. A tiny NTP client asks a server what time it really is, the clock's
+// tooltip and the calendar flyout say how far the PC's clock has drifted and which zone it is in, and the clock's
+// right-click menu can apply the correction and switch the zone. Windows refuses both without an administrator's
+// token: the shell asks for the privilege and says so in a notification when it is not granted.
+static const UINT WM_APP_NTP = WM_APP + 70;      // the NTP thread -> taskbar: a time check finished
+static std::wstring g_ntpHost;                   // the server (NtpHost, default pool.ntp.org)
+static double g_ntpOffsetMs = 0;                 // last measured: what to add to the local clock to get the true time
+static double g_ntpRttMs = 0;                    // the round trip of that measurement
+static bool g_ntpBusy = false;
+static ULONGLONG g_ntpOkTick = 0, g_ntpFailTick = 0;
+static std::wstring g_ntpErr;
+static DWORD g_ntpLastCheck = 0;                 // unix seconds of the last successful check (NtpLastCheck)
+
+// ---- pure helpers, no sockets (the self-test exercises these directly)
+static void NtpBuildRequest(BYTE p[48]) {
+    memset(p, 0, 48);
+    p[0] = 0x1B;                                 // LI = 0, version 4, mode 3 (client)
+}
+static double NtpTimestamp(const BYTE* p) {      // 64 bits, 32.16 fixed point, seconds since 1900
+    DWORD sec = ((DWORD)p[0] << 24) | ((DWORD)p[1] << 16) | ((DWORD)p[2] << 8) | p[3];
+    DWORD frac = ((DWORD)p[4] << 24) | ((DWORD)p[5] << 16) | ((DWORD)p[6] << 8) | p[7];
+    return (double)sec + (double)frac / 4294967296.0;
+}
+static void NtpPutTimestamp(BYTE* p, double sec) {
+    if (sec < 0) sec = 0;
+    double s = floor(sec);
+    DWORD whole = (DWORD)s, frac = (DWORD)((sec - s) * 4294967296.0);
+    p[0] = (BYTE)(whole >> 24); p[1] = (BYTE)(whole >> 16); p[2] = (BYTE)(whole >> 8); p[3] = (BYTE)whole;
+    p[4] = (BYTE)(frac >> 24); p[5] = (BYTE)(frac >> 16); p[6] = (BYTE)(frac >> 8); p[7] = (BYTE)frac;
+}
+// Parses a server reply. t0/t3 are the local clock's readings (NTP seconds) at request and reply time;
+// offset is what to add to the local clock to land on the server's time, rtt the round trip.
+static bool NtpParseResponse(const BYTE* p, int len, double t0, double t3, double& offsetSec, double& rttSec) {
+    if (len < 48) return false;
+    if ((p[0] >> 6) == 3) return false;          // leap alarm: the server does not have the time
+    if ((p[0] & 7) != 4) return false;           // not a server reply
+    if (p[1] == 0 || p[1] > 15) return false;    // stratum 0 is a kiss-of-death packet
+    double t1 = NtpTimestamp(p + 32), t2 = NtpTimestamp(p + 40);
+    offsetSec = ((t1 - t0) + (t2 - t3)) / 2;
+    rttSec = (t3 - t0) - (t2 - t1);
+    return offsetSec > -86400.0 && offsetSec < 86400.0 && rttSec >= 0 && rttSec < 86400.0;
+}
+static double NtpNowSec() {                      // this PC's clock, as NTP seconds since 1900 (1601 -> 1900 is 9435484800 s)
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    return (double)((((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) / 10000000ULL) - 9435484800.0;
+}
+static std::wstring NtpDriftText(double offsetMs) {   // offset = true - local: negative means the clock is fast
+    double m = offsetMs < 0 ? -offsetMs : offsetMs;
+    wchar_t b[64];
+    if (m < 50) return L"the clock matches the true time";
+    if (m >= 1000) swprintf_s(b, L"the clock is %.1f s %ls", m / 1000.0, offsetMs < 0 ? L"fast" : L"slow");
+    else swprintf_s(b, L"the clock is %d ms %ls", (int)(m + 0.5), offsetMs < 0 ? L"fast" : L"slow");
+    return b;
+}
+// The privilege behind SetSystemTime / SetDynamicTimeZoneInformation; false when the user is no administrator.
+static bool NtpGrantPrivilege(const wchar_t* name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    TOKEN_PRIVILEGES tp = {}; tp.PrivilegeCount = 1; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    bool ok = LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid) != FALSE;
+    if (ok) {
+        AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+        ok = GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+    }
+    CloseHandle(tok);
+    return ok;
+}
+static std::wstring NtpApplyClock() {            // applies the checked correction; "" on success, otherwise why not
+    if (!g_ntpOkTick) return L"Check the time online first";
+    if (!NtpGrantPrivilege(SE_SYSTEMTIME_NAME)) return L"Windows needs an administrator's permission to set the clock";
+    FILETIME ft; GetSystemTimeAsFileTime(&ft);
+    LONGLONG delta = (LONGLONG)(g_ntpOffsetMs * 10000.0 + (g_ntpOffsetMs < 0 ? -0.5 : 0.5));
+    ULONGLONG t = (((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime) + (ULONGLONG)delta;
+    FILETIME nf; nf.dwLowDateTime = (DWORD)t; nf.dwHighDateTime = (DWORD)(t >> 32);
+    SYSTEMTIME st;
+    if (!FileTimeToSystemTime(&nf, &st) || !SetSystemTime(&st))
+        return L"Windows refused the corrected time (error " + std::to_wstring(GetLastError()) + L")";
+    g_ntpOffsetMs = 0; RegSetDword(L"NtpOffsetMs", 0);
+    return L"";
+}
+
+// ---- the time zones on this PC (HKLM\...\Time Zones: the same list the Windows settings page shows)
+struct ZoneEntry { std::wstring id, display, std, dlt; };
+static std::vector<ZoneEntry> g_zoneCache;       // a walk over ~100 registry keys, cached for 30 s
+static ULONGLONG g_zoneCacheAt = 0;
+static const std::vector<ZoneEntry>& ZoneListCached() {
+    FILETIME now; GetSystemTimeAsFileTime(&now);
+    ULONGLONG t1 = ((ULONGLONG)now.dwHighDateTime << 32) | now.dwLowDateTime;
+    if (g_zoneCache.empty() || t1 - g_zoneCacheAt > 30ULL * 10000000ULL) {
+        g_zoneCache.clear();
+        HKEY k;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+            wchar_t name[80];
+            for (DWORD i = 0;; ++i) {
+                DWORD n = 80;
+                if (RegEnumKeyExW(k, i, name, &n, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+                HKEY zk;
+                if (RegOpenKeyExW(k, name, 0, KEY_READ, &zk) != ERROR_SUCCESS) continue;
+                ZoneEntry e; e.id = name;
+                wchar_t buf[256]; DWORD sz = sizeof(buf), t = 0;
+                if (RegQueryValueExW(zk, L"Display", nullptr, &t, (BYTE*)buf, &sz) == ERROR_SUCCESS && (t == REG_SZ || t == REG_EXPAND_SZ) && sz >= 4)
+                    e.display.assign(buf, sz / 2 - 1);
+                sz = sizeof(buf);
+                if (RegQueryValueExW(zk, L"Std", nullptr, &t, (BYTE*)buf, &sz) == ERROR_SUCCESS && sz >= 4 && buf[0]) e.std.assign(buf, sz / 2 - 1);
+                sz = sizeof(buf);
+                if (RegQueryValueExW(zk, L"Dlt", nullptr, &t, (BYTE*)buf, &sz) == ERROR_SUCCESS && sz >= 4 && buf[0]) e.dlt.assign(buf, sz / 2 - 1);
+                RegCloseKey(zk);
+                if (!e.display.empty()) g_zoneCache.push_back(e);
+            }
+            RegCloseKey(k);
+        }
+        g_zoneCacheAt = t1;
+    }
+    return g_zoneCache;
+}
+static std::wstring ZoneCurrentId() {
+    DYNAMIC_TIME_ZONE_INFORMATION dz = {};
+    if (GetDynamicTimeZoneInformation(&dz) == TIME_ZONE_ID_INVALID) return L"";
+    return dz.TimeZoneKeyName;
+}
+// one friendly line for the tip / the calendar footer: "(UTC+01:00) Amsterdam, Berlin..." as Windows spells it
+static std::wstring ZoneCurrentText() {
+    DYNAMIC_TIME_ZONE_INFORMATION dz = {};
+    if (GetDynamicTimeZoneInformation(&dz) == TIME_ZONE_ID_INVALID) return L"";
+    if (dz.TimeZoneKeyName[0]) {
+        for (auto& e : ZoneListCached()) if (e.id == dz.TimeZoneKeyName) return e.display;
+        return dz.TimeZoneKeyName;
+    }
+    int bias = -dz.Bias;                         // the registry's bias is UTC - local; display the sign people know
+    wchar_t b[24];
+    swprintf_s(b, L"(UTC%ls%02d:%02d)", bias < 0 ? L"-" : L"+", (bias < 0 ? -bias : bias) / 60, (bias < 0 ? -bias : bias) % 60);
+    return std::wstring(b) + L" " + dz.StandardName;
+}
+static bool ZoneApply(const std::wstring& id, std::wstring& err) {
+    wchar_t path[160];
+    swprintf_s(path, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Time Zones\\%ls", id.c_str());
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, path, 0, KEY_READ, &k) != ERROR_SUCCESS) { err = L"The time zone was not found on this PC"; return false; }
+    BYTE tzi[64]; DWORD sz = sizeof(tzi), t = 0;
+    bool have = RegQueryValueExW(k, L"TZI", nullptr, &t, tzi, &sz) == ERROR_SUCCESS && sz >= 44;
+    wchar_t stdn[64] = {}, dltn[64] = {}; DWORD s1 = sizeof(stdn), s2 = sizeof(dltn);
+    RegQueryValueExW(k, L"Std", nullptr, nullptr, (BYTE*)stdn, &s1);
+    RegQueryValueExW(k, L"Dlt", nullptr, nullptr, (BYTE*)dltn, &s2);
+    RegCloseKey(k);
+    if (!have) { err = L"The time zone's rules are missing from the registry"; return false; }
+    DYNAMIC_TIME_ZONE_INFORMATION dz = {};       // REG_TZI: Bias, StandardBias, DaylightBias, StandardDate, DaylightDate
+    memcpy(&dz.Bias, tzi, 4);
+    memcpy(&dz.StandardBias, tzi + 4, 4);
+    memcpy(&dz.DaylightBias, tzi + 8, 4);
+    memcpy(&dz.StandardDate, tzi + 12, 16);
+    memcpy(&dz.DaylightDate, tzi + 28, 16);
+    wcscpy_s(dz.StandardName, s1 >= 4 ? stdn : L"");
+    wcscpy_s(dz.DaylightName, s2 >= 4 ? dltn : L"");
+    wcscpy_s(dz.TimeZoneKeyName, id.c_str());
+    if (!NtpGrantPrivilege(SE_TIME_ZONE_NAME)) { err = L"Windows needs an administrator's permission to change the time zone"; return false; }
+    if (!SetDynamicTimeZoneInformation(&dz)) { err = L"Windows refused the new time zone"; return false; }
+    return true;
+}
+
+// the check itself: one UDP packet to the server's NTP port, one reply back, 4 s to answer
+struct NtpPkg { bool ok; double offsetMs, rttMs; std::wstring err; };
+static DWORD WINAPI NtpThread(LPVOID) {
+    NtpPkg* p = new NtpPkg(); p->ok = false;
+    WSADATA ws;
+    if (WSAStartup(MAKEWORD(2, 2), &ws) == 0) {
+        addrinfoW hints = {};
+        hints.ai_family = AF_UNSPEC; hints.ai_socktype = SOCK_DGRAM; hints.ai_protocol = IPPROTO_UDP;
+        addrinfoW* ai = nullptr;
+        if (GetAddrInfoW(g_ntpHost.c_str(), L"ntp", &hints, &ai) != 0 || !ai)
+            p->err = L"the server's name could not be resolved (" + g_ntpHost + L")";
+        for (addrinfoW* a = ai; a && !p->ok; a = a->ai_next) {
+            SOCKET s = socket(a->ai_family, SOCK_DGRAM, IPPROTO_UDP);
+            if (s == INVALID_SOCKET) continue;
+            DWORD to = 4000;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
+            BYTE pkt[48]; NtpBuildRequest(pkt);
+            double t0 = NtpNowSec();
+            if (sendto(s, (const char*)pkt, 48, 0, a->ai_addr, (int)a->ai_addrlen) == 48) {
+                BYTE rpy[256]; sockaddr_storage from; int fl = sizeof(from);
+                for (;;) {
+                    int got = recvfrom(s, (char*)rpy, sizeof(rpy), 0, (sockaddr*)&from, &fl);
+                    double t3 = NtpNowSec();
+                    if (got < 0) { p->err = L"the server did not answer within 4 s"; break; }
+                    double off = 0, rtt = 0;
+                    if (NtpParseResponse(rpy, got, t0, t3, off, rtt)) {
+                        p->ok = true; p->offsetMs = off * 1000.0; p->rttMs = rtt * 1000.0; break;
+                    }
+                }
+            } else p->err = L"the request could not be sent";
+            closesocket(s);
+        }
+        if (ai) FreeAddrInfoW(ai);
+        if (!p->ok && p->err.empty()) p->err = L"no usable reply came back";
+        WSACleanup();
+    } else p->err = L"Windows networking could not be started";
+    if (!g_taskbar || !PostMessageW(g_taskbar, WM_APP_NTP, 0, (LPARAM)p)) delete p;
+    return 0;
+}
+static void EnsureNtp() {
+    if (g_ntpBusy || g_ntpHost.empty()) return;
+    g_ntpBusy = true;
+    HANDLE th = CreateThread(nullptr, 0, NtpThread, nullptr, 0, nullptr);
+    if (th) CloseHandle(th); else g_ntpBusy = false;
 }
 
 // ---- 4.34.0: now playing. Every known player names the track in its window title, so the media card reads
@@ -9211,6 +9925,8 @@ enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 
        ID_PACK0 = 300, ID_PACK_MAX = 16,
        // 4.13.0: Aero / Metro. 240..244 are free (245-248 are the start-icon ids, 260..299 the Windows themes).
        ID_BAR_AERO = 237, ID_MENU_AERO = 238, ID_METRO = 239, ID_ANIM = 240, ID_AERO_TINT0 = 410, ID_AERO_TINT_MAX = 5,
+       // 4.39.0: the taskbar skins (None + four) and the centred Windows 11 layout
+       ID_SKIN0 = 440, ID_SKIN_MAX = 5, ID_BAR_CENTER = 445,
        // 4.20.0: window effects on the foreground window
        ID_FX_AOT = 240, ID_FX_OP_UP = 241, ID_FX_OP_DOWN = 242 };
 
@@ -9288,6 +10004,11 @@ static HMENU BuildPersonalizeMenu() {
     HMENU pk = CreatePopupMenu();
     for (int i = 0; i < PackCount(); ++i) AppendMenuW(pk, MF_STRING, ID_PACK0 + i, PackName(i));
     AppendMenuW(p, MF_POPUP, (UINT_PTR)pk, L"Windows XP / 11 looks");
+    // 4.39.0: the taskbar's own skin (the Luna gradients, the Windows 11 flat look) and the centred layout
+    HMENU km = CreatePopupMenu();
+    for (int i = 0; i <= SkinCount(); ++i) AppendMenuW(km, MF_STRING | (g_barSkin == i ? MF_CHECKED : 0), ID_SKIN0 + i, SkinName(i));
+    AppendMenuW(p, MF_POPUP, (UINT_PTR)km, L"Taskbar skin");
+    AppendMenuW(p, MF_STRING | (g_barCenter ? MF_CHECKED : 0), ID_BAR_CENTER, L"Centre the taskbar buttons");
     AppendMenuW(p, MF_SEPARATOR, 0, nullptr);
     // 4.13.0: the Aero / Metro surface controls. Aero gets its own submenu so the tint is one click away.
     HMENU am = CreatePopupMenu();
@@ -9312,7 +10033,9 @@ static bool HandlePersonalize(HWND desk, int id) {
         return true;
     }
     if (id >= ID_PACK0 && id < ID_PACK0 + ID_PACK_MAX) { ApplyThemePack(id - ID_PACK0); return true; }   // 4.37.0
+    if (id >= ID_SKIN0 && id < ID_SKIN0 + ID_SKIN_MAX) { SetBarSkin(id - ID_SKIN0); return true; }       // 4.39.0
     switch (id) {
+    case ID_BAR_CENTER: SetBarCenter(!g_barCenter); return true;   // 4.39.0
     case ID_BAR_AERO:  SetBarAero(!g_barAero); return true;
     case ID_MENU_AERO: SetMenuAero(!g_menuAero); return true;
     case ID_METRO:     CycleUI(); return true;
@@ -9334,6 +10057,7 @@ static bool HandlePersonalize(HWND desk, int id) {
         RefreshTheme(); return true;
     case ID_WALL_FOLLOW:
         g_wallFollow = !g_wallFollow; RegSetDword(L"WallpaperFollow", g_wallFollow ? 1 : 0);
+        if (g_wallFollow) { g_wallKind = 0; g_feedUrl.clear(); WallKindSave(); }   // 4.38.0: following Windows is a picture again
         if (g_wallFollow) SyncSystemWallpaper(desk, true);
         return true;
     }
@@ -9507,6 +10231,9 @@ enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, I
        ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80,
        ID_REGBAK = 81, ID_REGRES = 82,                     // 4.30.0: full registry backup / restore
        ID_PAGEWP_SET = 62, ID_PAGEWP_CLEAR = 63,           // 4.34.0: the wallpaper of one desktop page
+       ID_WP_SOLID0 = 340, ID_WP_SOLID_PICK = 346,         // 4.38.0: a solid colour background
+       ID_WP_GRAD0 = 348, ID_WP_GRAD_PICK = 354, ID_WP_GRAD_DIR0 = 356,    // 4.38.0: a gradient background
+       ID_WP_FEED_REDDIT = 362, ID_WP_FEED_CUSTOM = 363, ID_WP_FEED_NEXT = 364, ID_WP_FEED_ROT0 = 366,   // 4.38.0: photos from a feed
        ID_ABOUT = 98, ID_EXIT = 99, ID_SHELL_BASE = 1000 };
 static const int g_slideOpts[5] = { 0, 1, 5, 15, 30 };
 
@@ -9519,6 +10246,33 @@ static void DesktopMenu(HWND h, POINT pt) {
         AppendMenuW(sm, MF_STRING | (g_slideMin == g_slideOpts[i] ? MF_CHECKED : 0), ID_WP_SLIDE0 + i, lbl);
     }
     AppendMenuW(wm, MF_STRING, ID_WP_CHANGE, L"Choose image...");
+    {   // 4.38.0: solid colour, gradient and photos pulled from a feed
+        HMENU wms = CreatePopupMenu(), wmg = CreatePopupMenu(), wmd = CreatePopupMenu(), wmf = CreatePopupMenu(), wmr = CreatePopupMenu();
+        int ns = (int)(sizeof(kWallSolids) / sizeof(kWallSolids[0])), ng = (int)(sizeof(kWallGrads) / sizeof(kWallGrads[0]));
+        for (int i = 0; i < ns; ++i)
+            AppendMenuW(wms, MF_STRING | (g_wallKind == 1 && g_wallColor == kWallSolids[i].a ? MF_CHECKED : 0), ID_WP_SOLID0 + i, kWallSolids[i].name);
+        AppendMenuW(wms, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(wms, MF_STRING, ID_WP_SOLID_PICK, L"Choose a colour...");
+        for (int i = 0; i < ng; ++i)
+            AppendMenuW(wmg, MF_STRING | (g_wallKind == 2 && g_wallGradA == kWallGrads[i].a && g_wallGradB == kWallGrads[i].b ? MF_CHECKED : 0), ID_WP_GRAD0 + i, kWallGrads[i].name);
+        for (int i = 0; i < 3; ++i) AppendMenuW(wmd, MF_STRING | (g_wallKind == 2 && g_wallGradDir == i ? MF_CHECKED : 0), ID_WP_GRAD_DIR0 + i, g_gradDirs[i]);
+        AppendMenuW(wmg, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(wmg, MF_POPUP, (UINT_PTR)wmd, L"Direction");
+        AppendMenuW(wmg, MF_STRING, ID_WP_GRAD_PICK, L"Choose the two colours...");
+        AppendMenuW(wmf, MF_STRING | (g_wallKind == 3 && WallFeedUrl() == kWallFeedDefault ? MF_CHECKED : 0), ID_WP_FEED_REDDIT, L"Photos from r/EarthPorn");
+        AppendMenuW(wmf, MF_STRING | (g_wallKind == 3 && WallFeedUrl() != kWallFeedDefault ? MF_CHECKED : 0), ID_WP_FEED_CUSTOM, L"Custom RSS feed...");
+        AppendMenuW(wmf, MF_STRING | MF_GRAYED, 0, (L"From: " + WallFeedHost()).c_str());
+        AppendMenuW(wmf, MF_STRING, ID_WP_FEED_NEXT, L"Next photo");
+        for (int i = 0; i < 5; ++i) {
+            wchar_t lbl[32];
+            if (g_slideOpts[i] == 0) wcscpy_s(lbl, L"Off"); else swprintf_s(lbl, L"Every %d min", g_slideOpts[i]);
+            AppendMenuW(wmr, MF_STRING | (g_slideMin == g_slideOpts[i] ? MF_CHECKED : 0), ID_WP_FEED_ROT0 + i, lbl);
+        }
+        AppendMenuW(wmf, MF_POPUP, (UINT_PTR)wmr, L"Rotate");
+        AppendMenuW(wm, MF_POPUP, (UINT_PTR)wms, L"Solid colour");
+        AppendMenuW(wm, MF_POPUP, (UINT_PTR)wmg, L"Gradient");
+        AppendMenuW(wm, MF_POPUP, (UINT_PTR)wmf, L"Photos from a feed");
+    }
     AppendMenuW(wm, MF_POPUP, (UINT_PTR)mm, L"Picture position");
     AppendMenuW(wm, MF_POPUP, (UINT_PTR)sm, L"Slideshow (images in same folder)");
     AppendMenuW(wm, MF_STRING, ID_WP_NEXT, L"Next wallpaper");
@@ -9620,15 +10374,55 @@ static void DesktopMenu(HWND h, POINT pt) {
     else if (id == ID_WP_CHANGE) {
         std::wstring f;
         if (PickFile(h, L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff\0All files\0*.*\0", f)) {
+            g_wallKind = 0; g_feedUrl.clear(); WallKindSave();     // 4.38.0: an image of your own replaces a colour, gradient or feed
             g_wallPath = f; BuildSlideList(); ApplyWallpaper(h);
         }
     } else if (id >= ID_WP_MODE0 && id < ID_WP_MODE0 + 5) { g_wallMode = id - ID_WP_MODE0; ApplyWallpaper(h); }
     else if (id >= ID_WP_SLIDE0 && id < ID_WP_SLIDE0 + 5) { if (g_slide.empty()) BuildSlideList(); SetSlideshow(h, g_slideOpts[id - ID_WP_SLIDE0]); }
     else if (id == ID_WP_NEXT) NextWallpaper(h);
-    else if (id == ID_WP_SYSTEM) { g_wallFollow = true; RegSetDword(L"WallpaperFollow", 1); SyncSystemWallpaper(h, true); } else if (id == ID_WP_CLEAR) { g_wallPath.clear(); g_slide.clear(); ApplyWallpaper(h); }
+    else if (id == ID_WP_SYSTEM) { g_wallKind = 0; g_feedUrl.clear(); WallKindSave(); g_wallFollow = true; RegSetDword(L"WallpaperFollow", 1); SyncSystemWallpaper(h, true); }
+    else if (id == ID_WP_CLEAR) { g_wallKind = 0; g_feedUrl.clear(); WallKindSave(); g_wallPath.clear(); g_slide.clear(); ApplyWallpaper(h); }
+    else if (id >= ID_WP_SOLID0 && id < ID_WP_SOLID0 + (int)(sizeof(kWallSolids) / sizeof(kWallSolids[0]))) {   // 4.38.0: a solid colour
+        g_wallKind = 1; g_wallColor = kWallSolids[id - ID_WP_SOLID0].a; WallApply(h);
+    } else if (id == ID_WP_SOLID_PICK) {
+        COLORREF c = g_wallColor;
+        if (PickColor(h, c)) { g_wallKind = 1; g_wallColor = c; WallApply(h); }
+    } else if (id >= ID_WP_GRAD0 && id < ID_WP_GRAD0 + (int)(sizeof(kWallGrads) / sizeof(kWallGrads[0]))) {      // 4.38.0: a gradient
+        g_wallKind = 2; g_wallGradA = kWallGrads[id - ID_WP_GRAD0].a; g_wallGradB = kWallGrads[id - ID_WP_GRAD0].b; WallApply(h);
+    } else if (id == ID_WP_GRAD_PICK) {
+        COLORREF a = g_wallGradA, b = g_wallGradB;
+        if (PickColor(h, a) && PickColor(h, b)) { g_wallKind = 2; g_wallGradA = a; g_wallGradB = b; WallApply(h); }
+    } else if (id >= ID_WP_GRAD_DIR0 && id < ID_WP_GRAD_DIR0 + 3) {
+        g_wallKind = 2; g_wallGradDir = id - ID_WP_GRAD_DIR0; WallApply(h);
+    } else if (id == ID_WP_FEED_REDDIT) {                      // 4.38.0: photos from a feed
+        g_wallFeed.clear(); g_wallKind = 3; WallKindSave(); FeedStart(true);
+    } else if (id == ID_WP_FEED_CUSTOM) {
+        std::wstring u = WallFeedUrl();
+        if (PromptText(h, L"Photos from a feed", L"The address of an RSS feed (or a Reddit page: r/EarthPorn, r/spaceporn ...). Its items need picture links - .jpg, .png ...", u) && !u.empty()) {
+            std::wstring l = Lower(u);
+            if (l.rfind(L"http://", 0) != 0 && l.rfind(L"https://", 0) != 0) {   // "r/EarthPorn", "earthporn" and "reddit.com/r/EarthPorn" all work
+                std::wstring sub = u;
+                size_t at = sub.find(L"reddit.com/r/");
+                if (at != std::wstring::npos) sub = sub.substr(at + 12);
+                if (!sub.empty() && sub[0] == L'/') sub.erase(0, 1);
+                size_t sl = sub.find_first_of(L"/?#");
+                if (sl != std::wstring::npos) sub = sub.substr(0, sl);
+                if (sub.size() > 2 && sub.compare(0, 2, L"r/") == 0) sub = sub.substr(2);
+                if (sub.empty()) sub = L"EarthPorn";
+                u = L"https://www.reddit.com/r/" + sub + L"/.rss";
+            }
+            g_wallFeed = u; g_wallKind = 3; WallKindSave(); FeedStart(true);
+        }
+    } else if (id == ID_WP_FEED_NEXT) {
+        if (g_wallKind != 3) { g_wallKind = 3; WallKindSave(); }
+        FeedStart(true);
+    } else if (id >= ID_WP_FEED_ROT0 && id < ID_WP_FEED_ROT0 + 5) {
+        SetSlideshow(h, g_slideOpts[id - ID_WP_FEED_ROT0]);    // the folder slideshow's timer turns the feed over too
+    }
     else if (id == ID_PAGEWP_SET) {                        // 4.34.0: this page's own wallpaper
         std::wstring f;
         if (PickFile(h, L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif;*.tif;*.tiff\0All files\0*.*\0", f)) {
+            g_wallKind = 0; g_feedUrl.clear(); WallKindSave();     // 4.38.0: the page's own image replaces a colour, gradient or feed
             RegSetStr((L"PageWallpaper" + std::to_wstring(g_deskPage)).c_str(), f);
             RegSetDword((L"PageWallpaperMode" + std::to_wstring(g_deskPage)).c_str(), (DWORD)g_wallMode);
             ApplyPageWallpaper(g_deskPage);
@@ -10152,8 +10946,23 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0; }
     case WM_APP_SHNOTIFY: SetTimer(h, 3, 300, nullptr); return 0;   // debounce
+    case WM_APP_WALLFEED: {                                        // 4.38.0: the feed thread's photo arrived
+        FeedPkg* fp = (FeedPkg*)l;
+        g_feedBusy = false;
+        if (fp) {
+            if (fp->ok) {
+                g_wallKind = 3; g_feedUrl = fp->url;
+                if (!fp->imgs.empty()) g_feedImgs = fp->imgs;
+                g_wallPath = fp->path; g_slide.clear();
+                ApplyWallpaper(h);
+            } else if (fp->manual && !fp->err.empty()) {
+                MessageBoxW(h, fp->err.c_str(), L"StarDesktop - photos from a feed", MB_OK | MB_ICONINFORMATION);
+            }
+            delete fp;
+        }
+        return 0; }
     case WM_TIMER:
-        if (w == 2) NextWallpaper(h);
+        if (w == 2) { if (g_wallKind != 1 && g_wallKind != 2) NextWallpaper(h); }   // 4.38.0: no colour or gradient to turn over
         else if (w == 4) { if (g_wallFollow) SyncSystemWallpaper(h, false); }
         else if (w == 3) { KillTimer(h, 3); EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
         else if (w == 7) {
@@ -12227,6 +13036,50 @@ static void VolumeMenu(HWND h) {
     else if (c == 4) ShellExecuteW(nullptr, L"open", L"mmsys.cpl", nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// ---- 4.40.0: the clock's right-click menu. A check against an NTP server, the correction it measured, and
+// the PC's time zones (the same list the Windows settings page shows, with the current one checked).
+static void ClockMenu(HWND h) {
+    HMENU m = CreatePopupMenu();
+    if (g_ntpBusy) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"Checking the time online...");
+    else if (g_ntpOkTick) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, (NtpDriftText(g_ntpOffsetMs) + L"  (" + g_ntpHost + L")").c_str());
+    else if (g_ntpFailTick) AppendMenuW(m, MF_STRING | MF_GRAYED, 0, L"The last check failed");
+    AppendMenuW(m, MF_STRING, 1, L"Check the time online");
+    AppendMenuW(m, MF_STRING | (g_ntpOkTick ? 0 : MF_GRAYED), 2, L"Set the clock to the checked time");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    HMENU zm = CreatePopupMenu();
+    const std::vector<ZoneEntry>& zones = ZoneListCached();
+    std::wstring cur = ZoneCurrentId();
+    for (size_t i = 0; i < zones.size(); ++i)
+        AppendMenuW(zm, MF_STRING | (zones[i].id == cur ? MF_CHECKED : 0), 1000 + (UINT)i, zones[i].display.c_str());
+    if (zones.empty()) AppendMenuW(zm, MF_STRING | MF_GRAYED, 0, L"(no time zones found)");
+    AppendMenuW(zm, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(zm, MF_STRING, 3, L"Open the date and time settings");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)zm, L"Time zone");
+    AppendMenuW(m, MF_STRING, 4, L"Open the date and time settings");
+    SetForegroundWindow(h);
+    g_barModal = true;
+    int c = TrackBarMenu(m, h, LayoutRight(g_scrW).clock.left + CLOCK_W / 2);
+    PostMessageW(h, WM_NULL, 0, 0); DestroyMenu(m);
+    g_barModal = false;
+    if (c == 1) {
+        EnsureNtp();
+    } else if (c == 2) {
+        std::wstring err = NtpApplyClock();
+        if (err.empty()) NotifAdd(L"StarDesktop", L"The clock was set", L"to the checked time (" + g_ntpHost + L")", nullptr, NIIF_INFO, nullptr);
+        else NotifAdd(L"StarDesktop", L"The clock was not set", err, nullptr, NIIF_WARNING, nullptr);
+        InvalidateBar();
+    } else if (c == 3 || c == 4) {
+        ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime", nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (c >= 1000 && c < 1000 + (int)zones.size()) {
+        std::wstring err;
+        if (ZoneApply(zones[c - 1000].id, err))
+            NotifAdd(L"StarDesktop", L"The time zone was changed", zones[c - 1000].display, nullptr, NIIF_INFO, nullptr);
+        else
+            NotifAdd(L"StarDesktop", L"The time zone was not changed", err, nullptr, NIIF_WARNING, nullptr);
+        InvalidateBar();
+    }
+}
+
 // ---- hot corners (settings HotCorner0 .. HotCorner3 = top left, top right, bottom left, bottom right; 0 = nothing)
 static int g_hotCorner[4] = { 0, 0, 0, 0 };
 static const int HC_ACTIONS = 18;
@@ -12518,9 +13371,9 @@ static bool SetStartIcon(int mode, const std::wstring& path) {     // persists a
     return g_startIcon == mode;
 }
 // the glyph inside the accent tile: the wordmark, the Windows logo (four panes), or the picture scaled
-// to fit and centred, keeping its shape
-static void DrawStartGlyph(Graphics& g, int x, int y, int w, int h) {
-    const COLORREF ink = RGB(0x20, 0x20, 0x20);
+// to fit and centred, keeping its shape. The ink follows the button behind it: dark on the accent tile,
+// white on a Luna orb, the theme's text colour on the tile-less Windows 11 skin.
+static void DrawStartGlyph(Graphics& g, int x, int y, int w, int h, COLORREF ink = RGB(0x20, 0x20, 0x20)) {
     if (g_startIcon == 1) {
         int s = imin(w, h) * 46 / 100; if (s < 7) s = 7;
         int gap = imax(1, s / 6);
@@ -12932,16 +13785,18 @@ static void ShowMenuLook() { ShowLookTab(1); }
 static void MenuTakeOwn() { if (g_menuMode != 2) { g_menuOpacity = MenuOpacityPct(); SetMenuMode(2); } }      // switch to "Own colors", starting from what is on screen now
 
 // 4.37.0: one-click looks that evoke classic Windows themes. Each packs the existing knobs
-// (layout mode + colour scheme + custom colour + light/dark + aero) into a single choice, so no new
-// geometry is needed. Faithful XP (gradient taskbar, green Start orb) and Windows 11 (centred taskbar,
-// Mica) layouts are a separate, larger effort and are left for a later release.
-struct ThemePack { const wchar_t* name; int uiMode, barScheme, menuScheme, themeMode; bool barAero, menuAero; COLORREF barCustom, menuCustom; };
+// (layout mode + colour scheme + custom colour + light/dark + aero) into a single choice. 4.39.0 added the
+// faithful taskbar geometry (the Luna gradient + green Start orb, the centred Windows 11 bar), and 4.42.0 the
+// faithful menus: the XP packs switch the start menu to the XP layout, and a Vista pack joins with the
+// dark-glass Vista menu and the Vista taskbar skin.
+struct ThemePack { const wchar_t* name; int uiMode, barScheme, menuScheme, themeMode, skin, center; bool barAero, menuAero; COLORREF barCustom, menuCustom; };
 static const ThemePack g_packs[] = {
-    { L"Windows XP - Luna Blue",   0, 9, 9, 1, false, false, RGB(0x24,0x5E,0xD6), RGB(0x24,0x5E,0xD6) },
-    { L"Windows XP - Luna Silver", 0, 9, 9, 1, false, false, RGB(0x9F,0xB0,0xC0), RGB(0x9F,0xB0,0xC0) },
-    { L"Windows XP - Luna Olive",  0, 9, 9, 1, false, false, RGB(0x6E,0x8B,0x3D), RGB(0x6E,0x8B,0x3D) },
-    { L"Windows 11 - Light",       0, 9, 9, 1, true,  true,  RGB(0xF3,0xF3,0xF3), RGB(0xEC,0xEC,0xEC) },
-    { L"Windows 11 - Dark",        0, 9, 9, 0, true,  true,  RGB(0x20,0x20,0x20), RGB(0x2B,0x2B,0x2B) },
+    { L"Windows XP - Luna Blue",   3, 9, 9, 1, 1, 0, false, false, RGB(0x24,0x5E,0xD6), RGB(0x24,0x5E,0xD6) },
+    { L"Windows XP - Luna Silver", 3, 9, 9, 1, 2, 0, false, false, RGB(0x9F,0xB0,0xC0), RGB(0x9F,0xB0,0xC0) },
+    { L"Windows XP - Luna Olive",  3, 9, 9, 1, 3, 0, false, false, RGB(0x6E,0x8B,0x3D), RGB(0x6E,0x8B,0x3D) },
+    { L"Windows Vista - Aero",     4, 9, 9, 0, 5, 0, true,  true,  RGB(0x2A,0x2E,0x34), RGB(0x22,0x26,0x2C) },
+    { L"Windows 11 - Light",       0, 9, 9, 1, 4, 1, true,  true,  RGB(0xF3,0xF3,0xF3), RGB(0xEC,0xEC,0xEC) },
+    { L"Windows 11 - Dark",        0, 9, 9, 0, 4, 1, true,  true,  RGB(0x20,0x20,0x20), RGB(0x2B,0x2B,0x2B) },
 };
 static int PackCount() { return (int)(sizeof(g_packs) / sizeof(g_packs[0])); }
 static const wchar_t* PackName(int i) { return (i >= 0 && i < PackCount()) ? g_packs[i].name : L""; }
@@ -12952,6 +13807,7 @@ static void ApplyThemePack(int i) {
     g_barCustom = p.barCustom; RegSetDword(L"BarCustom", (DWORD)p.barCustom); SetBarScheme(p.barScheme);
     g_menuCustom = p.menuCustom; RegSetDword(L"MenuCustom", (DWORD)p.menuCustom); MenuTakeOwn(); SetMenuScheme(p.menuScheme);
     g_themeMode = p.themeMode; RegSetDword(L"ThemeMode", (DWORD)p.themeMode);
+    SetBarSkin(p.skin); SetBarCenter(p.center != 0);      // 4.39.0: -> "BarSkin" / "BarCenter"
     SetBarAero(p.barAero); SetMenuAero(p.menuAero);
     RefreshTheme();
 }
@@ -13877,6 +14733,8 @@ static void CalPaint(HDC dc, int W, int H) {
         // footer
         FillRectC(g, g_calHot == 103 ? C_HOVER : C_BG, 0, cg.footY, W, H - cg.footY);
         DrawTextC(g, L"Date and time settings", g_calHot == 103 ? C_ACCENT : C_TEXT, RectF(20.f, (REAL)cg.footY, (REAL)(cg.w - 40), (REAL)(cg.h - cg.footY)), 10.f);
+        { std::wstring zn = ZoneCurrentText();                  // 4.40.0: the zone, at the right end of the footer
+          if (!zn.empty()) DrawTextC(g, zn, C_MUTED, RectF(20.f, (REAL)cg.footY + 2.f, (REAL)(cg.w - 40), (REAL)(cg.h - cg.footY)), 8.5f, false, StringAlignmentFar); }
         DrawGrip(mem, cg.w - GRIP, cg.h - GRIP, GRIP, C_MUTED);
     }
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
@@ -14585,7 +15443,7 @@ static void RightClick(HWND h, int rz, bool rightBtn) {
     }
     if (rightBtn) {
         if (rz == 1) VolumeMenu(h);
-        else if (rz == 4) ToggleNotifCenter();          // right-click the clock: the notification center (Win+N)
+        else if (rz == 4) ClockMenu(h);                 // 4.40.0: right-click the clock: time sync and the time zone (the notification center is Win+N and the taskbar menu)
         else BarContextMenu(h);
         return;
     }
@@ -14699,8 +15557,9 @@ static LRESULT CALLBACK TipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // ------------------------------------------------------------------ notification center
 // Every balloon a program sends through the tray (NIF_INFO) is kept here, newest first, across restarts
-// (HKCU ... NotifHist, like a jump list). Right-click the clock, Win+N or "Notifications" in the taskbar
-// menu opens the panel; a row's click sends the program its NIN_BALLOONUSERCLICK, the x dismisses it.
+// (HKCU ... NotifHist, like a jump list). Win+N or "Notifications" in the taskbar menu opens the panel
+// (the clock's right-click moved to the date & time menu in 4.40.0); a row's click sends the program its
+// NIN_BALLOONUSERCLICK, the x dismisses it.
 static const wchar_t* CLS_NOTIF = L"StarDesktopNotifications";
 static const int NC_W = 372, NC_HEAD = 44, NC_ROW = 68, NC_FOOT = 38, NC_MAX = 480, NC_MAXN = 64;
 static int g_notifHot = -1;
@@ -18143,6 +19002,16 @@ static void BarTipTick(HWND h) {
             key = 4; item = R.clock;
             SYSTEMTIME st; GetLocalTime(&st); wchar_t dt[96] = {};
             if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, &st, nullptr, dt, 96, nullptr)) text = dt;
+            std::wstring zn = ZoneCurrentText();                            // 4.40.0: the zone, and the last drift check if there was one
+            if (!zn.empty()) text += std::wstring(L"\n") + zn;
+            if (g_ntpOkTick && g_ntpLastCheck) {
+                ULONGLONG ftv = ((ULONGLONG)(g_ntpLastCheck + 11644473600ULL)) * 10000000ULL;
+                FILETIME uf; uf.dwLowDateTime = (DWORD)ftv; uf.dwHighDateTime = (DWORD)(ftv >> 32);
+                FILETIME lf; SYSTEMTIME cst; wchar_t tb[16] = {};
+                if (FileTimeToLocalFileTime(&uf, &lf) && FileTimeToSystemTime(&lf, &cst)
+                    && GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &cst, nullptr, tb, 16))
+                    text += std::wstring(L"\n") + NtpDriftText(g_ntpOffsetMs) + L"  (checked " + tb + L")";
+            }
         } else if (cp.x >= START_W && cp.x < cr.right - SHOWD_W) {
             for (auto& b : g_btns)
                 if (b.pin >= 0 && !b.hwnd && cp.x >= b.rc.left && cp.x < b.rc.right) {
@@ -19823,8 +20692,10 @@ static void LayoutTrayChildren(int barW) {
     SetWindowPos(g_trayNotify, nullptr, nx, 0, rw, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
     RightRects R = LayoutRight(barW);
     SetWindowPos(g_trayClock, nullptr, R.clock.left - nx, 0, CLOCK_W, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
-    int rb = nx - START_W; if (rb < 1) rb = 1;
-    SetWindowPos(g_rebar, nullptr, START_W, 0, rb, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
+    bool center = g_startRect.left > 0;                // 4.39.0: the centred group frees the left strip (the stubs are invisible, only their rects matter)
+    int sx = center ? 0 : START_W;
+    int rb = center ? nx - 1 : nx - START_W; if (rb < 1) rb = 1;
+    SetWindowPos(g_rebar, nullptr, sx, 0, rb, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
     SetWindowPos(g_taskSw, nullptr, 0, 0, rb, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
 }
 
@@ -20105,9 +20976,15 @@ static void BarRender(HWND h) {
     int W = (int)(wr.right - wr.left), H = (int)(wr.bottom - wr.top);
     if (W < 16 || H < 8 || !BarDibEnsure(W, H)) return;
     LayoutBtns(W);
+    const bool centered = g_barCenter && g_startRect.left > 0;   // 4.39.0: the centred group really is on (not the narrow-bar fallback)
     RightRects RR = LayoutRight(W);
     LayoutTrayChildren(W);
     BarCols c = GetBarCols();
+    const BarSkinCols* sk = SkinCols(g_barSkin);       // 4.39.0: a Luna skin decides the ink and hover fills that read on its gradient
+    if (sk && BarSkinGradient()) {
+        c.text = sk->text; c.hover = sk->hover; c.control = sk->hover;
+        c.muted = Mix(sk->text, sk->bottom, 45); c.dark = sk->bottom; c.border = sk->edge;
+    }
     int a = g_barOpacity * 255 / 100; if (a < 26) a = 26; if (a > 255) a = 255;
     int ha = imax(a, 200);               // hover / active fills stay readable on a very transparent bar
     BYTE A = (BYTE)a, HA = (BYTE)ha, BA = (BYTE)imax(a, 160);
@@ -20117,16 +20994,25 @@ static void BarRender(HWND h) {
         Graphics g(&bmp);
         g.Clear(Color(0, 0, 0, 0));
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
+        auto btnFill = [&](COLORREF col, int x, int y, int w, int h, BYTE al) {   // 4.39.0: the Windows 11 skin rounds hover fills into pills
+            if (g_barSkin == 4) FillRectRound(g, col, x, y, w, h, al); else FillRectC(g, col, x, y, w, h, al);
+        };
         // pass 1: backgrounds
         FillRectC(g, c.bg, 0, 0, W, H, A);
-        if (g_barAero) {                                   // Aero: glass sheen + glow border + specular sweep, painted over the flat fill
+        if (BarSkinGradient()) PaintLunaBar(g, W, H, g_barSkin);     // the Luna / Vista gradient over the scheme fill
+        else if (g_barSkin == 4) AeroSheen(g, 0, 0, W, H, c.bg, 35, true);   // Windows 11: a faint top-light ramp
+        else if (g_barAero) {                              // Aero: glass sheen + glow border + specular sweep, painted over the flat fill
             AeroSheen(g, 0, 0, W, H, c.bg, 100, true);
             AeroGlow(g, 0, 0, W, H, c.bg, 100, 2);
             AeroSweep(g, 0, 0, W, H, 100);
         }
         FillRectC(g, c.border, 0, g_barTop ? H - 1 : 0, W, 1, BA);
-        FillRectC(g, g_hotStart ? Lighten(C_ACCENT) : C_ACCENT, 4, 4, START_W - 4, H - 8);
-        if (g_barAero) AeroBtnGlass(g, 4, 4, START_W - 4, H - 8, g_hotStart ? 100 : 70, g_hotStart);
+        const int sx = g_startRect.left;                   // the start tile follows the centred group when BarCenter is on
+        if (BarLunaOn()) PaintLunaStartOrb(g, sx, 0, START_W, H, g_hotStart != 0);
+        else if (g_barSkin != 4) {
+            FillRectC(g, g_hotStart ? Lighten(C_ACCENT) : C_ACCENT, sx + 4, 4, START_W - 4, H - 8);
+            if (g_barAero) AeroBtnGlass(g, sx + 4, 4, START_W - 4, H - 8, g_hotStart ? 100 : 70, g_hotStart);
+        }                                                  // the Windows 11 skin: no tile - the bare logo is drawn in pass 3
         for (int i = 0; i < g_vdCount && g_vdCount > 1; ++i) {         // desktop strip: 1 2 3 4, the current one in the accent colour, a dot under desktops that hold windows
             RECT vr = VdCell(i); bool cur = i == g_vdCur, hot = i == g_hotVd;
             int vw = vr.right - vr.left, vh = vr.bottom - vr.top;
@@ -20142,21 +21028,21 @@ static void BarRender(HWND h) {
             if (b.over) continue;                                          // 4.31.0: behind the chevron
             bool active = b.hwnd && b.hwnd == fg, hot = (int)i == g_hotBtn || (int)i == g_dropBtn;
             int bw = b.rc.right - b.rc.left, bh = b.rc.bottom - b.rc.top;
-            if (active) { FillRectC(g, c.hover, b.rc.left, b.rc.top, bw, bh, HA); if (b.hwnd) FlashClear(b.hwnd); }
-            else if (b.hwnd && IsFlashing(b.hwnd)) FillRectC(g, C_ACCENT, b.rc.left, b.rc.top, bw, bh, 150);      // asking for attention
-            else if (hot) FillRectC(g, c.control, b.rc.left, b.rc.top, bw, bh, HA);
-            else if (b.pin < 0) FillRectC(g, c.dark, b.rc.left, b.rc.top, bw, bh, HA);
-            if (g_barAero) AeroBtnGlass(g, b.rc.left, b.rc.top, bw, bh, (active || hot) ? 100 : 62, active || hot);      // the lit cap Aero put on buttons
+            if (active) { btnFill(c.hover, b.rc.left, b.rc.top, bw, bh, HA); if (b.hwnd) FlashClear(b.hwnd); }
+            else if (b.hwnd && IsFlashing(b.hwnd)) btnFill(C_ACCENT, b.rc.left, b.rc.top, bw, bh, 150);           // asking for attention
+            else if (hot) btnFill(c.control, b.rc.left, b.rc.top, bw, bh, HA);
+            else if (b.pin < 0) btnFill(c.dark, b.rc.left, b.rc.top, bw, bh, HA);
+            if (g_barAero && !BarLunaOn()) AeroBtnGlass(g, b.rc.left, b.rc.top, bw, bh, (active || hot) ? 100 : 62, active || hot);      // the lit cap Aero put on buttons
         }
         if (!g_btnOver.empty()) {                                         // 4.31.0: the overflow chevron: what did not fit lives here
             int cw = g_chevRect.right - g_chevRect.left, ch = g_chevRect.bottom - g_chevRect.top;
-            FillRectC(g, g_chevHot ? c.hover : c.dark, g_chevRect.left, g_chevRect.top, cw, ch, g_chevHot ? HA : BA);
-            if (g_barAero) AeroBtnGlass(g, g_chevRect.left, g_chevRect.top, cw, ch, g_chevHot ? 100 : 62, g_chevHot);
+            btnFill(g_chevHot ? c.hover : c.dark, g_chevRect.left, g_chevRect.top, cw, ch, g_chevHot ? HA : BA);
+            if (g_barAero && !BarLunaOn()) AeroBtnGlass(g, g_chevRect.left, g_chevRect.top, cw, ch, g_chevHot ? 100 : 62, g_chevHot);
         }
         const RECT* zs[4] = { &RR.vol, &RR.net, &RR.bat, &RR.clock };
         for (int zi = 0; zi < 4; ++zi) {
             if (zi == 2 && !g_hasBattery) continue;
-            if (g_hotRight == zi + 1) FillRectC(g, c.hover, zs[zi]->left, 2, zs[zi]->right - zs[zi]->left, H - 4, HA);
+            if (g_hotRight == zi + 1) btnFill(c.hover, zs[zi]->left, 2, zs[zi]->right - zs[zi]->left, H - 4, HA);
         }
         for (size_t i = 0; i < g_tray.size(); ++i)
             if (!g_tray[i].hidden && g_tray[i].icon && g_hotRight == 100 + (int)i) FillRectC(g, c.hover, g_tray[i].rc.left, 2, TRAY_ICON, H - 4, HA);
@@ -20164,18 +21050,20 @@ static void BarRender(HWND h) {
         for (auto& b : g_btns) {
             if (b.over || !b.icon) continue;                                // 4.31.0: behind the chevron
             int ip = BarIconPx();
-            int ix = b.pin >= 0 ? b.rc.left + (PIN_W - ip) / 2 : b.rc.left + 8;
+            int bw = b.rc.right - b.rc.left;
+            int ix = (centered && b.pin < 0) ? b.rc.left + (bw - ip) / 2 : (b.pin >= 0 ? b.rc.left + (PIN_W - ip) / 2 : b.rc.left + 8);
             DrawIconG(g, b.icon, ix, (TASKBAR_H - ip) / 2 - 1, ip);
         }
         for (auto& t : g_tray)
             if (!t.hidden && t.icon) { int tp = imin(TRAY_ICON, imax(16, BarIconPx() * 4 / 5)); DrawIconG(g, t.icon, t.rc.left + (TRAY_ICON - tp) / 2, (TASKBAR_H - tp) / 2, tp); }
         // pass 3: text and indicators
         const wchar_t* icf = L"Segoe MDL2 Assets";
-        DrawStartGlyph(g, 4, 4, START_W - 4, H - 8);
+        DrawStartGlyph(g, sx, 4, START_W - 4, H - 8,
+                       BarLunaOn() ? RGB(0xFF, 0xFF, 0xFF) : (g_barSkin == 4 ? c.text : RGB(0x20, 0x20, 0x20)));
         for (auto& b : g_btns) {
             if (b.over) continue;                                          // 4.31.0: behind the chevron
             bool active = b.hwnd && b.hwnd == fg;
-            if (b.pin < 0)
+            if (b.pin < 0 && !(centered && b.rc.right - b.rc.left <= PIN_W + 2))   // 4.39.0: a centred square is icons only
                 DrawTextC(g, b.title, c.text, RectF((REAL)(b.rc.left + BarIconPx() + 14), 4, (REAL)(b.rc.right - b.rc.left - BarIconPx() - 18), (REAL)H - 8), BarFontPt());
             if (b.wins.size() > 1) {                                        // 4.31.0: a group says how many windows it stands for
                 wchar_t nb[8]; swprintf_s(nb, L"%d", (int)b.wins.size());
@@ -20265,6 +21153,16 @@ static void SecCollect(SecMon* s, int W) {
         s->idx.push_back((int)i);
     }
     int x = SecLeftEdge(), right = W - SHOWD_W - CLOCK_W - 8, n = (int)s->idx.size();
+    // 4.39.0: centred icon squares (BarCenter), like the primary bar's Windows 11 layout; the stretched
+    // strip comes back whenever the squares would not fit.
+    if (g_barCenter && n > 0) {
+        int gw = n * (PIN_W + 2) - 2;
+        if (gw <= right - x) {
+            int gx = x + (right - x - gw) / 2;
+            for (int k = 0; k < n; ++k) { RECT r = { gx, BarPadV(), gx + PIN_W, TASKBAR_H - BarPadV() }; s->brc.push_back(r); gx += PIN_W + 2; }
+            return;
+        }
+    }
     int bw = n ? (right - x) / n - 2 : 0;
     if (bw > 180) bw = 180;
     if (bw < 40) bw = 40;
@@ -20314,6 +21212,12 @@ static void SecRender(SecMon* s) {
     AccentSwap accSwap(s->mon);                                    // 4.31.0: this display may wear its own accent
     BarHSwap bhSwap(MonBarHeight(s->mon));                         // 4.32.0: and its bar may have its own size
     BarCols c = ColsForScheme(MonBarScheme(s->mon), g_barCustom);  // 4.32.0: and its own colour scheme
+    bool luna = BarSkinGradient() && MonBarScheme(s->mon) == 0;    // 4.39.0 / 4.42.0: the gradient skins, unless this display picked its own scheme
+    const BarSkinCols* sk = luna ? SkinCols(g_barSkin) : nullptr;
+    if (sk) {
+        c.text = sk->text; c.hover = sk->hover; c.control = sk->hover;
+        c.muted = Mix(sk->text, sk->bottom, 45); c.dark = sk->bottom; c.border = sk->edge;
+    }
     int a = MonBarOpacity(s->mon) * 255 / 100; if (a < 26) a = 26; if (a > 255) a = 255;   // 4.32.0: and its own opacity
     int ha = imax(a, 200);
     BYTE A = (BYTE)a, HA = (BYTE)ha, BA = (BYTE)imax(a, 160);
@@ -20324,6 +21228,7 @@ static void SecRender(SecMon* s) {
         g.Clear(Color(0, 0, 0, 0));
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
         FillRectC(g, c.bg, 0, 0, W, H, A);
+        if (sk) PaintLunaBar(g, W, H, g_barSkin);                  // 4.39.0: the Luna gradient over the scheme fill
         FillRectC(g, c.border, 0, g_barTop ? H - 1 : 0, W, 1, BA);
         for (int i = 0; i < g_vdCount && g_vdCount > 1; ++i) {
             RECT vr = SecVdCell(i); bool cur = i == g_vdCur, hot = i == s->hotVd;
@@ -20336,18 +21241,22 @@ static void SecRender(SecMon* s) {
         if (s->hotShowD) FillRectC(g, c.hover, W - SHOWD_W, 0, SHOWD_W, H, HA);
         FillRectC(g, c.border, W - SHOWD_W, 0, 1, H, BA);
         if (s->hotClock) FillRectC(g, c.hover, W - SHOWD_W - CLOCK_W, 2, CLOCK_W, H - 4, HA);
+        auto secFill = [&](COLORREF col, int x, int y, int w, int h, BYTE al) {   // 4.39.0: Windows 11 pills on this display too
+            if (g_barSkin == 4) FillRectRound(g, col, x, y, w, h, al); else FillRectC(g, col, x, y, w, h, al);
+        };
         for (size_t k = 0; k < s->idx.size(); ++k) {
             Btn& b = g_btns[s->idx[k]]; const RECT& r = s->brc[k];
             bool active = b.hwnd == fg, hot = (int)k == s->hotBtn;
             int bw = r.right - r.left, bh = r.bottom - r.top;
-            if (active) FillRectC(g, c.hover, r.left, r.top, bw, bh, HA);
-            else if (IsFlashing(b.hwnd)) FillRectC(g, C_ACCENT, r.left, r.top, bw, bh, 150);
-            else if (hot) FillRectC(g, c.control, r.left, r.top, bw, bh, HA);
-            else FillRectC(g, c.dark, r.left, r.top, bw, bh, HA);
+            if (active) secFill(c.hover, r.left, r.top, bw, bh, HA);
+            else if (IsFlashing(b.hwnd)) secFill(C_ACCENT, r.left, r.top, bw, bh, 150);
+            else if (hot) secFill(c.control, r.left, r.top, bw, bh, HA);
+            else secFill(c.dark, r.left, r.top, bw, bh, HA);
         }
         for (size_t k = 0; k < s->idx.size(); ++k) {
             Btn& b = g_btns[s->idx[k]]; const RECT& r = s->brc[k];
-            if (b.icon) DrawIconG(g, b.icon, r.left + 8, (TASKBAR_H - BarIconPx()) / 2 - 1, BarIconPx());
+            if (b.icon) DrawIconG(g, b.icon, g_barCenter ? r.left + ((r.right - r.left) - BarIconPx()) / 2 : r.left + 8, (TASKBAR_H - BarIconPx()) / 2 - 1, BarIconPx());
+            if (g_barCenter) continue;                             // 4.39.0: centred squares are icons only, like the primary bar's
             wchar_t t[256] = {}; GetWindowTextW(b.hwnd, t, 256);
             DrawTextC(g, t, c.text, RectF((REAL)(r.left + BarIconPx() + 14), 4, (REAL)(r.right - r.left - BarIconPx() - 18), (REAL)H - 8), BarFontPt());
             bool active = b.hwnd == fg; int bw = r.right - r.left, iw = active ? bw : 16;
@@ -20786,6 +21695,26 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         for (UINT i = 0; i < n; ++i) { wchar_t p[MAX_PATH]; if (DragQueryFileW(dr, i, p, MAX_PATH)) PinPath(p); }
         DragFinish(dr); return 0; }
     case WM_APP_BARPAINT: g_barPaintQueued = false; BarRender(h); return 0;
+    case WM_APP_NTP: {                                             // 4.40.0: the time check came back
+        NtpPkg* p = (NtpPkg*)l;
+        if (!p) return 0;
+        g_ntpBusy = false;
+        if (p->ok) {
+            g_ntpOffsetMs = p->offsetMs; g_ntpRttMs = p->rttMs;
+            g_ntpOkTick = GetTickCount64(); g_ntpFailTick = 0; g_ntpErr.clear();
+            g_ntpLastCheck = (DWORD)(NtpNowSec() - 2208988800.0);
+            RegSetDword(L"NtpOffsetMs", (DWORD)(int)p->offsetMs);
+            RegSetDword(L"NtpLastCheck", g_ntpLastCheck);
+            NotifAdd(L"StarDesktop", L"The clock was checked",
+                     NtpDriftText(p->offsetMs) + L"  (" + g_ntpHost + L", " + std::to_wstring((int)(p->rttMs + 0.5)) + L" ms round trip)",
+                     nullptr, NIIF_INFO, nullptr);
+        } else {
+            g_ntpFailTick = GetTickCount64(); g_ntpOkTick = 0; g_ntpErr = p->err;
+            NotifAdd(L"StarDesktop", L"The clock could not be checked", p->err, nullptr, NIIF_WARNING, nullptr);
+        }
+        delete p;
+        InvalidateRect(h, nullptr, FALSE);
+        return 0; }
     case WM_PAINT: { PAINTSTRUCT ps; BeginPaint(h, &ps); EndPaint(h, &ps); BarRender(h); return 0; }       // a layered window is presented by BarRender (UpdateLayeredWindow)
     case WM_ERASEBKGND: return 1;
     case WM_SETCURSOR:
@@ -20816,7 +21745,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 return 0;
             }
         }
-        int hs = x < START_W, hd = x >= r.right - SHOWD_W, hb = -1, hc = 0;
+        int hs = x >= g_startRect.left && x < g_startRect.right, hd = x >= r.right - SHOWD_W, hb = -1, hc = 0;
         for (size_t i = 0; i < g_btns.size(); ++i) if (x >= g_btns[i].rc.left && x < g_btns[i].rc.right) hb = (int)i;
         if (hb < 0 && !g_btnOver.empty() && x >= g_chevRect.left && x < g_chevRect.right) hc = 1;   // 4.31.0: the chevron
         int hr = hd ? 0 : RightHit(x, y, r.right);
@@ -20884,7 +21813,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         for (size_t i = 0; i < g_btns.size(); ++i) if (x >= g_btns[i].rc.left && x < g_btns[i].rc.right) g_suppressWin = g_btns[i].hwnd;
         HideThumb();
-        if (x < START_W) { ToggleMenu(); return 0; }
+        if (x >= g_startRect.left && x < g_startRect.right) { ToggleMenu(); return 0; }
         HideMenu();
         if (x >= r.right - SHOWD_W) { ToggleDesktop(); return 0; }
         if (!g_btnOver.empty() && x >= g_chevRect.left && x < g_chevRect.right) { ShowOverflowMenu(h); return 0; }   // 4.31.0: the buttons that did not fit
@@ -21274,6 +22203,212 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
             SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
             EndPaint(h, &ps); return 0;
         }
+        if (g_xp && !g_launch && !showRes) {                                   // 4.42.0: the Windows XP two-column start menu
+            int W = r.right, H = r.bottom;
+            int nJump = (int)g_jumps.size();
+            if (g_jumpTop > imax(0, nJump - XpVisJumps())) g_jumpTop = imax(0, nJump - XpVisJumps());
+            const COLORREF XP_HDR_TOP = RGB(0x2E, 0x5C, 0xB8), XP_HDR_BOT = RGB(0x1B, 0x39, 0x8F);
+            const COLORREF XP_L_TOP = RGB(0xF0, 0xF6, 0xFD), XP_L_BOT = RGB(0xC9, 0xDA, 0xF2);
+            const COLORREF XP_R_TOP = RGB(0xD6, 0xE4, 0xF7), XP_R_BOT = RGB(0xAE, 0xC6, 0xE8);
+            const COLORREF XP_HOT = RGB(0x2F, 0x63, 0xC8), XP_LINE = RGB(0x8F, 0xAC, 0xDC);
+            const COLORREF XP_INK = RGB(0x10, 0x18, 0x30);
+            {   // pass 1: the Luna blue header, the two columns, hover rows, the green pill, the footer
+                Graphics g(mem);
+                g.SetSmoothingMode(SmoothingModeAntiAlias);
+                LinearGradientBrush hd(Point(0, 0), Point(0, MenuHdrH()), ToColor(XP_HDR_TOP), ToColor(XP_HDR_BOT));
+                g.FillRectangle(&hd, 0, 0, W, MenuHdrH());
+                { RECT u = XpUserRect(); if (8200 == g_hotMenu) { SolidBrush hb(ToColor(Mix(XP_HDR_TOP, RGB(255, 255, 255), 35))); g.FillRectangle(&hb, u.left - 3, u.top - 3, u.right - u.left + 6, u.bottom - u.top + 6); } }
+                FillRectC(g, XP_HDR_BOT, 0, MenuHdrH() - 1, W, 1);
+                LinearGradientBrush lc(Point(0, ColTop()), Point(0, ColTop() + XpBodyH()), ToColor(XP_L_TOP), ToColor(XP_L_BOT));
+                g.FillRectangle(&lc, 0, ColTop(), XpSplit(), XpBodyH());
+                LinearGradientBrush rc(Point(0, ColTop()), Point(0, ColTop() + XpBodyH()), ToColor(XP_R_TOP), ToColor(XP_R_BOT));
+                g.FillRectangle(&rc, XpSplit(), ColTop(), W - XpSplit(), XpBodyH());
+                FillRectC(g, XP_LINE, XpSplit(), ColTop(), 1, XpBodyH());
+                auto hotRow = [&](RECT q, bool hot, bool sel) {
+                    if (sel) { FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top); Pen p(ToColor(RGB(255, 255, 255), 130), 1.f); g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); }
+                    else if (hot) FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 160);
+                };
+                if (g_win7AllProg) {
+                    int vis = XpVisIdle();
+                    for (int v = 0; v < vis; ++v) {
+                        int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                        RECT q = XpIdleRect(v);
+                        if (g_idleRows[vr].kind == IR_HEADER) { Pen p(ToColor(XP_LINE), 1.f); g.DrawLine(&p, (REAL)q.left + 4, (REAL)q.top, (REAL)q.right - 4, (REAL)q.top); }
+                        else hotRow(q, 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel);
+                    }
+                } else {
+                    for (int i = 0; i < XpPinnedVis(); ++i) hotRow(XpProgRect(i), 8000 + i == g_hotMenu, false);
+                    FillRectC(g, XP_LINE, 6, ColTop() + XpPinnedVis() * MenuRowH() + MenuRowH() / 2, XpSplit() - 14, 1);   // the separator XP drew under the pinned programs
+                    for (int i = 0; i < imin(XpRecentCount(), 5); ++i) {
+                        int vr = g_idleRecFirst + i;
+                        if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) hotRow(XpRecentRect(i), 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel);
+                    }
+                    { RECT q = XpAllProgRect();                                        // the green All Programs pill
+                      bool hot = 8100 == g_hotMenu;
+                      RECT pill = { q.left + 4, q.top + 2, q.right - 4, q.bottom - 2 };
+                      LinearGradientBrush pg(Point(0, pill.top), Point(0, pill.bottom), ToColor(hot ? Lighten(RGB(0x9B, 0xD1, 0x76)) : RGB(0x9B, 0xD1, 0x76)), ToColor(hot ? Lighten(RGB(0x54, 0x96, 0x3C)) : RGB(0x54, 0x96, 0x3C)));
+                      g.FillRectangle(&pg, pill.left, pill.top, pill.right - pill.left, pill.bottom - pill.top);
+                      Pen rim(ToColor(RGB(0x2E, 0x5C, 0x24)), 1.f);
+                      g.DrawRectangle(&rim, pill.left, pill.top, pill.right - pill.left - 1, pill.bottom - pill.top - 1); }
+                }
+                for (int i = 0; i < nJump; ++i) if (7500 + i == g_hotMenu) { RECT q = XpJumpRect(i); if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + XpBodyH() + 2) FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 160); }
+                LinearGradientBrush ft(Point(0, H - MenuFootH()), Point(0, H), ToColor(XP_L_BOT), ToColor(XP_R_BOT));
+                g.FillRectangle(&ft, 0, H - MenuFootH(), W, MenuFootH());
+                FillRectC(g, XP_LINE, 0, H - MenuFootH(), W, 1);
+                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }
+                for (int i = 0; i < 2; ++i) {                                          // Log Off / Turn Off, the XP way
+                    RECT q = XpPowerRect(i);
+                    bool hot = (i == 0 ? 2001 : 2003) == g_hotMenu;
+                    FillRectC(g, hot ? (i == 0 ? RGB(0xF7, 0xC4, 0x74) : RGB(0xF0, 0xA0, 0x90)) : RGB(0xE9, 0xF1, 0xFB), q.left, q.top, q.right - q.left, q.bottom - q.top);
+                    Pen pe(ToColor(hot ? (i == 0 ? RGB(0xB0, 0x74, 0x18) : RGB(0x9E, 0x3A, 0x28)) : XP_LINE), 1.f);
+                    g.DrawRectangle(&pe, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1);
+                }
+            }
+            // pass 2: icons (GDI)
+            {
+                if (g_win7AllProg) {
+                    int vis = XpVisIdle();
+                    for (int v = 0; v < vis; ++v) {
+                        int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                        if (g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                            RECT q = XpIdleRect(v);
+                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[g_idleRows[vr].appIdx].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                        }
+                    }
+                } else {
+                    for (int i = 0; i < XpPinnedVis(); ++i) if (g_apps[i].icon) { RECT q = XpProgRect(i); DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[i].icon, 24, 24, 0, nullptr, DI_NORMAL); }
+                    for (int i = 0; i < imin(XpRecentCount(), 5); ++i) {
+                        int vr = g_idleRecFirst + i;
+                        if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                            RECT q = XpRecentRect(i);
+                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[g_idleRows[vr].appIdx].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                        }
+                    }
+                }
+                for (int i = 0; i < nJump; ++i) {
+                    RECT q = XpJumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + XpBodyH()) continue;
+                    if (g_jumps[i].icon) DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                }
+                { RECT u = XpUserRect(); DrawUserGlyph(mem, u, RGB(0xC9, 0xDA, 0xF2), RGB(0xEA, 0xF1, 0xFB), XP_HDR_BOT); }
+                { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? XP_HDR_BOT : RGB(0x40, 0x50, 0x70), XP_L_BOT); }
+                { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, 7001 == g_hotMenu ? XP_HDR_BOT : RGB(0x40, 0x50, 0x70), 2); }
+                { RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? XP_HDR_BOT : RGB(0x40, 0x50, 0x70)); }
+            }
+            {   // pass 3: text
+                Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+                wchar_t user[128] = L""; DWORD un = 128; GetUserNameW(user, &un);
+                DrawTextC(g, user, RGB(255, 255, 255), RectF((REAL)(XpUserRect().right + 12), 8.f, (REAL)(W - XpUserRect().right - 24), (REAL)MenuHdrH()), 13.f, true);
+                auto rowText = [&](const std::wstring& s, RECT q, bool hot, bool sel) {
+                    DrawTextC(g, s, (hot || sel) ? RGB(255, 255, 255) : XP_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f);
+                };
+                if (g_win7AllProg) {
+                    int vis = XpVisIdle();
+                    for (int v = 0; v < vis; ++v) {
+                        int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                        const IdleRow& row = g_idleRows[vr];
+                        RECT q = XpIdleRect(v);
+                        if (row.kind == IR_HEADER) DrawTextC(g, row.label, RGB(0x40, 0x58, 0x98), RectF((REAL)q.left + 10, (REAL)q.top, (REAL)(q.right - q.left) - 16, (REAL)MenuRowH()), 9.f, true);
+                        else rowText(g_apps[row.appIdx].label, q, 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel);
+                    }
+                } else {
+                    for (int i = 0; i < XpPinnedVis(); ++i) { RECT q = XpProgRect(i); rowText(g_apps[i].label, q, 8000 + i == g_hotMenu, false); }
+                    for (int i = 0; i < imin(XpRecentCount(), 5); ++i) {
+                        int vr = g_idleRecFirst + i;
+                        if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) { RECT q = XpRecentRect(i); rowText(g_apps[g_idleRows[vr].appIdx].label, q, 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel); }
+                    }
+                    { RECT q = XpAllProgRect();
+                      DrawTextC(g, L"All Programs", RGB(255, 255, 255), RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f, true);
+                      DrawTextC(g, L"\uE76B", RGB(255, 255, 255), RectF((REAL)(q.right - 22), (REAL)q.top, 18, (REAL)MenuRowH()), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets"); }
+                }
+                for (int i = 0; i < nJump; ++i) {
+                    RECT q = XpJumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + XpBodyH()) continue;
+                    DrawTextC(g, g_jumps[i].label, 7500 + i == g_hotMenu ? RGB(255, 255, 255) : XP_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f);
+                }
+                const wchar_t* xpBtn[2] = { L"Log Off", L"Turn Off" };
+                for (int i = 0; i < 2; ++i) { RECT q = XpPowerRect(i); DrawTextC(g, xpBtn[i], XP_INK, RectF((REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top)), 10, false, StringAlignmentCenter); }
+                DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, XP_LINE);
+            }
+            { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUXP_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUXP_SHOT=<file.png>: a picture for eyeballing
+                Bitmap* shot = Bitmap::FromHBITMAP(bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
+            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+            EndPaint(h, &ps); return 0;
+        }
+        if (g_vista && !g_launch && !showRes) {                                // 4.42.0: the Windows Vista dark-glass panel
+            int W = r.right, H = r.bottom;
+            int nJump = (int)g_jumps.size();
+            if (g_jumpTop > imax(0, nJump - VistaVisJumps())) g_jumpTop = imax(0, nJump - VistaVisJumps());
+            const COLORREF V_BG = RGB(0x20, 0x24, 0x2B), V_HOT = RGB(0x3D, 0x45, 0x52), V_TXT = RGB(0xF0, 0xF3, 0xF7);
+            const COLORREF V_MUT = RGB(0x9A, 0xA4, 0xB2), V_EDGE = RGB(0x58, 0x60, 0x6C), V_FOOT = RGB(0x14, 0x17, 0x1D);
+            {   // pass 1: the dark glass, the list, the links column, the bottom search field, the footer
+                Graphics g(mem);
+                g.SetSmoothingMode(SmoothingModeAntiAlias);
+                FillRectC(g, V_BG, 0, 0, W, H);
+                AeroSheen(g, 0, 0, W, H, V_BG, 55, true);                      // the sheen Vista's glass wore
+                FillRectC(g, V_EDGE, 0, 0, W, 1); FillRectC(g, V_EDGE, 0, H - 1, W, 1);
+                FillRectC(g, V_EDGE, VistaSplit(), ColTop(), 1, VistaBodyH());
+                { RECT u = VistaUserRect(); if (8200 == g_hotMenu) FillRectC(g, V_HOT, u.left - 4, u.top - 4, u.right - u.left + 8, u.bottom - u.top + 8); }
+                int vis = VistaVisIdle();
+                for (int v = 0; v < vis; ++v) {
+                    int vr = VistaFrom() + v; if (vr < 0 || vr >= (int)g_idleRows.size()) break;
+                    RECT q = VistaIdleRect(v);
+                    if (g_idleRows[vr].kind == IR_HEADER) { Pen p(ToColor(V_EDGE), 1.f); g.DrawLine(&p, (REAL)q.left + 4, (REAL)q.top, (REAL)q.right - 4, (REAL)q.top); }
+                    else if (5000 + vr == g_idleSel) { FillRectC(g, RGB(0x4A, 0x74, 0xB8), q.left, q.top, q.right - q.left, q.bottom - q.top); Pen p(ToColor(RGB(255, 255, 255), 130), 1.f); g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); }
+                    else if (5000 + vr == g_hotMenu) FillRectC(g, V_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top);
+                }
+                for (int i = 0; i < nJump; ++i) if (7500 + i == g_hotMenu) { RECT q = VistaJumpRect(i); if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + VistaBodyH() + 2) FillRectC(g, V_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top); }
+                FillRectC(g, RGB(0x16, 0x19, 0x1F), fr.left - 2, fr.top - 2, fr.right - fr.left + 4, fr.bottom - fr.top + 4);   // the sunken field Vista sat at the foot of the menu
+                FillRectC(g, RGB(0xF5, 0xF6, 0xF8), fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top);
+                { Pen p(ToColor(RGB(0x6A, 0x74, 0x82)), 1.f); g.DrawRectangle(&p, (INT)fr.left, (INT)fr.top, (INT)(fr.right - fr.left - 1), (INT)(fr.bottom - fr.top - 1)); }
+                { Pen p(ToColor(RGB(0x9A, 0xA4, 0xB2)), 2.f); int cx = fr.left + 18, cy = (fr.top + fr.bottom) / 2 - 1;
+                  g.DrawEllipse(&p, cx - 6, cy - 6, 11, 11); g.DrawLine(&p, cx + 3, cy + 4, cx + 8, cy + 9); }
+                FillRectC(g, V_FOOT, 0, H - MenuFootH(), W, MenuFootH());
+                FillRectC(g, V_EDGE, 0, H - MenuFootH(), W, 1);
+                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, V_HOT, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }
+                for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); FillRectC(g, 2000 + i == g_hotMenu ? RGB(0x8A, 0x2A, 0x22) : RGB(0x2A, 0x30, 0x3A), q.left, q.top, q.right - q.left, q.bottom - q.top); }
+            }
+            // pass 2: icons (GDI)
+            {
+                int vis = VistaVisIdle();
+                for (int v = 0; v < vis; ++v) {
+                    int vr = VistaFrom() + v; if (vr < 0 || vr >= (int)g_idleRows.size()) break;
+                    if (g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                        RECT q = VistaIdleRect(v);
+                        DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[g_idleRows[vr].appIdx].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                    }
+                }
+                for (int i = 0; i < nJump; ++i) {
+                    RECT q = VistaJumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + VistaBodyH()) continue;
+                    if (g_jumps[i].icon) DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                }
+                { RECT u = VistaUserRect(); DrawUserGlyph(mem, u, V_MUT, V_HOT, V_EDGE); }
+                { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? V_TXT : V_MUT, V_FOOT); }
+                { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, V_MUT, 0); }
+                { RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? V_TXT : V_MUT); }
+            }
+            {   // pass 3: text
+                Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+                int vis = VistaVisIdle();
+                for (int v = 0; v < vis; ++v) {
+                    int vr = VistaFrom() + v; if (vr < 0 || vr >= (int)g_idleRows.size()) break;
+                    const IdleRow& row = g_idleRows[vr];
+                    RECT q = VistaIdleRect(v);
+                    if (row.kind == IR_HEADER) DrawTextC(g, row.label, V_MUT, RectF((REAL)q.left + 10, (REAL)q.top, (REAL)(q.right - q.left) - 16, (REAL)MenuRowH()), 9.f, true);
+                    else DrawTextC(g, g_apps[row.appIdx].label, (5000 + vr == g_idleSel || 5000 + vr == g_hotMenu) ? RGB(255, 255, 255) : V_TXT, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f);
+                }
+                for (int i = 0; i < nJump; ++i) {
+                    RECT q = VistaJumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + VistaBodyH()) continue;
+                    DrawTextC(g, g_jumps[i].label, V_TXT, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f);
+                }
+                for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); DrawTextC(g, g_power[i].label, V_TXT, RectF((REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top)), 9.5f, false, StringAlignmentCenter); }
+                DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, V_MUT);
+            }
+            { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUVISTA_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUVISTA_SHOT=<file.png>
+                Bitmap* shot = Bitmap::FromHBITMAP(bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
+            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+            EndPaint(h, &ps); return 0;
+        }
         if (g_metro && !g_launch && !showRes) {                                // 4.16.0 Metro start-menu paint: tile grid on a teal bokeh background
             {   // pass 1: dark teal background + bokeh + tile backgrounds + header / footer
                 Graphics g(mem);
@@ -21495,6 +22630,18 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int maxTop = imax(0, (int)g_jumps.size() - Win7VisJumps());
                 g_jumpTop = imax(0, imin(maxTop, g_jumpTop - d));
             }
+        } else if (g_xp && !g_launch) {              // 4.42.0: the expanded list, or the links column over the Recent strip
+            if (g_win7AllProg) {
+                int maxTop = imax(0, (int)g_idleRows.size() - XpVisIdle());
+                g_idleTop = imax(0, imin(maxTop, g_idleTop - d * 3));
+            } else {
+                int maxTop = imax(0, (int)g_jumps.size() - XpVisJumps());
+                g_jumpTop = imax(0, imin(maxTop, g_jumpTop - d));
+            }
+        } else if (g_vista && !g_launch) {           // 4.42.0: the program list (the Recent strip until the expander is pressed)
+            int rows = g_win7AllProg ? (int)g_idleRows.size() : XpRecentCount();
+            int maxTop = imax(0, rows - VistaVisIdle());
+            g_idleTop = imax(0, imin(maxTop, g_idleTop - d * 3));
         } else {
             int maxTop = imax(0, (int)g_idleRows.size() - VisRows());
             g_idleTop = imax(0, imin(maxTop, g_idleTop - d * 3));
@@ -21894,6 +23041,11 @@ static bool STRenderBar(HWND hbar) {
     __try { BarRender(hbar); return true; }
     __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+static COLORREF STBarPixel(int x, int y) {      // read straight out of the taskbar's top-down 32bpp DIB (BarRender's own surface)
+    if (!g_barBits || x < 0 || y < 0 || x >= g_barDibW || y >= g_barDibH) return 0;
+    DWORD v = ((DWORD*)g_barBits)[(size_t)y * g_barDibW + x];
+    return RGB((v >> 16) & 0xFF, (v >> 8) & 0xFF, v & 0xFF);
+}
 static bool STRenderMenu(HWND hwin) {
     __try { MenuProcImpl(hwin, WM_PAINT, 0, 0); return true; }
     __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
@@ -22060,6 +23212,21 @@ static void RunSelfTestRender() {
         g_win7 = false; g_win7AllProg = false; g_menuAero = false;
     }
     STInfo(L"render passes (with win7)", std::to_wstring(pass) + L" ok, " + std::to_wstring(fail) + L" failed");
+    // 4.42.0: the XP and Vista menus paint for real, each in both left-column states
+    for (int xp = 0; xp <= 1; ++xp) {
+        g_xp = true; g_win7AllProg = (xp != 0); g_launch = false; g_query.clear();
+        bool okx = STRenderMenu(hwin);
+        STCheck(okx, std::wstring(L"render pass: the XP start menu ") + (xp ? L"(All Programs expanded)" : L"(pinned + Recent)"), okx ? L"" : L"crashed");
+        if (okx) ++pass; else ++fail;
+        g_xp = false; g_win7AllProg = false;
+    }
+    for (int vp = 0; vp <= 1; ++vp) {
+        g_vista = true; g_win7AllProg = (vp != 0); g_launch = false; g_query.clear();
+        bool okv = STRenderMenu(hwin);
+        STCheck(okv, std::wstring(L"render pass: the Vista start menu ") + (vp ? L"(full list)" : L"(Recent strip)"), okv ? L"" : L"crashed");
+        if (okv) ++pass; else ++fail;
+        g_vista = false; g_win7AllProg = false;
+    }
     // 4.20.0: the sticky-notes applet card paints for real, with a note in the list
     {
         size_t before = g_notes.size();
@@ -22530,12 +23697,77 @@ static void RunSelfTestRender() {
         STCheck(ok, L"render pass: the widget panel with the media and weather cards", ok ? L"" : L"crashed");
         if (ok) ++pass; else ++fail;
     }
+    // 4.39.0: the Luna skins paint the real gradient and the green orb, and the centred Windows 11 layout
+    // moves the buttons to the middle of the bar. The pixels come straight out of the bar's DIB.
+    {
+        int sk = g_barSkin, vd = g_vdCount, bh = g_barH;
+        bool ctr = g_barCenter, aero = g_barAero;
+        std::vector<Btn> svBtns = g_btns;
+        g_barAero = false; g_vdCount = 1; g_barH = 56;
+        g_btns.clear();
+        for (int i = 0; i < 2; ++i) { Btn b = {}; b.pin = -1; b.title = L"Window"; g_btns.push_back(b); }
+        MoveWindow(hbar, 0, 0, 1280, 56, FALSE);
+        g_barSkin = 1; g_barCenter = false;
+        bool ok = STRenderBar(hbar);
+        COLORREF top = STBarPixel(640, 1), foot = STBarPixel(640, 53), edge = STBarPixel(640, 55), orb = STBarPixel(20, 40);
+        ok = ok && Luma(top) > Luma(foot)                                        // the gradient runs light to dark downwards
+              && GetBValue(top) > GetRValue(top)                                 // and it is blue
+              && GetGValue(orb) > GetRValue(orb) && GetGValue(orb) > GetBValue(orb)   // the Start orb is green
+              && Luma(edge) < 0x60;                                              // with the darker foot line under it
+        STCheck(ok, L"render pass: the Luna blue taskbar (gradient + green orb)", ok ? L"" : L"wrong pixels");
+        if (ok) ++pass; else ++fail;
+        {   wchar_t shotp[MAX_PATH] = {};                  // ST_BAR_SHOT=<file.png>: keep a picture for eyeballing
+            if (GetEnvironmentVariableW(L"ST_BAR_SHOT", shotp, MAX_PATH)) {
+                Bitmap barBmp(g_barDibW, g_barDibH, g_barDibW * 4, PixelFormat32bppPARGB, (BYTE*)g_barBits);
+                SavePng(&barBmp, shotp);
+            } }
+        g_barSkin = 4; g_barCenter = true;
+        ok = STRenderBar(hbar);
+        bool moved = !g_btns.empty() && g_btns[0].rc.left > START_W && g_startRect.left > 0;   // the group left the left edge
+        ok = ok && moved;
+        STCheck(ok, L"render pass: the centred Windows 11 taskbar (start tile in the middle)", ok ? L"" : L"not centred");
+        if (ok) ++pass; else ++fail;
+        {   wchar_t shotp[MAX_PATH] = {};                  // ST_BAR11_SHOT=<file.png>: the same for the centred look
+            if (GetEnvironmentVariableW(L"ST_BAR11_SHOT", shotp, MAX_PATH)) {
+                Bitmap barBmp(g_barDibW, g_barDibH, g_barDibW * 4, PixelFormat32bppPARGB, (BYTE*)g_barBits);
+                SavePng(&barBmp, shotp);
+            } }
+        g_barSkin = sk; g_barCenter = ctr; g_barAero = aero; g_vdCount = vd; g_barH = bh;
+        g_btns = svBtns; g_startRect = {};
+    }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
     g_metro = true; BuildWallCache(1920, 1080);    STCheck(g_wallCache && g_wallCache->GetWidth() == 1920 && g_wallCache->GetHeight() == 1080,
             L"the Metro desktop wallpaper is built (teal gradient + bokeh)", L"");
     g_metro = false; FreeWallCache();
     if (hbar) DestroyWindow(hbar);
     if (hwin) DestroyWindow(hwin);
+    // 4.38.0: the background paints a solid colour, and the gradient paints towards both ends
+    {
+        int sk = g_wallKind, sd = g_wallGradDir; COLORREF sc = g_wallColor, sa = g_wallGradA, sb = g_wallGradB;
+        bool okp = true;
+        g_wallKind = 1; g_wallColor = RGB(0x11, 0x22, 0x33);
+        Bitmap* b1 = MakeWallBitmap(64, 48);
+        if (b1) {
+            Color c;
+            b1->GetPixel(5, 5, &c);
+            okp = okp && c.GetR() == 0x11 && c.GetG() == 0x22 && c.GetB() == 0x33;
+            delete b1;
+        } else okp = false;
+        g_wallKind = 2; g_wallGradA = RGB(0, 0, 0); g_wallGradB = RGB(255, 255, 255); g_wallGradDir = 0;
+        Bitmap* b2 = MakeWallBitmap(64, 48);
+        if (b2) {
+            Color t, u;
+            b2->GetPixel(32, 0, &t);
+            b2->GetPixel(32, 47, &u);
+            okp = okp && t.GetR() <= 24 && u.GetR() >= 230;
+            delete b2;
+        } else okp = false;
+        g_wallKind = sk; g_wallGradDir = sd; g_wallColor = sc; g_wallGradA = sa; g_wallGradB = sb;
+        FreeWallCache();
+        STCheck(okp, L"render pass: the background paints a solid colour and a gradient", okp ? L"" : L"wrong pixels");
+        if (okp) ++pass; else ++fail;
+    }
+    STInfo(L"render passes (all)", std::to_wstring(pass) + L" ok, " + std::to_wstring(fail) + L" failed");
     UnregisterClassW(L"StarDesktopSelfTestProbe", g_inst);
     GdiplusShutdown(tok);
 }
@@ -22694,18 +23926,24 @@ static int RunSelfTest() {
     STAdd(L"");
     STAdd(L"Layout switch in place (4.21.0)");
     {
-        bool s7 = g_win7, sm = g_metro; int sw = g_menuUserW;
+        bool s7 = g_win7, sm = g_metro, sxp = g_xp, sv = g_vista; int sw = g_menuUserW;
         g_menuUserW = 0; g_launch = false;
         auto btn = [](RECT f) { return MenuHit(f.left + (f.right - f.left) / 2, f.top + (f.bottom - f.top) / 2); };
-        g_metro = false; g_win7 = false; int wClassic = MenuWidth(), hClassic = btn(FootIconRect(1));
+        g_metro = false; g_win7 = false; g_xp = false; g_vista = false;
+        int wClassic = MenuWidth(), hClassic = btn(FootIconRect(1));
         g_metro = true;                  int wMetro   = MenuWidth(), hMetro   = btn(FootIconRect(1));
         g_metro = false; g_win7 = true;  int wWin7    = MenuWidth(), hWin7    = btn(FootIconRect(1));
-        g_win7 = s7; g_metro = sm; g_menuUserW = sw;
-        STCheck(hClassic == 7001 && hMetro == 7001 && hWin7 == 7001,
-                L"the layout button resolves in all three layouts, so the menu never has to be reopened",
-                std::to_wstring(hClassic) + L", " + std::to_wstring(hMetro) + L", " + std::to_wstring(hWin7));
-        STCheck(wClassic != wMetro && wWin7 > 0, L"each layout has its own width, so the open menu re-lays itself",
-                std::to_wstring(wClassic) + L" / " + std::to_wstring(wMetro) + L" / " + std::to_wstring(wWin7));
+        g_win7 = false; g_xp = true;     int wXp      = MenuWidth(), hXp      = btn(FootIconRect(1));
+        g_xp = false; g_vista = true;    int wVista   = MenuWidth(), hVista   = btn(FootIconRect(1));
+        g_win7 = s7; g_metro = sm; g_xp = sxp; g_vista = sv; g_menuUserW = sw;
+        STCheck(hClassic == 7001 && hMetro == 7001 && hWin7 == 7001 && hXp == 7001 && hVista == 7001,
+                L"the layout button resolves in every layout, so the menu never has to be reopened",
+                std::to_wstring(hClassic) + L", " + std::to_wstring(hMetro) + L", " + std::to_wstring(hWin7)
+                + L", " + std::to_wstring(hXp) + L", " + std::to_wstring(hVista));
+        STCheck(wClassic != wMetro && wWin7 > 0 && wXp > 0 && wVista > 0 && wXp != wVista,
+                L"each layout has its own width, so the open menu re-lays itself",
+                std::to_wstring(wClassic) + L" / " + std::to_wstring(wMetro) + L" / " + std::to_wstring(wWin7)
+                + L" / " + std::to_wstring(wXp) + L" / " + std::to_wstring(wVista));
     }
 
     // ---- 4.17.0 start-menu resize: the size helpers honour the stored size and clamp it (auto only here)
@@ -24394,6 +25632,37 @@ static int RunSelfTest() {
         LoadWallpaper();
         STCheck(none && own, L"a desktop page wears its own wallpaper, or falls back to the desktop's", L"");
     }
+    // ---- 4.38.0: the background's other kinds - solid colour, gradient, photos from a feed
+    STAdd(L"");
+    STAdd(L"4.38.0 (solid colour, gradient, photos from a feed)");
+    {
+        // the picture links out of a feed: an item's <img src>, an enclosure, a media:content and a Reddit JSON field,
+        // with the HTML entity decoded and two links that are not pictures left out
+        std::wstring rss = L"<item><content><![CDATA[<a href=\"https://i.redd.it/abc.jpg\"><img src=\"https://preview.redd.it/abc.jpg?width=640&amp;crop=smart&amp;s=xyz\" /></a>]]></content>"
+                           L"<link>https://www.reddit.com/r/EarthPorn/comments/xyz/</link></item>"
+                           L"<item><enclosure url=\"https://example.com/pic.png\" type=\"image/png\"/><link>https://example.com/page.html</link></item>"
+                           L"<item><media:content url=\"https://example.com/two.jpg?w=1200&amp;h=800\"/></item>";
+        std::vector<std::wstring> u = FeedImageUrls(rss);
+        bool parsed = u.size() == 3 && u[0] == L"https://i.redd.it/abc.jpg"
+                   && u[1] == L"https://example.com/pic.png" && u[2] == L"https://example.com/two.jpg?w=1200&h=800";
+        std::vector<std::wstring> j = FeedImageUrls(L"{\"url_overridden_by_dest\":\"https://i.redd.it/q.jpg\",\"thumbnail\":\"self\"}");
+        bool json = j.size() == 1 && j[0] == L"https://i.redd.it/q.jpg";
+        STCheck(parsed && json, L"a feed's picture links are picked out (img / enclosure / JSON), entities decoded, other links skipped",
+                std::to_wstring(u.size()) + L" from RSS, " + std::to_wstring(j.size()) + L" from JSON");
+    }
+    {
+        // the background's kind, colour, gradient, direction and feed address survive a round trip through the registry
+        int k0 = g_wallKind, d0 = g_wallGradDir; COLORREF c0 = g_wallColor, a0 = g_wallGradA, b0 = g_wallGradB;
+        std::wstring f0 = g_wallFeed;
+        g_wallKind = 1; g_wallColor = RGB(0x12, 0x34, 0x56); g_wallGradA = RGB(0x10, 0x18, 0x20); g_wallGradB = RGB(0x31, 0x41, 0x5F);
+        g_wallGradDir = 2; g_wallFeed = L"https://example.com/f.rss";
+        WallKindSave();
+        bool written = (int)RegGetDword(L"WallKind", 0) == 1 && RegGetColor(L"WallColor", 0) == RGB(0x12, 0x34, 0x56)
+                    && RegGetColor(L"WallGradA", 0) == RGB(0x10, 0x18, 0x20) && RegGetColor(L"WallGradB", 0) == RGB(0x31, 0x41, 0x5F)
+                    && (int)RegGetDword(L"WallGradDir", 0) == 2 && RegGetStr(L"WallFeed") == L"https://example.com/f.rss";
+        g_wallKind = k0; g_wallColor = c0; g_wallGradA = a0; g_wallGradB = b0; g_wallGradDir = d0; g_wallFeed = f0;
+        STCheck(written, L"a solid colour, a gradient, its direction and the feed's address are saved", L"");
+    }
 
     // ---- 4.35.0: the launchpad's recent searches, the snippet placeholders, a fence's own colour,
     // the weather card's rain bar, a card dropped on a fence and the rules' hours
@@ -24581,7 +25850,7 @@ static int RunSelfTest() {
         int ob = g_barScheme, om = g_themeMode; COLORREF oc = g_barCustom, mc = g_menuCustom; int ou = UIMode(); bool oa = g_barAero;
         ApplyThemePack(0);                                                   // Windows XP - Luna Blue
         bool luna = g_barScheme == 9 && g_barCustom == RGB(0x24,0x5E,0xD6) && g_themeMode == 1;
-        ApplyThemePack(4);                                                   // Windows 11 - Dark
+        ApplyThemePack(5);                                                   // Windows 11 - Dark (4.42.0 moved the packs: 3 is Vista now)
         bool w11 = g_themeMode == 0 && g_barAero;
         g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa; SetUIMode(ou); RefreshTheme();
         STCheck(luna && w11, L"a theme pack applies its bundled scheme, custom colour, light/dark and aero", L"");
@@ -24683,6 +25952,193 @@ static int RunSelfTest() {
         STCheck(folderName && folderNext && textName, L"the desktop's New submenu names its folder and document in turn", f1);
     }
 
+    STAdd(L"");
+    STAdd(L"4.39.0 (Luna gradient bar, green orb, centred taskbar)");
+    {
+        // the skin and the centre flag round-trip through the registry via the real setters
+        int osk = g_barSkin; bool octr = g_barCenter;
+        SetBarSkin(1); SetBarCenter(true);
+        bool on = RegGetDword(L"BarSkin", 9) == 1 && RegGetDword(L"BarCenter", 9) == 1;
+        SetBarSkin(0); SetBarCenter(false);
+        bool off = RegGetDword(L"BarSkin", 9) == 0 && RegGetDword(L"BarCenter", 9) == 0;
+        SetBarSkin(osk); SetBarCenter(octr);                  // the user's own choice goes back (memory and registry)
+        STCheck(on && off, L"the taskbar skin and the centre flag round-trip through the registry", L"");
+        STCheck(SkinCount() == 5 && wcscmp(SkinName(0), L"None (the colour scheme)") == 0 && wcscmp(SkinName(1), L"Windows XP - Luna Blue") == 0
+                && wcscmp(SkinName(2), L"Windows XP - Luna Silver") == 0 && wcscmp(SkinName(3), L"Windows XP - Luna Olive") == 0
+                && wcscmp(SkinName(4), L"Windows 11") == 0 && wcscmp(SkinName(5), L"Windows Vista") == 0,
+                L"the skin table names None and the five skins", L"");
+    }
+    {
+        // the packs now carry the faithful geometry: Luna wears the gradient skin, Windows 11 centres the buttons
+        int ob = g_barScheme, om = g_themeMode, osk = g_barSkin; COLORREF oc = g_barCustom, mc = g_menuCustom;
+        int ou = UIMode(); bool oa = g_barAero, octr = g_barCenter;
+        ApplyThemePack(0);                                                   // Windows XP - Luna Blue
+        bool luna = g_barSkin == 1 && !g_barCenter;
+        ApplyThemePack(4);                                                   // Windows 11 - Light (4.42.0: 3 is the Vista pack now)
+        bool w11 = g_barSkin == 4 && g_barCenter;
+        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa;
+        g_barSkin = osk; g_barCenter = octr; SetUIMode(ou); RefreshTheme();
+        RegSetDword(L"BarSkin", (DWORD)osk); RegSetDword(L"BarCenter", octr ? 1 : 0);
+        STCheck(luna && w11, L"the packs apply the faithful look: Luna the gradient, Windows 11 the centred bar", L"");
+    }
+    {
+        // the centred layout: the start tile joins the buttons in the middle, or the bar falls back to the left
+        std::vector<Btn> svBtns = g_btns; std::vector<Pin> svPins = g_pins;
+        int vd = g_vdCount, vo = g_vdOrigin; bool octr = g_barCenter; RECT sr = g_startRect;
+        g_pins.clear(); g_btns.clear();
+        for (int i = 0; i < 3; ++i) { Btn b = {}; b.pin = -1; b.title = L"Window"; g_btns.push_back(b); }
+        g_vdCount = 1; g_barCenter = false;
+        LayoutBtns(1280);
+        bool left = (int)g_btns.size() == 3 && g_btns[0].rc.left == START_W + 8 && g_startRect.left == 0 && VdOrigin() == START_W + 6;
+        g_barCenter = true;
+        LayoutBtns(1280);
+        int spanR = 1280 - RightW() - SHOWD_W - 8;
+        int lm = g_startRect.left, rm = spanR - g_btns.back().rc.right;
+        bool mid = g_startRect.left > 0 && g_startRect.right == g_startRect.left + START_W && g_btns[0].rc.left == g_startRect.right + 8
+                   && rm - lm <= 2 && lm - rm <= 2;
+        g_vdCount = 4;
+        LayoutBtns(560);                                     // the desktop strip plus the group do not both fit: the left-aligned layout comes back
+        bool fall = g_startRect.left == 0 && g_btns[0].rc.left == START_W + 8 + VdStripW() && VdOrigin() == START_W + 6;
+        g_btns = svBtns; g_pins = svPins; g_vdCount = vd; g_barCenter = octr; g_startRect = sr; g_vdOrigin = vo;
+        STCheck(left, L"the left-aligned layout is unchanged (start at the edge, buttons after it)", L"");
+        STCheck(mid, L"the centred group puts the start tile and the buttons in the middle", L"");
+        STCheck(fall, L"a bar too narrow for the group falls back to the left-aligned layout", L"");
+    }
+    STAdd(L"");
+    STAdd(L"4.40.0 (time sync, time zone)");
+    {
+        // the NTP packet and its math, with no sockets: a client request is 48 bytes, first byte LI=0 VN=4 mode=3
+        BYTE req[48]; NtpBuildRequest(req);
+        bool reqOk = req[0] == 0x1B;
+        for (int i = 1; i < 48; ++i) if (req[i]) reqOk = false;
+        // a synthetic server reply: the local clock is 2.5 s fast, the round trip 200 ms, the server answers at once
+        BYTE rpy[48] = {}; NtpBuildRequest(rpy);
+        rpy[0] = 0x24; rpy[1] = 2;                              // LI=0 VN=4 mode=4 (server), stratum 2
+        double X = 4000000000.0;                                // a true time comfortably inside the 32-bit seconds
+        NtpPutTimestamp(rpy + 32, X); NtpPutTimestamp(rpy + 40, X);   // received and sent at the same true time
+        double off = 0, rtt = 0;
+        bool ok = NtpParseResponse(rpy, 48, X - 0.1 + 2.5, X + 0.1 + 2.5, off, rtt);
+        bool math = ok && off > -2.501 && off < -2.499 && rtt > 0.199 && rtt < 0.201;
+        rpy[0] = 0xE4; bool badLi = !NtpParseResponse(rpy, 48, X, X, off, rtt);        // leap alarm: no trustworthy time
+        rpy[0] = 0x23; bool badMode = !NtpParseResponse(rpy, 48, X, X, off, rtt);      // not a server reply
+        rpy[0] = 0x24; rpy[1] = 0; bool badStr = !NtpParseResponse(rpy, 48, X, X, off, rtt);   // kiss of death
+        rpy[1] = 2; bool shortPkt = !NtpParseResponse(rpy, 40, X, X, off, rtt);
+        // the epoch: NTP seconds 2208988800 is 1970-01-01 00:00:00 UTC
+        BYTE ts[8]; NtpPutTimestamp(ts, 2208988800.0);
+        ULONGLONG ftv = (ULONGLONG)((NtpTimestamp(ts) + 9435484800.0) * 10000000.0);
+        FILETIME uf; uf.dwLowDateTime = (DWORD)ftv; uf.dwHighDateTime = (DWORD)(ftv >> 32);
+        SYSTEMTIME ep; FileTimeToSystemTime(&uf, &ep);
+        bool epoch = ep.wYear == 1970 && ep.wMonth == 1 && ep.wDay == 1 && ep.wHour == 0 && ep.wMinute == 0 && ep.wSecond == 0;
+        STCheck(reqOk && math && badLi && badMode && badStr && shortPkt && epoch,
+                L"an NTP request is well formed and a server reply parses to the clock's offset", L"");
+        bool fast = NtpDriftText(-2400) == L"the clock is 2.4 s fast";
+        bool slow = NtpDriftText(150) == L"the clock is 150 ms slow";
+        bool match = NtpDriftText(30) == L"the clock matches the true time";
+        STCheck(fast && slow && match, L"the drift is spelled out for fast, slow and matching clocks", L"");
+    }
+    {
+        // the zones on this PC: the list is real, the PC's own zone is in it, and a well-known id is there
+        const std::vector<ZoneEntry>& zones = ZoneListCached();
+        std::wstring cur = ZoneCurrentId();
+        bool curIn = false, wellKnown = false;
+        for (auto& z : zones) {
+            if (z.id == cur) curIn = true;
+            if (z.id == L"W. Europe Standard Time" && z.display.rfind(L"(UTC+01:00)", 0) == 0) wellKnown = true;
+        }
+        STCheck((int)zones.size() > 20 && !cur.empty() && curIn && wellKnown,
+                L"the time zone list is real and the PC's own zone is in it", std::to_wstring((int)zones.size()) + L" zone(s), current: " + cur);
+    }
+    {
+        // the settings round-trip, restored to what was there before (or removed when there was nothing)
+        std::wstring oh = RegGetStr(L"NtpHost"); DWORD oo = RegGetDword(L"NtpOffsetMs", 0), ol = RegGetDword(L"NtpLastCheck", 0);
+        RegSetStr(L"NtpHost", L"time.example.test");
+        RegSetDword(L"NtpOffsetMs", (DWORD)-2400);
+        bool rt = RegGetStr(L"NtpHost") == L"time.example.test" && (int)RegGetDword(L"NtpOffsetMs", 0) == -2400;
+        HKEY k;
+        if (RegCreateKeyExW(HKEY_CURRENT_USER, REGKEY, 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) == ERROR_SUCCESS) {
+            if (oh.empty()) RegDeleteValueW(k, L"NtpHost"); else RegSetStr(L"NtpHost", oh);
+            if (!oo && !ol) { RegDeleteValueW(k, L"NtpOffsetMs"); RegDeleteValueW(k, L"NtpLastCheck"); }
+            else { RegSetDword(L"NtpOffsetMs", oo); RegSetDword(L"NtpLastCheck", ol); }
+            RegCloseKey(k);
+        }
+        STCheck(rt, L"the NTP server and the last drift round-trip through the registry", L"");
+    }
+    STAdd(L"");
+    STAdd(L"4.41.0 (blank icons fixed)");
+    {
+        // the detection: a nonsense extension lands on the same system icon as the generic white page, a real one does not
+        bool blank = ExtIconIsGeneric(L"sdblank");
+        bool real = !ExtIconIsGeneric(L"exe");                 // every Windows gives .exe a real icon
+        // the rescue: an existing file whose extension has no classic icon still gets an icon - read from the file itself
+        wchar_t tp[MAX_PATH] = {}; GetTempPathW(MAX_PATH, tp);
+        std::wstring probePath = std::wstring(tp) + L"StarDesktop-blankicon-probe.zzznopic";
+        HANDLE f = CreateFileW(probePath.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+        HICON ic = IconForPath(probePath, true);
+        bool rescued = ic != nullptr;
+        DeleteFileW(probePath.c_str());
+        STCheck(blank && real && rescued,
+                L"a generic white page is spotted and the real file's icon is used instead", L"");
+        bool exts = ExtIconFor(L"bmp", true) != nullptr && ExtIconFor(L"txt", true) != nullptr;
+        STCheck(exts, L"the extension icon cache still answers for ordinary extensions", L"");
+    }
+    STAdd(L"");
+    STAdd(L"4.42.0 (XP and Vista start menus)");
+    {
+        // the mode plumbing: flags report 3 and 4, CycleUI wraps all five, the registry value follows
+        bool s7 = g_win7, sm = g_metro, sxp = g_xp, sv = g_vista;
+        SetUIMode(3);
+        STCheck(UIMode() == 3 && g_xp && !g_win7 && !g_vista && !g_metro && RegGetDword(L"UIMode", 9) == 3,
+                L"the XP layout is mode 3, persisted as such", L"");
+        SetUIMode(4);
+        STCheck(UIMode() == 4 && g_vista && !g_xp && RegGetDword(L"UIMode", 9) == 4,
+                L"the Vista layout is mode 4, persisted as such", L"");
+        SetUIMode(4); CycleUI();
+        STCheck(UIMode() == 0, L"cycling away from Vista wraps to the classic layout", L"");
+        // XP geometry + hit-tests, the same families the Win7 menu answers
+        g_metro = false; g_win7 = false; g_vista = false; g_xp = true; g_win7AllProg = false;
+        g_menuUserW = 0; g_menuUserH = 0; g_launch = false; g_query.clear();
+        STCheck(MenuBaseW() == XP_W && MenuHeight() > MenuHdrH() + MenuFootH(),
+                L"the XP menu carries its own metrics", std::to_wstring(MenuBaseW()) + L"x" + std::to_wstring(MenuHeight()));
+        bool xpOk = true;
+        if (!g_apps.empty()) { RECT q = XpProgRect(0); if (MenuHit(q.left + 5, q.top + 5) != 8000) xpOk = false; }
+        { RECT q = XpAllProgRect(); if (MenuHit(q.left + 5, q.top + 5) != 8100) xpOk = false; }
+        { RECT q = XpJumpRect(0); if (MenuHit(q.left + 5, q.top + 5) != 7500) xpOk = false; }
+        { RECT q = XpPowerRect(0); if (MenuHit(q.left + 5, q.top + 5) != 2001) xpOk = false; }
+        { RECT q = XpPowerRect(1); if (MenuHit(q.left + 5, q.top + 5) != 2003) xpOk = false; }
+        { if (ColTop() != MenuHdrH() + 8) xpOk = false; }                     // no idle search field: the columns start right under the header (the edit control itself is hidden by PlaceMenu)
+        STCheck(xpOk, L"the XP menu answers its program rows, pill, links and Log Off / Turn Off buttons", L"");
+        g_win7AllProg = true;
+        bool xpList = true;
+        for (int v = 0; v < XpVisIdle(); ++v) { int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+            RECT q = XpIdleRect(v);
+            if (g_idleRows[vr].kind == IR_APP && MenuHit(q.left + 5, q.top + 5) != 5000 + vr) xpList = false; }
+        STCheck(xpList, L"the XP All Programs pill expands to the A-Z rows", L"");
+        g_win7AllProg = false;
+        // Vista geometry + hit-tests: the list, the links, and the search field at the bottom
+        g_xp = false; g_vista = true;
+        STCheck(MenuBaseW() == VISTA_W && FieldRect().bottom <= MenuHeight() - MenuFootH() && FieldRect().top > ColTop(),
+                L"the Vista menu carries its own metrics with the search field at the bottom", std::to_wstring(MenuBaseW()) + L"x" + std::to_wstring(MenuHeight()));
+        bool vOk = true;
+        { RECT q = VistaUserRect(); if (MenuHit(q.left + 5, q.top + 5) != 8200) vOk = false; }
+        { RECT q = VistaJumpRect(0); if (MenuHit(q.left + 5, q.top + 5) != 7500) vOk = false; }
+        { int vr = VistaFrom(); if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) { RECT q = VistaIdleRect(0); if (MenuHit(q.left + 5, q.top + 5) != 5000 + vr) vOk = false; } }
+        STCheck(vOk, L"the Vista menu answers its account picture, links and program rows", L"");
+        g_vista = false;
+        // the packs: XP wears the XP menu, the Vista pack brings the Vista menu and its skin
+        int ob = g_barScheme, om = g_themeMode, osk = g_barSkin; COLORREF oc = g_barCustom, mc = g_menuCustom;
+        int ou = UIMode(); bool oa = g_barAero, octr = g_barCenter;
+        ApplyThemePack(0);
+        bool xpPack = UIMode() == 3 && g_barSkin == 1;
+        ApplyThemePack(3);
+        bool vPack = UIMode() == 4 && g_barSkin == 5 && g_barAero;
+        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa;
+        g_barSkin = osk; g_barCenter = octr; SetUIMode(ou); RefreshTheme();
+        RegSetDword(L"BarSkin", (DWORD)osk); RegSetDword(L"BarCenter", octr ? 1 : 0);
+        STCheck(xpPack && vPack, L"the packs apply the full looks: XP its menu and Luna bar, Vista its menu and dark skin", L"");
+        g_xp = sxp; g_vista = sv; g_win7 = s7; g_metro = sm;
+    }
+
     // ---- hotkeys
     STAdd(L"");
     STAdd(L"Hotkeys");
@@ -24753,6 +26209,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     OleInitialize(nullptr);                       // COM (apartment) + OLE drag and drop
     GdiplusStartupInput gi; GdiplusStartup(&g_gdipToken, &gi, nullptr);
     EnablePrivilege(SE_SHUTDOWN_NAME);
+    EnablePrivilege(SE_SYSTEMTIME_NAME); EnablePrivilege(SE_TIME_ZONE_NAME);   // 4.40.0: the clock menu may set the time and the zone
 
     g_scrW = GetSystemMetrics(SM_CXSCREEN); g_scrH = GetSystemMetrics(SM_CYSCREEN);
     { HDC sdc = GetDC(nullptr); g_dpiY = GetDeviceCaps(sdc, LOGPIXELSY); ReleaseDC(nullptr, sdc); }
@@ -24777,10 +26234,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_barAero = RegGetDword(L"BarAero", 0) != 0;
     g_menuAero = RegGetDword(L"MenuAero", 0) != 0;
     g_aeroTint = (int)RegGetDword(L"AeroTint", 0); if (g_aeroTint < 0 || g_aeroTint >= 5) g_aeroTint = 0;
-    {   // 4.19.0: one setting picks the start-menu layout (0 classic, 1 Metro, 2 Windows 7). Pre-4.19.0
-        // installs have no UIMode value: fall back to the MetroMode they did have.
+    g_barSkin = (int)RegGetDword(L"BarSkin", 0); if (g_barSkin < 0 || g_barSkin > SkinCount()) g_barSkin = 0;   // 4.39.0
+    g_barCenter = RegGetDword(L"BarCenter", 0) != 0;                                                            // 4.39.0
+    g_ntpHost = RegGetStr(L"NtpHost"); if (g_ntpHost.empty()) g_ntpHost = L"pool.ntp.org";                      // 4.40.0
+    g_ntpOffsetMs = (double)(int)RegGetDword(L"NtpOffsetMs", 0);
+    g_ntpLastCheck = RegGetDword(L"NtpLastCheck", 0);
+    {   // 4.19.0: one setting picks the start-menu layout (0 classic, 1 Metro, 2 Windows 7; 4.42.0: 3 XP, 4 Vista).
+        // Pre-4.19.0 installs have no UIMode value: fall back to the MetroMode they did have.
         int ui = (int)RegGetDword(L"UIMode", RegGetDword(L"MetroMode", 0));
         if (ui == 2) g_win7 = true; else if (ui == 1) g_metro = true;
+        else if (ui == 3) g_xp = true; else if (ui == 4) g_vista = true;
     }
     g_barHBeforeMetro = (int)RegGetDword(L"BarHBeforeMetro", 40); if (g_barHBeforeMetro < BAR_H_MIN || g_barHBeforeMetro > BAR_H_MAX) g_barHBeforeMetro = 40;
     for (int k = 0; k < 4; ++k) { wchar_t nm[24]; swprintf_s(nm, L"HotCorner%d", k); g_hotCorner[k] = (int)RegGetDword(nm, 0); if (g_hotCorner[k] < 0 || g_hotCorner[k] >= HC_ACTIONS) g_hotCorner[k] = 0; swprintf_s(nm, L"HotCornerPath%d", k); g_hotPath[k] = RegGetStr(nm); }
@@ -24799,6 +26262,12 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_wallPath = RegGetStr(L"Wallpaper");
     g_wallMode = (int)RegGetDword(L"WallpaperMode", 0); if (g_wallMode < 0 || g_wallMode > 4) g_wallMode = 0;
     g_wallGlobalPath = g_wallPath; g_wallGlobalMode = g_wallMode;   // 4.30.0
+    g_wallKind = (int)RegGetDword(L"WallKind", 0); if (g_wallKind < 0 || g_wallKind > 3) g_wallKind = 0;   // 4.38.0: solid / gradient / feed
+    g_wallColor = RegGetColor(L"WallColor", g_wallColor);
+    g_wallGradA = RegGetColor(L"WallGradA", g_wallGradA);
+    g_wallGradB = RegGetColor(L"WallGradB", g_wallGradB);
+    g_wallGradDir = (int)RegGetDword(L"WallGradDir", 0); if (g_wallGradDir < 0 || g_wallGradDir > 2) g_wallGradDir = 0;
+    g_wallFeed = RegGetStr(L"WallFeed");
     g_slideMin = (int)RegGetDword(L"SlideshowMinutes", 0);
     g_barTop = RegGetDword(L"BarTop", 0) != 0;
     g_barH = (int)RegGetDword(L"BarHeight", 40); if (g_barH < BAR_H_MIN || g_barH > BAR_H_MAX || g_barH > g_scrH / 3) g_barH = 40;
@@ -24905,6 +26374,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     CwBuildWindows();                             // 4.24.0: a floating skin's window, now that its class and the screens exist
 
     if (g_wallFollow) SyncSystemWallpaper(nullptr, true); else LoadWallpaper();
+    if (g_wallKind == 3 && (g_wallPath.empty() || GetFileAttributesW(g_wallPath.c_str()) == INVALID_FILE_ATTRIBUTES))
+        FeedStart(false);                             // 4.38.0: the feed photo of last time is gone: fetch one in the background
     SetTimer(g_desktop, 4, 10000, nullptr);
     SetTimer(g_desktop, 7, 1000, nullptr);          // widget clock / system stats tick
     SetTimer(g_desktop, 9, 60000, nullptr);          // 4.30.0: auto light/dark check
