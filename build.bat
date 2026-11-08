@@ -42,6 +42,7 @@ set "LFLAGS="
 rem ---- newest MSVC toolset that has the headers
 if defined MSVC goto :havemsvc
 for /f "delims=" %%d in ('dir /b /ad /o:n "%BT%\VC\Tools\MSVC" 2^>nul') do if exist "%BT%\VC\Tools\MSVC\%%d\include\vcruntime.h" set "MSVC=%BT%\VC\Tools\MSVC\%%d"
+if not defined MSVC for /f "delims=" %%d in ('dir /b /ad /o:n "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC" 2^>nul') do if exist "C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\%%d\include\vcruntime.h" set "MSVC=C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\%%d"
 :havemsvc
 if not defined MSVC goto :nocl
 
@@ -67,7 +68,7 @@ echo Using MSVC: %MSVC%
 echo Using SDK:  %SDK%  (%SDKV%)
 
 set "PATH=%CLDIR%;%MSVC%\bin\Hostx64\x64;%MSVC%\bin\Hostx86\x86;%SDK%\bin\%SDKV%\x64;%SDK%\bin\%SDKV%\x86;%PATH%"
-set "INCLUDE=%MSVC%\include;%SDK%\Include\%SDKV%\ucrt;%SDK%\Include\%SDKV%\um;%SDK%\Include\%SDKV%\shared"
+set "INCLUDE=%~dp0;%MSVC%\include;%SDK%\Include\%SDKV%\ucrt;%SDK%\Include\%SDKV%\um;%SDK%\Include\%SDKV%\shared;%SDK%\Include\%SDKV%\cppwinrt"
 set "LIB=%MSVC%\lib\%ARCH%;%SDK%\Lib\%SDKV%\ucrt\%ARCH%;%SDK%\Lib\%SDKV%\um\%ARCH%"
 rem Some SDK installs ship without uuid.lib (or with one that no longer defines the COM GUIDs the
 rem program links against); fall back to the per-arch stub in tmplib (the six GUIDs it needs).
@@ -91,7 +92,7 @@ if not exist assets\StarDesktop.ico goto :noicon
 rc /nologo /fo version.res version.rc
 if errorlevel 1 goto :fail
 
-cl /nologo /EHsc /O2 %CFLAGS% /std:c++17 /utf-8 /DUNICODE /D_UNICODE main.cpp version.res /Fo:main-%ARCH%.obj /Fe:%OUT%.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /MAP %LFLAGS% user32.lib gdi32.lib gdiplus.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib dwmapi.lib advapi32.lib version.lib iphlpapi.lib ws2_32.lib
+cl /nologo /EHsc /O2 %CFLAGS% /std:c++17 /utf-8 /DUNICODE /D_UNICODE main.cpp version.res /Fo:main-%ARCH%.obj /Fe:%OUT%.exe /link /SUBSYSTEM:WINDOWS /MANIFEST:NO /MAP %LFLAGS% user32.lib gdi32.lib gdiplus.lib shell32.lib shlwapi.lib ole32.lib oleaut32.lib uuid.lib comdlg32.lib dwmapi.lib advapi32.lib version.lib iphlpapi.lib ws2_32.lib runtimeobject.lib
 if errorlevel 1 goto :fail
 
 rem ---- optional Authenticode signing (configure SD_PFX or SD_THUMBPRINT, see sign.bat)
@@ -140,5 +141,5 @@ set "RC=1"
 :end
 rem An explicit exit code: callers (build-all.bat) must not have to guess it from the last
 rem command that ran, and "pause" plus "echo" would hide it anyway.
-if not "%MS_NOPAUSE%"=="1" pause
+rem if not "%MS_NOPAUSE%"=="1" pause
 exit /b %RC%

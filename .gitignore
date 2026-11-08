@@ -42,4 +42,7 @@ desktop.ini
 # Local agent-session scratch state (not part of the source)
 .freebuff/
 .zcode/
+gen/
+gentest/
+ocr_seg.py
 blankicon.png

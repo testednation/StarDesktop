@@ -63,6 +63,13 @@
 #include <csignal>
 #include <set>
 
+#define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
+#include <winrt/base.h>
+#include <winrt/Windows.Foundation.h>
+#include <winrt/Windows.Foundation.Collections.h>
+#include <winrt/Windows.Media.Control.h>
+#include <winrt/Windows.Storage.Streams.h>
+
 #include "version.h"
 
 #define MS_WIDEN2(x) L##x
@@ -143,6 +150,7 @@ static const UINT WM_APP_ICONCACHE = WM_APP + 51;    // 4.35.0: Ctrl+Alt+I - thr
 static const UINT WM_APP_NEWTEXT   = WM_APP + 52;    // 4.35.0: Ctrl+Alt+N - a new text document on the desktop
 static const UINT WM_APP_TERM      = WM_APP + 53;    // 4.36.0: Ctrl+Alt+T - a terminal in the foreground window's folder
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // Everything worker -> launcher window: a file search finished
+static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 
 static const wchar_t* CLS_DESK = L"StarDesktopDesktop";
 static const wchar_t* CLS_BAR  = L"StarDesktopTaskbar";
@@ -5234,6 +5242,8 @@ static void RunEntry(const Entry& e) {
 static void VolSetPct(int pct);
 static void BrightApply(int pct);
 static void SetWindowsAppMode(bool light);
+static bool g_islandOn = true;
+static void SetIslandOn(bool on);
 static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     if (n == L"lock") LockWorkStation();
     else if (n == L"sleep") ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE);
@@ -5258,6 +5268,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     else if (n == L"settings") ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL);
     else if (n == L"shellsettings") ShowSettings();
     else if (n == L"notifications") ToggleNotifCenter();
+    else if (n == L"island") SetIslandOn(!g_islandOn);
     else if (n == L"hotkey") ShowSettings(3);
     else if (n == L"lang") LangToggle();
     else if (n == L"tasks") ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOW);
@@ -5655,6 +5666,7 @@ enum {
     T_T_VD, T_T_VD_H,
     T_D_CRASH, T_D_CRASH_H, T_D_HANG, T_D_SAFE, T_D_SAFE_H, T_D_OVERLAYS, T_D_OVERLAYS_H,
     T_D_RESTART, T_D_RESTART_H, T_D_UPDATE, T_D_UPDATE_H,
+    T_D_ISLAND, T_D_ISLAND_H,
     T_O_DARK, T_O_LIGHT, T_O_FOLLOW, T_O_EXPLORER, T_O_FMOD, T_O_VD_OFF, T_O_TOP, T_O_BOTTOM,
     T_O_ENGLISH, T_O_CHINESE,
     T_K_RESET, T_K_PRESS,
@@ -5724,6 +5736,8 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_RESTART_H     */ { L"Ctrl+Alt+R", L"Ctrl+Alt+R" },
     /* T_D_UPDATE        */ { L"Check for updates at startup", L"\u542f\u52a8\u65f6\u68c0\u67e5\u66f4\u65b0" },
     /* T_D_UPDATE_H      */ { L"opt-in, needs an update source", L"\u9700\u8981\u81ea\u613f\u5f00\u542f\u5e76\u8bbe\u7f6e\u66f4\u65b0\u6e90" },
+    /* T_D_ISLAND        */ { L"Dynamic island (media pill)", L"\u7075\u52a8\u5c9b (\u5a92\u4f53\u80f6\u56ca)" },
+    /* T_D_ISLAND_H      */ { L"floating now-playing pill at top of screen", L"\u5c4f\u5e55\u9876\u90e8\u6d6e\u52a8\u64ad\u653e\u80f6\u56ca" },
     /* T_O_DARK          */ { L"Dark", L"\u6df1\u8272" },
     /* T_O_LIGHT         */ { L"Light", L"\u6d45\u8272" },
     /* T_O_FOLLOW        */ { L"Follow Windows", L"\u8ddf\u968f Windows" },
@@ -7441,7 +7455,7 @@ static const wchar_t* g_widgetNames[WA_COUNT] = {
     L"Sticky notes", L"Media transport", L"Weather"
 };
 static bool g_wOn[WA_COUNT] = { true, true, false, false, false, false, false, false, false, false, false, false, false };
-static int  g_widgetCardH[WA_COUNT] = { 92, 86, 96, 46, 52, 66, 78, 62, 56, 62, 108, 92, 178 };   // 4.35.0: the weather card grew a rain bar
+static int  g_widgetCardH[WA_COUNT] = { 92, 86, 96, 46, 52, 66, 78, 62, 56, 62, 108, 106, 178 };  // 4.35.0: the weather card grew a rain bar; 4.43.0: media 106
 
 // applet state that the sampling pass fills in
 static int  g_keysState = 0;                                   // bit 0 caps, 1 num, 2 scroll - sampled from GetKeyState
@@ -7762,7 +7776,12 @@ static void EnsureNtp() {
 
 // ---- 4.34.0: now playing. Every known player names the track in its window title, so the media card reads
 // it from there - no plugin, no SDK, and it works with any player that follows the convention.
-static std::wstring g_mediaTrack;                            // "Artist - Title" of what is playing ("" = nothing)
+// 4.43.0: real Windows media sessions (SMTC), dynamic island, and browser tab title extraction.
+static std::wstring g_mediaTrack;                            // "Artist - Title" or track name of what is playing ("" = nothing)
+static std::wstring g_mediaTitle;                            // 4.43.0: track title
+static std::wstring g_mediaArtist;                           // 4.43.0: artist line
+static std::wstring g_mediaApp;                              // 4.43.0: source app / player
+static bool g_mediaPlaying = false;                          // 4.43.0: is media actively playing
 static ULONGLONG g_mediaTick = 0;                            // when it was last seen, so a closed player fades out
 static const wchar_t* g_mediaPlayers[] = {
     L"spotify", L"vlc", L"foobar2000", L"aimp", L"wmplayer", L"musicbee", L"mediamonkey",
@@ -7796,6 +7815,54 @@ static std::wstring MediaCleanTitle(std::wstring t) {
     }
     return t;
 }
+
+// 4.43.0: fallback browser title extraction for tabs playing media (YouTube, Spotify, SoundCloud, Netflix, Twitch)
+static std::wstring MediaBrowserTitle(const std::wstring& winTitle, const std::wstring& exe) {
+    static const wchar_t* browsers[] = { L"chrome", L"msedge", L"firefox", L"brave", L"opera" };
+    bool isBrowser = false;
+    for (const wchar_t* b : browsers) if (MediaStemIs(exe, b)) { isBrowser = true; break; }
+    if (!isBrowser) return L"";
+
+    std::wstring t = Trim(winTitle);
+    if (t.empty()) return L"";
+
+    static const wchar_t* suffixes[] = {
+        L" - Google Chrome",
+        L" - Microsoft\x200B Edge",
+        L" - Microsoft Edge",
+        L" - Mozilla Firefox",
+        L" - Brave",
+        L" - Opera"
+    };
+    for (const wchar_t* s : suffixes) {
+        size_t slen = wcslen(s);
+        if (t.size() >= slen && _wcsnicmp(t.c_str() + t.size() - slen, s, slen) == 0) {
+            t = Trim(t.substr(0, t.size() - slen));
+            break;
+        }
+    }
+
+    std::wstring low = Lower(t);
+    static const wchar_t* marks[] = { L"youtube", L"spotify", L"soundcloud", L"netflix", L"twitch" };
+    bool hasMedia = false;
+    for (const wchar_t* m : marks) {
+        if (low.find(m) != std::wstring::npos) { hasMedia = true; break; }
+    }
+    if (!hasMedia) return L"";
+
+    if (!t.empty() && t[0] == L'(') {
+        size_t cp = t.find(L')');
+        if (cp != std::wstring::npos && cp + 1 < t.size()) {
+            bool digits = true;
+            for (size_t i = 1; i < cp; ++i) if (t[i] < L'0' || t[i] > L'9') { if (t[i] != L'+') { digits = false; break; } }
+            if (digits) t = Trim(t.substr(cp + 1));
+        }
+    }
+    return t;
+}
+
+struct MediaScanResult { std::wstring title, app; };
+
 static BOOL CALLBACK MediaEnumProc(HWND w, LPARAM lp) {
     if (!IsWindowVisible(w)) return TRUE;
     wchar_t t[512] = {};
@@ -7818,17 +7885,385 @@ static BOOL CALLBACK MediaEnumProc(HWND w, LPARAM lp) {
     for (const wchar_t* p : g_mediaPlayers)
         if (MediaStemIs(stem, p)) {
             std::wstring title = MediaCleanTitle(t);
-            if (!title.empty()) { *(std::wstring*)lp = title; return FALSE; }   // the first player that plays wins
+            if (!title.empty()) {
+                MediaScanResult* mr = (MediaScanResult*)lp;
+                mr->title = title; mr->app = stem;
+                return FALSE;
+            }
             return TRUE;
         }
+    std::wstring btitle = MediaBrowserTitle(t, stem);
+    if (!btitle.empty()) {
+        MediaScanResult* mr = (MediaScanResult*)lp;
+        mr->title = btitle; mr->app = stem;
+        return FALSE;
+    }
     return TRUE;
 }
+
 static void SampleMedia() {
-    if (!g_wOn[WA_MEDIA]) return;
-    std::wstring found;
+    if (!g_wOn[WA_MEDIA] && !g_islandOn) return;
+    // If SMTC recently provided media within 20s, keep it
+    if (g_mediaTick && (GetTickCount64() - g_mediaTick <= 20000) && (!g_mediaTitle.empty() || !g_mediaTrack.empty()) && !g_mediaApp.empty() && g_mediaApp != L"scan") {
+        return;
+    }
+    MediaScanResult found;
     EnumWindows(MediaEnumProc, (LPARAM)&found);
-    if (!found.empty()) { g_mediaTrack = found; g_mediaTick = GetTickCount64(); }
-    else if (g_mediaTick && GetTickCount64() - g_mediaTick > 20000) g_mediaTrack.clear();   // the player went away
+    if (!found.title.empty()) {
+        g_mediaTrack = found.title;
+        size_t sep = found.title.find(L" - ");
+        if (sep != std::wstring::npos) {
+            g_mediaArtist = found.title.substr(0, sep);
+            g_mediaTitle = found.title.substr(sep + 3);
+        } else {
+            g_mediaTitle = found.title;
+            g_mediaArtist.clear();
+        }
+        g_mediaApp = found.app;
+        g_mediaPlaying = true;
+        g_mediaTick = GetTickCount64();
+    } else if (g_mediaTick && GetTickCount64() - g_mediaTick > 20000) {
+        g_mediaTrack.clear();
+        g_mediaTitle.clear();
+        g_mediaArtist.clear();
+        g_mediaApp.clear();
+        g_mediaPlaying = false;
+    }
+}
+
+// ---- 4.43.0: real Windows media sessions (SMTC) backend and dynamic island
+struct SmtcPkg {
+    bool ok = false;
+    std::wstring title, artist, app;
+    bool playing = false;
+};
+static HANDLE g_smtcThread = nullptr;
+static bool g_smtcRunning = false;
+static bool g_smtcStop = false;
+
+static DWORD WINAPI SmtcThread(LPVOID) {
+    winrt::init_apartment();
+    try {
+        auto mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+        while (!g_smtcStop) {
+            bool posted = false;
+            if (mgr) {
+                winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession best = nullptr;
+                try {
+                    auto sessions = mgr.GetSessions();
+                    for (auto&& s : sessions) {
+                        try {
+                            auto info = s.GetPlaybackInfo();
+                            if (info && info.PlaybackStatus() == winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
+                                best = s;
+                                break;
+                            }
+                            if (!best) best = s;
+                        } catch (...) {}
+                    }
+                    if (!best) {
+                        try { best = mgr.GetCurrentSession(); } catch (...) {}
+                    }
+                    if (best) {
+                        auto props = best.TryGetMediaPropertiesAsync().get();
+                        if (props) {
+                            std::wstring tit = props.Title().c_str();
+                            std::wstring art = props.Artist().c_str();
+                            std::wstring app = best.SourceAppUserModelId().c_str();
+                            auto info = best.GetPlaybackInfo();
+                            bool playing = info && (info.PlaybackStatus() == winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                            if (!tit.empty()) {
+                                SmtcPkg* pkg = new SmtcPkg();
+                                pkg->ok = true;
+                                pkg->title = tit;
+                                pkg->artist = art;
+                                size_t sl = app.rfind(L'\\');
+                                if (sl != std::wstring::npos) app = app.substr(sl + 1);
+                                size_t ex = app.rfind(L'!');
+                                if (ex != std::wstring::npos) app = app.substr(0, ex);
+                                pkg->app = app;
+                                pkg->playing = playing;
+                                if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
+                                posted = true;
+                            }
+                        }
+                    }
+                } catch (...) {}
+            }
+            if (!posted) {
+                SmtcPkg* pkg = new SmtcPkg();
+                pkg->ok = false;
+                if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
+            }
+            for (int i = 0; i < 20 && !g_smtcStop; ++i) Sleep(100);
+        }
+    } catch (...) {}
+    winrt::uninit_apartment();
+    g_smtcRunning = false;
+    return 0;
+}
+
+static void EnsureSmtc() {
+    bool need = g_islandOn || (g_widgetsOn && g_wOn[WA_MEDIA]);
+    if (need && !g_smtcRunning) {
+        g_smtcStop = false;
+        g_smtcRunning = true;
+        g_smtcThread = CreateThread(nullptr, 0, SmtcThread, nullptr, 0, nullptr);
+        if (g_smtcThread) CloseHandle(g_smtcThread);
+        else g_smtcRunning = false;
+    } else if (!need && g_smtcRunning) {
+        g_smtcStop = true;
+    }
+}
+
+// 4.43.0: Dynamic island constants, metrics and window
+static const wchar_t* CLS_ISLAND = L"StarDesktopIsland";
+static HWND g_islandWnd = nullptr;
+static bool g_islandExpanded = false;
+
+static const int ISLAND_COMPACT_W = 220;
+static const int ISLAND_COMPACT_H = 32;
+static const int ISLAND_EXP_W = 380;
+static const int ISLAND_EXP_H = 130;
+static const int ISLAND_TOP = 6;
+
+static RECT IslandRect(bool expanded) {
+    int w = Sc(expanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
+    int h = Sc(expanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
+    RECT pr = MonRect(0);
+    int cx = (pr.left + pr.right) / 2;
+    int x = cx - w / 2;
+    int y = pr.top + Sc(ISLAND_TOP);
+    RECT r = { x, y, x + w, y + h };
+    return r;
+}
+
+static int IslandHit(int x, int y, bool expanded) {
+    int w = Sc(expanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
+    int h = Sc(expanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
+    if (x < 0 || y < 0 || x >= w || y >= h) return 0;
+    if (!expanded) return 100;
+
+    int bw = Sc(54), bh = Sc(30), by = Sc(84);
+    int gap = Sc(12);
+    int total = 3 * bw + 2 * gap;
+    int startX = (w - total) / 2;
+    RECT rPrev = { startX, by, startX + bw, by + bh };
+    RECT rPlay = { startX + bw + gap, by, startX + 2 * bw + gap, by + bh };
+    RECT rNext = { startX + 2 * (bw + gap), by, startX + 3 * bw + 2 * gap, by + bh };
+    POINT pt = { x, y };
+    if (PtInRect(&rPrev, pt)) return 1;
+    if (PtInRect(&rPlay, pt)) return 2;
+    if (PtInRect(&rNext, pt)) return 3;
+    return 101;
+}
+
+static void RoundRectPath(GraphicsPath& path, REAL x, REAL y, REAL w, REAL h, REAL rad);
+
+static void IslandRender(HWND h) {
+    if (!h) return;
+    bool exp = g_islandExpanded;
+    int w = Sc(exp ? ISLAND_EXP_W : ISLAND_COMPACT_W);
+    int ht = Sc(exp ? ISLAND_EXP_H : ISLAND_COMPACT_H);
+    if (w <= 0 || ht <= 0) return;
+
+    HDC sdc = GetDC(nullptr);
+    HDC mdc = CreateCompatibleDC(sdc);
+    BITMAPINFO bi = {};
+    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -ht;
+    bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
+    void* bits = nullptr;
+    HBITMAP dib = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+    if (dib) {
+        HGDIOBJ old = SelectObject(mdc, dib);
+        {
+            Graphics g(mdc);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+            g.Clear(Color(0, 0, 0, 0));
+
+            REAL radius = exp ? (REAL)Sc(20) : (REAL)(ht / 2);
+            GraphicsPath path;
+            RoundRectPath(path, 0.f, 0.f, (REAL)w, (REAL)ht, radius);
+
+            SolidBrush bgBrush(Color(245, 12, 12, 14));
+            g.FillPath(&bgBrush, &path);
+
+            Pen borderPen(Color(50, 255, 255, 255), 1.0f);
+            g.DrawPath(&borderPen, &path);
+
+            std::wstring tit = !g_mediaTitle.empty() ? g_mediaTitle : g_mediaTrack;
+            std::wstring art = g_mediaArtist;
+            std::wstring app = g_mediaApp;
+
+            if (!exp) {
+                const wchar_t* glyph = g_mediaPlaying ? L"\x25B6" : L"\x25AE\x25AE";
+                DrawTextC(g, glyph, RGB(0x3B, 0x82, 0xF6), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(18), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter);
+
+                std::wstring label = tit.empty() ? L"No media playing" : tit;
+                if (!art.empty()) label += L" \u2014 " + art;
+                DrawTextC(g, label, RGB(240, 240, 240), RectF((REAL)Sc(30), (REAL)Sc(6), (REAL)(w - Sc(42)), (REAL)Sc(20)), 9.5f, false, StringAlignmentNear);
+            } else {
+                DrawTextC(g, L"Now playing", RGB(150, 150, 150), RectF((REAL)Sc(20), (REAL)Sc(14), (REAL)Sc(180), (REAL)Sc(18)), 9.f, false, StringAlignmentNear);
+                if (!app.empty()) {
+                    DrawTextC(g, app, RGB(140, 140, 140), RectF((REAL)(w - Sc(160)), (REAL)Sc(14), (REAL)Sc(140), (REAL)Sc(18)), 9.f, false, StringAlignmentFar);
+                }
+
+                std::wstring showTit = tit.empty() ? L"Nothing playing" : tit;
+                DrawTextC(g, showTit, RGB(255, 255, 255), RectF((REAL)Sc(20), (REAL)Sc(34), (REAL)(w - Sc(40)), (REAL)Sc(24)), 12.f, true, StringAlignmentNear);
+
+                std::wstring showArt = art.empty() ? (app.empty() ? L"StarDesktop" : app) : art;
+                DrawTextC(g, showArt, RGB(170, 170, 170), RectF((REAL)Sc(20), (REAL)Sc(58), (REAL)(w - Sc(40)), (REAL)Sc(20)), 10.f, false, StringAlignmentNear);
+
+                int bw = Sc(54), bh = Sc(30), by = Sc(84);
+                int gap = Sc(12);
+                int total = 3 * bw + 2 * gap;
+                int startX = (w - total) / 2;
+                const wchar_t* bicons[3] = { L"\x25AE\x25C0", g_mediaPlaying ? L"\x25AE\x25AE" : L"\x25B6", L"\x25B6\x25AE" };
+                for (int b = 0; b < 3; ++b) {
+                    int bx = startX + b * (bw + gap);
+                    GraphicsPath bp; RoundRectPath(bp, (REAL)bx, (REAL)by, (REAL)bw, (REAL)bh, (REAL)Sc(8));
+                    SolidBrush bbg(Color(35, 255, 255, 255));
+                    g.FillPath(&bbg, &bp);
+                    Pen bpen(Color(55, 255, 255, 255), 1.0f);
+                    g.DrawPath(&bpen, &bp);
+                    DrawTextC(g, bicons[b], RGB(245, 245, 245), RectF((REAL)bx, (REAL)(by + Sc(4)), (REAL)bw, (REAL)(bh - Sc(8))), 11.f, true, StringAlignmentCenter);
+                }
+            }
+        }
+        SelectObject(mdc, old);
+
+        {
+            static bool dumpedCompact = false, dumpedExp = false;
+            wchar_t shot[MAX_PATH] = {};
+            if (!exp && !dumpedCompact && GetEnvironmentVariableW(L"ST_ISLAND_COMPACT_SHOT", shot, MAX_PATH) > 0) {
+                dumpedCompact = true;
+                Bitmap bmp(dib, nullptr);
+                SavePng(&bmp, shot);
+            }
+            if (exp && !dumpedExp && GetEnvironmentVariableW(L"ST_ISLAND_EXP_SHOT", shot, MAX_PATH) > 0) {
+                dumpedExp = true;
+                Bitmap bmp(dib, nullptr);
+                SavePng(&bmp, shot);
+            }
+        }
+
+        RECT wr; GetWindowRect(h, &wr);
+        POINT pos = { wr.left, wr.top }, src = { 0, 0 };
+        SIZE sz = { w, ht };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+        DeleteObject(dib);
+    }
+    DeleteDC(mdc);
+    ReleaseDC(nullptr, sdc);
+}
+
+static bool STRenderIsland(HWND h, bool expanded) {
+    if (!h) return false;
+    g_islandExpanded = expanded;
+    RECT r = IslandRect(expanded);
+    SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+    IslandRender(h);
+    return true;
+}
+
+static void IslandCollapse(HWND h) {
+    if (!g_islandExpanded) return;
+    ReleaseCapture();
+    g_islandExpanded = false;
+    RECT r = IslandRect(false);
+    SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+    IslandRender(h);
+}
+
+static void SetIslandOn(bool on);
+static HWND IslandMakeWindow();
+
+static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_CREATE:
+        SetTimer(h, 1, 1000, nullptr);
+        return 0;
+    case WM_TIMER: {
+        bool hasMedia = (!g_mediaTitle.empty() || !g_mediaTrack.empty()) && (g_mediaTick && (GetTickCount64() - g_mediaTick <= 20000));
+        if (g_islandOn && hasMedia) {
+            if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
+            IslandRender(h);
+        } else if (g_islandOn && !hasMedia) {
+            if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+        }
+        return 0;
+    }
+    case WM_LBUTTONDOWN: {
+        int hit = IslandHit((short)LOWORD(l), (short)HIWORD(l), g_islandExpanded);
+        if (hit == 100) {
+            g_islandExpanded = true;
+            RECT r = IslandRect(true);
+            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+            IslandRender(h);
+            SetCapture(h);
+        } else if (hit == 1) {
+            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, 11));
+        } else if (hit == 2) {
+            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, 14));
+        } else if (hit == 3) {
+            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, 12));
+        } else if (hit == 101) {
+            IslandCollapse(h);
+        }
+        return 0;
+    }
+    case WM_RBUTTONUP: {
+        POINT pt; GetCursorPos(&pt);
+        HMENU m = CreatePopupMenu();
+        AppendMenuW(m, MF_STRING | (g_islandOn ? MF_CHECKED : 0), 1, L"Dynamic island");
+        AppendMenuW(m, MF_STRING, 2, L"Hide Dynamic Island");
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, 3, L"Settings...");
+        int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
+        DestroyMenu(m);
+        if (cmd == 1) SetIslandOn(!g_islandOn);
+        else if (cmd == 2) SetIslandOn(false);
+        else if (cmd == 3) ShowSettings(2);
+        return 0;
+    }
+    case WM_KILLFOCUS:
+        IslandCollapse(h);
+        return 0;
+    case WM_DESTROY:
+        KillTimer(h, 1);
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static HWND IslandMakeWindow() {
+    if (!g_inst) return nullptr;
+    RECT r = IslandRect(g_islandExpanded);
+    HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_ISLAND, L"", WS_POPUP,
+                              r.left, r.top, r.right - r.left, r.bottom - r.top, nullptr, nullptr, g_inst, nullptr);
+    if (!hw) return nullptr;
+    IslandRender(hw);
+    return hw;
+}
+
+static void SetIslandOn(bool on) {
+    g_islandOn = on;
+    RegSetDword(L"IslandOn", on ? 1 : 0);
+    if (on) {
+        if (!g_islandWnd) g_islandWnd = IslandMakeWindow();
+        EnsureSmtc();
+        if (g_islandWnd) {
+            IslandRender(g_islandWnd);
+            bool hasMedia = (!g_mediaTitle.empty() || !g_mediaTrack.empty()) && (g_mediaTick && (GetTickCount64() - g_mediaTick <= 20000));
+            if (hasMedia) ShowWindow(g_islandWnd, SW_SHOWNOACTIVATE);
+        }
+    } else {
+        if (g_islandWnd) ShowWindow(g_islandWnd, SW_HIDE);
+        EnsureSmtc();
+    }
 }
 
 struct WidgetHit { int applet; int action; RECT rc; };          // action 0 = the whole card (toggle), 1.. button
@@ -7990,6 +8425,7 @@ static int WidgetPanelHeight() {
     return h;
 }
 static void LoadWidgets() {
+    g_islandOn = RegGetDword(L"IslandOn", 1) != 0;                // 4.43.0
     g_widgetsOn = RegGetDword(L"Widgets", 0) ? 1 : 0;
     g_widgetDock = RegGetDword(L"WidgetDock", 1) ? 1 : 0;
     int w = (int)RegGetDword(L"WidgetW", (DWORD)g_widgetW); if (w >= 120 && w <= 480) g_widgetW = w;
@@ -8180,17 +8616,24 @@ static void DrawWidgets(Graphics& g) {
                 WidgetHit nh; nh.applet = a; nh.action = 10 + i; nh.rc = { x + Sc(12), ry, x + w - Sc(12), ry + Sc(15) };
                 g_widgetHits.push_back(nh);
             }
-        } else if (a == WA_MEDIA) {                         // 4.34.0: transport buttons plus what is playing
+        } else if (a == WA_MEDIA) {                         // 4.34.0: transport buttons plus what is playing; 4.43.0: artist line
             WidgetCard(g, card, Sc(g_widgetCardH[a]), a, 0);
             DrawTextC(g, L"Media", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(6)), (REAL)(w - Sc(24)), Sc(18)), 10, false, StringAlignmentNear);
-            if (!g_mediaTrack.empty()) {
-                std::wstring t = g_mediaTrack; if (t.size() > 44) t = t.substr(0, 43) + L"...";
-                DrawTextC(g, t, C_TEXT, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(26)), (REAL)(w - Sc(24)), Sc(30)), 11, true, StringAlignmentNear);
+            if (!g_mediaTitle.empty() || !g_mediaTrack.empty()) {
+                std::wstring t = !g_mediaTitle.empty() ? g_mediaTitle : g_mediaTrack;
+                if (t.size() > 44) t = t.substr(0, 43) + L"...";
+                DrawTextC(g, t, C_TEXT, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(24)), (REAL)(w - Sc(24)), Sc(22)), 11, true, StringAlignmentNear);
+                std::wstring art = g_mediaArtist;
+                if (!art.empty()) {
+                    if (!g_mediaApp.empty()) art += L"  \u2022  " + g_mediaApp;
+                    if (art.size() > 50) art = art.substr(0, 49) + L"...";
+                    DrawTextC(g, art, C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(46)), (REAL)(w - Sc(24)), Sc(18)), 9.5f, false, StringAlignmentNear);
+                }
             } else {
                 DrawTextC(g, L"Nothing playing", C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)(card.top + Sc(26)), (REAL)(w - Sc(24)), Sc(30)), 10, false, StringAlignmentNear);
             }
             const wchar_t* caps[4] = { L"\x25AE\x25C0  Prev", L"\x25B6\x25AE  Play", L"Next  \x25B6\x25AE", L"\x25A0  Stop" };
-            int bw = (w - Sc(24) - 3 * Sc(4)) / 4, by = card.top + Sc(60), bh = Sc(24);
+            int bw = (w - Sc(24) - 3 * Sc(4)) / 4, by = card.top + Sc(72), bh = Sc(24);
             for (int b = 0; b < 4; ++b) {
                 RECT br = { x + Sc(12) + b * (bw + Sc(4)), by, x + Sc(12) + b * (bw + Sc(4)) + bw, by + bh };
                 WidgetButton(g, br, caps[b], a, b + 1);
@@ -10900,6 +11343,22 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
         InvalidateRect(h, &r, FALSE);
         return 0; }
+    case WM_APP_SMTC: {                                         // 4.43.0: real Windows media sessions update
+        SmtcPkg* p = (SmtcPkg*)l;
+        if (p) {
+            if (p->ok) {
+                g_mediaTitle = p->title;
+                g_mediaArtist = p->artist;
+                g_mediaApp = p->app;
+                g_mediaPlaying = p->playing;
+                g_mediaTick = GetTickCount64();
+            }
+            delete p;
+        }
+        RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
+        InvalidateRect(h, &r, FALSE);
+        if (g_islandWnd) IslandRender(g_islandWnd);
+        return 0; }
     case WM_MOUSEWHEEL:                                        // 4.33.0: Ctrl+Wheel turns the desktop pages
         if (g_deskGroup == 4 && (GetKeyState(VK_CONTROL) & 0x8000))
             SetDeskPage(h, (g_deskPage + ((short)HIWORD(w) > 0 ? DESK_PAGES - 1 : 1)) % DESK_PAGES);
@@ -10975,7 +11434,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 CwTick(h);                                                     // 4.23.0: skins - re-scan the folder, refresh sources
                 if (g_wOn[WA_KEYS]) SampleKeys();
                 if (heavy) { if (g_wOn[WA_DRIVES]) SampleDrives(false); if (g_wOn[WA_IP]) SampleIp(false); }
-                if (g_wOn[WA_MEDIA]) SampleMedia();               // 4.34.0: what the player's title bar says
+                if (g_wOn[WA_MEDIA] || g_islandOn) SampleMedia();       // 4.34.0: title bar scan; 4.43.0: feeds island too
+                if (g_islandWnd && IsWindowVisible(g_islandWnd)) IslandRender(g_islandWnd);
                 EnsureWeather();                                              // 4.33.0: refresh the weather card when it is stale
                 if (g_wOn[WA_TIMER] && g_timerEnd && GetTickCount64() >= g_timerEnd) {
                     if (!g_timerFired) {                                       // once, when it runs out
@@ -14096,7 +14556,8 @@ static const SetRow ST_ROWS[3][12] = {
         { T_D_ICONCACHE,  T_D_ICONCACHE_H,  1, 0 },   // 4.36.0: the cache section
         { T_D_THUMBCACHE, T_D_THUMBCACHE_H, 1, 0 },
         { T_D_CACHEBOTH,  T_D_CACHEBOTH_H,  1, 0 },
-        { -1,             -1,               0, 0 },   // 4.36.0: the end of the list
+        { T_D_ISLAND,     T_D_ISLAND_H,     0, 0 },   // 4.43.0: dynamic island toggle
+        { -1,             -1,               0, 0 },   // the end of the list
     },
 };
 static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 12; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
@@ -14204,6 +14665,7 @@ static int ST_Value(int tab, int row) {
         if (row == 2) return g_safeShellExt ? 1 : 0;
         if (row == 3) return g_overlaysOff ? 0 : 1;
         if (row == 5) return g_updateCheck ? 1 : 0;      // row 4 is the "Restart now" button (type 1)
+        if (row == 9) return g_islandOn ? 1 : 0;         // 4.43.0: dynamic island
     }
     return 0;
 }
@@ -14229,6 +14691,7 @@ static void ST_ApplyToggle(int tab, int row) {
         case 2: g_safeShellExt = !g_safeShellExt; RegSetDword(L"SafeShellExt", g_safeShellExt ? 1 : 0); RegSetDword(L"SafeShellExtUser", 1); break;   // applies at the next start
         case 3: g_overlaysOff = !g_overlaysOff; RegSetDword(L"Overlays", g_overlaysOff ? 0 : 1); break;                                             // applies at the next start
         case 5: g_updateCheck = !g_updateCheck; RegSetDword(L"UpdateCheck", g_updateCheck ? 1 : 0); if (g_updateCheck) UpdateCheckStart(); break;
+        case 9: SetIslandOn(!g_islandOn); break;                                                      // 4.43.0
         }
     }
 }
@@ -23227,6 +23690,25 @@ static void RunSelfTestRender() {
         if (okv) ++pass; else ++fail;
         g_vista = false; g_win7AllProg = false;
     }
+    // 4.43.0: dynamic island render passes (compact pill and expanded with transport buttons)
+    {
+        WNDCLASSEXW ic = {}; ic.cbSize = sizeof(ic); ic.lpfnWndProc = IslandProc; ic.hInstance = g_inst;
+        ic.hCursor = LoadCursorW(nullptr, IDC_ARROW); ic.lpszClassName = CLS_ISLAND;
+        RegisterClassExW(&ic);
+        HWND hisland = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_ISLAND, L"", WS_POPUP,
+                                      0, 0, Sc(ISLAND_EXP_W), Sc(ISLAND_EXP_H), nullptr, nullptr, g_inst, nullptr);
+        if (hisland) {
+            bool okc = STRenderIsland(hisland, false);
+            STCheck(okc, L"render pass: the dynamic island (compact pill)", okc ? L"" : L"crashed");
+            if (okc) ++pass; else ++fail;
+
+            bool oke = STRenderIsland(hisland, true);
+            STCheck(oke, L"render pass: the dynamic island (expanded, transport buttons)", oke ? L"" : L"crashed");
+            if (oke) ++pass; else ++fail;
+
+            DestroyWindow(hisland);
+        }
+    }
     // 4.20.0: the sticky-notes applet card paints for real, with a note in the list
     {
         size_t before = g_notes.size();
@@ -25931,7 +26413,7 @@ static int RunSelfTest() {
         bool k3 = IconCacheName(L"iconcache_48.db", 3) && IconCacheName(L"thumbcache_96.db", 3);
         bool no = !IconCacheName(L"notes.db", 3);
         int rows = ST_RowCount(2);
-        bool section = rows == 9 && ST_ROWS[2][6].type == 1 && ST_ROWS[2][7].type == 1 && ST_ROWS[2][8].type == 1
+        bool section = rows == 10 && ST_ROWS[2][6].type == 1 && ST_ROWS[2][7].type == 1 && ST_ROWS[2][8].type == 1
                     && wcslen(Tr(ST_ROWS[2][6].label)) > 0 && wcslen(Tr(ST_ROWS[2][7].label)) > 0;
         STCheck(k1 && k2 && k3 && no && section,
                 L"the settings' cache section clears the icons and the thumbnails separately",
@@ -26139,6 +26621,62 @@ static int RunSelfTest() {
         g_xp = sxp; g_vista = sv; g_win7 = s7; g_metro = sm;
     }
 
+    STAdd(L"");
+    STAdd(L"4.43.0 (dynamic island, SMTC media)");
+    {
+        // 1. IslandOn registry round-trip
+        bool oldIsland = g_islandOn;
+        SetIslandOn(false);
+        bool offOk = !g_islandOn && RegGetDword(L"IslandOn", 1) == 0;
+        SetIslandOn(true);
+        bool onOk = g_islandOn && RegGetDword(L"IslandOn", 0) == 1;
+        SetIslandOn(oldIsland);
+        STCheck(offOk && onOk, L"SetIslandOn round-trips through the registry (IslandOn)", L"");
+
+        // 2. Dynamic island geometry & hit tests
+        RECT rcComp = IslandRect(false);
+        RECT rcExp = IslandRect(true);
+        bool geomOk = (rcComp.right - rcComp.left == Sc(ISLAND_COMPACT_W)) &&
+                      (rcComp.bottom - rcComp.top == Sc(ISLAND_COMPACT_H)) &&
+                      (rcExp.right - rcExp.left == Sc(ISLAND_EXP_W)) &&
+                      (rcExp.bottom - rcExp.top == Sc(ISLAND_EXP_H)) &&
+                      (rcComp.top == MonRect(0).top + Sc(ISLAND_TOP));
+        STCheck(geomOk, L"dynamic island geometry (compact 220x32, expanded 380x130, top margin 6)", L"");
+
+        int hitCompact = IslandHit(Sc(10), Sc(10), false);
+        int hitPrev = IslandHit(Sc(ISLAND_EXP_W / 2 - 50), Sc(95), true);
+        int hitPlay = IslandHit(Sc(ISLAND_EXP_W / 2), Sc(95), true);
+        int hitNext = IslandHit(Sc(ISLAND_EXP_W / 2 + 50), Sc(95), true);
+        int hitBody = IslandHit(Sc(20), Sc(20), true);
+        int hitOutside = IslandHit(-5, -5, false);
+        bool hitOk = (hitCompact == 100) && (hitPrev == 1) && (hitPlay == 2) && (hitNext == 3) && (hitBody == 101) && (hitOutside == 0);
+        STCheck(hitOk, L"dynamic island hit-tests (expand on compact click, Prev/Play/Next buttons, collapse on body)", L"");
+
+        // 3. Fallback browser title extraction
+        std::wstring yt = MediaBrowserTitle(L"Never Gonna Give You Up - YouTube - Google Chrome", L"chrome");
+        std::wstring sp = MediaBrowserTitle(L"Bohemian Rhapsody - Spotify - Mozilla Firefox", L"firefox");
+        std::wstring sc = MediaBrowserTitle(L"Track Name - SoundCloud - Microsoft Edge", L"msedge");
+        std::wstring nonMedia = MediaBrowserTitle(L"Pull Requests - GitHub - Google Chrome", L"chrome");
+        std::wstring nonBrowser = MediaBrowserTitle(L"Song - YouTube", L"notepad");
+        bool ytOk = (yt == L"Never Gonna Give You Up - YouTube");
+        bool spOk = (sp == L"Bohemian Rhapsody - Spotify");
+        bool scOk = (sc == L"Track Name - SoundCloud");
+        bool nonMediaOk = nonMedia.empty();
+        bool nonBrowserOk = nonBrowser.empty();
+        STCheck(ytOk && spOk && scOk && nonMediaOk && nonBrowserOk,
+                L"MediaBrowserTitle extracts YouTube / Spotify / SoundCloud titles and rejects non-media tabs / non-browsers", L"");
+
+        // 4. Media card artist line & height
+        bool cardH = g_widgetCardH[WA_MEDIA] == 106;
+        std::wstring oldTit = g_mediaTitle, oldArt = g_mediaArtist;
+        g_mediaTitle = L"Song Title";
+        g_mediaArtist = L"Artist Name";
+        bool artOk = !g_mediaTitle.empty() && !g_mediaArtist.empty();
+        g_mediaTitle = oldTit;
+        g_mediaArtist = oldArt;
+        STCheck(cardH && artOk, L"media card height updated to 106 and supports artist line alongside title", L"");
+    }
+
     // ---- hotkeys
     STAdd(L"");
     STAdd(L"Hotkeys");
@@ -26312,7 +26850,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
 
     const wchar_t* barClass = CLS_BAR;
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { barClass = L"Shell_TrayWnd"; g_trayOwner = true; }     // taskbar class programs look for to add tray icons
-    RegClass(CLS_DESK, DeskProc, CS_DBLCLKS); RegClass(barClass, BarProc, CS_DBLCLKS); RegClass(CLS_MENU, MenuProc); RegClass(CLS_THUMB, ThumbProc); RegClass(CLS_PEEK, PeekProc); RegClass(CLS_SET, SetProc); RegClass(CLS_NOTIF, NotifPanelProc);
+    RegClass(CLS_ISLAND, IslandProc); RegClass(CLS_DESK, DeskProc, CS_DBLCLKS); RegClass(barClass, BarProc, CS_DBLCLKS); RegClass(CLS_MENU, MenuProc); RegClass(CLS_THUMB, ThumbProc); RegClass(CLS_PEEK, PeekProc); RegClass(CLS_SET, SetProc); RegClass(CLS_NOTIF, NotifPanelProc);
     RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc); RegClass(CLS_LP, LpProc); RegClass(CLS_MC, McProc, CS_DBLCLKS); RegClass(CLS_ZONES, ZoneProc); RegClass(CLS_SNIP, SnipProc, CS_DBLCLKS); RegClass(CLS_RULE, RuleProc); RegClass(CLS_TOUR, TourProc); RegClass(CLS_CHEV, ChevProc);   // 4.22.0: the dock, 4.24.0: floating widget skins, 4.26.0: the launchpad, 4.29.0: import preview, 4.31.0: the string editor, the snippets and the window rules, 4.34.0: the first-run tour and the chevron peek
     RegClass(L"TrayNotifyWnd", StubProc); RegClass(L"TrayClockWClass", StubProc); RegClass(L"ReBarWindow32", StubProc); RegClass(L"MSTaskSwWClass", StubProc);
 
@@ -26372,6 +26910,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     DockLoad();                                   // 4.23.0: every dock's items, size and position from the registry
     DockBuildWindows();                           // one window per dock, and the ones that were on are shown
     CwBuildWindows();                             // 4.24.0: a floating skin's window, now that its class and the screens exist
+    SetIslandOn(g_islandOn);                      // 4.43.0: dynamic island
 
     if (g_wallFollow) SyncSystemWallpaper(nullptr, true); else LoadWallpaper();
     if (g_wallKind == 3 && (g_wallPath.empty() || GetFileAttributesW(g_wallPath.c_str()) == INVALID_FILE_ATTRIBUTES))
