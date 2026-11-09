@@ -1413,6 +1413,9 @@ static bool VolAttach() {
     if (FAILED(hr)) { g_epv = nullptr; return false; }
     return true;
 }
+static bool g_islandOn = true;
+static void IslandShowHud(int type, int val);
+
 static void VolChange(int deltaPct) {
     if (!g_epv && !VolAttach()) return;
     float v = 0;
@@ -1420,6 +1423,8 @@ static void VolChange(int deltaPct) {
     v += deltaPct / 100.f; if (v < 0) v = 0; if (v > 1) v = 1;
     g_epv->SetMasterVolumeLevelScalar(v, nullptr);
     if (deltaPct > 0) g_epv->SetMute(FALSE, nullptr);
+    int vp = (int)(v * 100 + 0.5f);
+    if (g_islandOn) IslandShowHud(1, vp);
 }
 static void VolToggleMute() {
     if (!g_epv && !VolAttach()) return;
@@ -5242,7 +5247,7 @@ static void RunEntry(const Entry& e) {
 static void VolSetPct(int pct);
 static void BrightApply(int pct);
 static void SetWindowsAppMode(bool light);
-static bool g_islandOn = true;
+
 static void SetIslandOn(bool on);
 static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     if (n == L"lock") LockWorkStation();
@@ -7939,12 +7944,14 @@ struct SmtcPkg {
     std::wstring title, artist, app;
     bool playing = false;
     int posSec = 0, endSec = 0;
+    std::vector<BYTE> thumbBytes;
 };
 static HANDLE g_smtcThread = nullptr;
 static bool g_smtcRunning = false;
 static bool g_smtcStop = false;
 static HANDLE g_smtcWakeEvent = nullptr;
 static LONG g_smtcPendingCmd = 0;
+static LONG g_smtcPendingSeek = -1;
 
 static void SmtcMediaCommand(int cmd) {
     if (cmd < 1 || cmd > 4) return;
@@ -7954,6 +7961,14 @@ static void SmtcMediaCommand(int cmd) {
     } else {
         static const int appCmds[4] = { 11, 14, 12, 13 };
         SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, appCmds[cmd - 1]));
+    }
+}
+
+static void SmtcMediaSeek(int sec) {
+    if (sec < 0) return;
+    if (g_smtcRunning && g_smtcWakeEvent) {
+        InterlockedExchange(&g_smtcPendingSeek, sec);
+        SetEvent(g_smtcWakeEvent);
     }
 }
 
@@ -8007,6 +8022,13 @@ static DWORD WINAPI SmtcThread(LPVOID) {
                     cmd = 0;
                 }
 
+                int seek = InterlockedExchange(&g_smtcPendingSeek, -1);
+                if (best && seek >= 0) {
+                    try {
+                        best.TryChangePlaybackPositionAsync((int64_t)seek * 10000000LL).get();
+                    } catch (...) {}
+                }
+
                 if (best) {
                     auto props = best.TryGetMediaPropertiesAsync().get();
                     if (props) {
@@ -8023,6 +8045,25 @@ static DWORD WINAPI SmtcThread(LPVOID) {
                                 endSec = (int)(tl.EndTime().count() / 10000000);
                             }
                         } catch (...) {}
+
+                        std::vector<BYTE> thumbBytes;
+                        try {
+                            auto thumb = props.Thumbnail();
+                            if (thumb) {
+                                auto stream = thumb.OpenReadAsync().get();
+                                if (stream) {
+                                    uint64_t sz = stream.Size();
+                                    if (sz > 0 && sz < 3 * 1024 * 1024) {
+                                        winrt::Windows::Storage::Streams::DataReader rdr(stream);
+                                        rdr.LoadAsync((uint32_t)sz).get();
+                                        std::vector<uint8_t> buf((size_t)sz);
+                                        rdr.ReadBytes(buf);
+                                        thumbBytes = std::move(buf);
+                                    }
+                                }
+                            }
+                        } catch (...) {}
+
                         if (!tit.empty()) {
                             SmtcPkg* pkg = new SmtcPkg();
                             pkg->ok = true;
@@ -8036,6 +8077,7 @@ static DWORD WINAPI SmtcThread(LPVOID) {
                             pkg->playing = playing;
                             pkg->posSec = posSec;
                             pkg->endSec = endSec;
+                            pkg->thumbBytes = std::move(thumbBytes);
                             if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
                             posted = true;
                         }
@@ -8084,6 +8126,18 @@ static const wchar_t* CLS_ISLAND = L"StarDesktopIsland";
 static HWND g_islandWnd = nullptr;
 static bool g_islandExpanded = false;
 
+// 4.44.0: Animation, HUD overlay, Album art, Scrubbing
+static double g_islandAnimProg = 0.0;    // 0.0 = compact, 1.0 = expanded
+static int    g_islandAnimTarget = 0;    // 0 = compact, 1 = expanded
+static ULONGLONG g_islandAnimStart = 0;
+static bool   g_islandAnimating = false;
+
+static int g_islandHudType = 0;          // 0 = none, 1 = volume, 2 = brightness
+static int g_islandHudVal = 0;           // 0-100
+static ULONGLONG g_islandHudTick = 0;    // tick when HUD was triggered
+
+static Gdiplus::Bitmap* g_mediaThumb = nullptr;
+
 static const int ISLAND_COMPACT_W = 220;
 static const int ISLAND_COMPACT_H = 32;
 static const int ISLAND_EXP_W = 380;
@@ -8091,14 +8145,57 @@ static const int ISLAND_EXP_H = 130;
 static const int ISLAND_TOP = 6;
 
 static RECT IslandRect(bool expanded) {
-    int w = Sc(expanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
-    int h = Sc(expanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
+    int w, h;
+    if (g_islandAnimating && g_anim) {
+        w = (int)(Sc(ISLAND_COMPACT_W) + (Sc(ISLAND_EXP_W) - Sc(ISLAND_COMPACT_W)) * g_islandAnimProg);
+        h = (int)(Sc(ISLAND_COMPACT_H) + (Sc(ISLAND_EXP_H) - Sc(ISLAND_COMPACT_H)) * g_islandAnimProg);
+    } else {
+        w = Sc(expanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
+        h = Sc(expanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
+    }
     RECT pr = MonRect(0);
     int cx = (pr.left + pr.right) / 2;
     int x = cx - w / 2;
     int y = pr.top + Sc(ISLAND_TOP);
     RECT r = { x, y, x + w, y + h };
     return r;
+}
+
+static void IslandRender(HWND h);
+
+static void IslandShowHud(int type, int val) {
+    if (val < 0) val = 0; if (val > 100) val = 100;
+    g_islandHudType = type;
+    g_islandHudVal = val;
+    g_islandHudTick = GetTickCount64();
+    if (g_islandWnd) {
+        if (!IsWindowVisible(g_islandWnd)) ShowWindow(g_islandWnd, SW_SHOWNOACTIVATE);
+        IslandRender(g_islandWnd);
+    }
+}
+
+static void SetMediaThumb(const std::vector<BYTE>& bytes) {
+    if (g_mediaThumb) { delete g_mediaThumb; g_mediaThumb = nullptr; }
+    if (bytes.empty()) return;
+    HGLOBAL hMem = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+    if (hMem) {
+        void* ptr = GlobalLock(hMem);
+        if (ptr) {
+            memcpy(ptr, bytes.data(), bytes.size());
+            GlobalUnlock(hMem);
+            IStream* stream = nullptr;
+            if (SUCCEEDED(CreateStreamOnHGlobal(hMem, TRUE, &stream))) {
+                g_mediaThumb = new Bitmap(stream);
+                stream->Release();
+                if (g_mediaThumb && g_mediaThumb->GetLastStatus() != Ok) {
+                    delete g_mediaThumb;
+                    g_mediaThumb = nullptr;
+                }
+            }
+        } else {
+            GlobalFree(hMem);
+        }
+    }
 }
 
 static std::wstring FormatSecs(int secs) {
@@ -8115,6 +8212,13 @@ static int IslandHit(int x, int y, bool expanded) {
     int h = Sc(expanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
     if (x < 0 || y < 0 || x >= w || y >= h) return 0;
     if (!expanded) return 100;
+
+    int barX = g_mediaThumb ? Sc(68) : Sc(20);
+    int barW = w - (g_mediaThumb ? Sc(86) : Sc(40));
+    int barY = Sc(71);
+    if (g_mediaEndSec > 0 && x >= barX && x <= barX + barW && y >= barY - Sc(5) && y <= barY + Sc(9)) {
+        return 4; // Seek
+    }
 
     int bw = Sc(54), bh = Sc(28), by = Sc(88);
     int gap = Sc(12);
@@ -8134,9 +8238,13 @@ static void RoundRectPath(GraphicsPath& path, REAL x, REAL y, REAL w, REAL h, RE
 
 static void IslandRender(HWND h) {
     if (!h) return;
-    bool exp = g_islandExpanded;
-    int w = Sc(exp ? ISLAND_EXP_W : ISLAND_COMPACT_W);
-    int ht = Sc(exp ? ISLAND_EXP_H : ISLAND_COMPACT_H);
+    bool exp = g_islandExpanded || (g_islandAnimating && g_islandAnimProg > 0.4);
+    int w = Sc(g_islandExpanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
+    int ht = Sc(g_islandExpanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
+    if (g_islandAnimating && g_anim) {
+        w = (int)(Sc(ISLAND_COMPACT_W) + (Sc(ISLAND_EXP_W) - Sc(ISLAND_COMPACT_W)) * g_islandAnimProg);
+        ht = (int)(Sc(ISLAND_COMPACT_H) + (Sc(ISLAND_EXP_H) - Sc(ISLAND_COMPACT_H)) * g_islandAnimProg);
+    }
     if (w <= 0 || ht <= 0) return;
 
     HDC sdc = GetDC(nullptr);
@@ -8155,14 +8263,15 @@ static void IslandRender(HWND h) {
             g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
             g.Clear(Color(0, 0, 0, 0));
 
-            REAL radius = exp ? (REAL)Sc(20) : (REAL)(ht / 2);
+            // Pill background
+            REAL radius = exp ? (REAL)Sc(18) : (REAL)(ht / 2);
             GraphicsPath path;
             RoundRectPath(path, 0.f, 0.f, (REAL)w, (REAL)ht, radius);
 
-            SolidBrush bgBrush(Color(245, 12, 12, 14));
+            SolidBrush bgBrush(Color(exp ? 245 : 230, 16, 16, 18));
             g.FillPath(&bgBrush, &path);
 
-            Pen borderPen(Color(50, 255, 255, 255), 1.0f);
+            Pen borderPen(Color(60, 255, 255, 255), 1.0f);
             g.DrawPath(&borderPen, &path);
 
             std::wstring tit = !g_mediaTitle.empty() ? g_mediaTitle : g_mediaTrack;
@@ -8170,36 +8279,74 @@ static void IslandRender(HWND h) {
             std::wstring app = g_mediaApp;
 
             if (!exp) {
-                const wchar_t* glyph = g_mediaPlaying ? L"\x25B6" : L"\x25AE\x25AE";
-                DrawTextC(g, glyph, RGB(0x3B, 0x82, 0xF6), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(18), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter);
+                if (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick <= 1500)) {
+                    // Volume or Brightness HUD
+                    const wchar_t* icon = (g_islandHudType == 1) ? L"\x25D8" : L"\x2600";
+                    DrawTextC(g, icon, RGB(0x3B, 0x82, 0xF6), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(20), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter);
 
-                std::wstring label = tit.empty() ? L"No media playing" : tit;
-                if (!art.empty()) label += L" \u2014 " + art;
-                DrawTextC(g, label, RGB(240, 240, 240), RectF((REAL)Sc(30), (REAL)Sc(6), (REAL)(w - Sc(42)), (REAL)Sc(20)), 9.5f, false, StringAlignmentNear);
+                    int trackX = Sc(34), trackY = Sc(13), trackW = w - Sc(86), trackH = Sc(6);
+                    GraphicsPath tp; RoundRectPath(tp, (REAL)trackX, (REAL)trackY, (REAL)trackW, (REAL)trackH, (REAL)Sc(3));
+                    SolidBrush tbg(Color(50, 255, 255, 255));
+                    g.FillPath(&tbg, &tp);
+
+                    float pct = g_islandHudVal / 100.f;
+                    if (pct < 0.f) pct = 0.f; if (pct > 1.f) pct = 1.f;
+                    int fillW = (int)(trackW * pct);
+                    if (fillW > 0) {
+                        GraphicsPath fp; RoundRectPath(fp, (REAL)trackX, (REAL)trackY, (REAL)fillW, (REAL)trackH, (REAL)Sc(3));
+                        SolidBrush fbg(Color(230, 255, 255, 255));
+                        g.FillPath(&fbg, &fp);
+                    }
+
+                    wchar_t valBuf[16]; swprintf_s(valBuf, L"%d%%", g_islandHudVal);
+                    DrawTextC(g, valBuf, RGB(220, 220, 220), RectF((REAL)(w - Sc(48)), (REAL)Sc(6), (REAL)Sc(40), (REAL)Sc(20)), 8.5f, false, StringAlignmentFar);
+                } else {
+                    const wchar_t* glyph = g_mediaPlaying ? L"\x25B6" : L"\x25AE\x25AE";
+                    DrawTextC(g, glyph, RGB(0x3B, 0x82, 0xF6), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(18), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter);
+
+                    std::wstring label = tit.empty() ? L"No media playing" : tit;
+                    if (!art.empty()) label += L" \u2014 " + art;
+                    DrawTextC(g, label, RGB(240, 240, 240), RectF((REAL)Sc(30), (REAL)Sc(6), (REAL)(w - Sc(42)), (REAL)Sc(20)), 9.5f, false, StringAlignmentNear);
+                }
             } else {
-                DrawTextC(g, L"Now playing", RGB(150, 150, 150), RectF((REAL)Sc(20), (REAL)Sc(14), (REAL)Sc(180), (REAL)Sc(18)), 9.f, false, StringAlignmentNear);
+                DrawTextC(g, L"Now playing", RGB(150, 150, 150), RectF((REAL)Sc(20), (REAL)Sc(10), (REAL)Sc(140), (REAL)Sc(16)), 8.5f, false, StringAlignmentNear);
                 if (!app.empty()) {
-                    DrawTextC(g, app, RGB(140, 140, 140), RectF((REAL)(w - Sc(160)), (REAL)Sc(14), (REAL)Sc(140), (REAL)Sc(18)), 9.f, false, StringAlignmentFar);
+                    DrawTextC(g, app, RGB(140, 140, 140), RectF((REAL)(w - Sc(160)), (REAL)Sc(10), (REAL)Sc(140), (REAL)Sc(16)), 8.5f, false, StringAlignmentFar);
+                }
+
+                int textX = Sc(20);
+                int textW = w - Sc(40);
+
+                if (g_mediaThumb) {
+                    int thX = Sc(18), thY = Sc(26), thW = Sc(44), thH = Sc(44);
+                    GraphicsPath tp; RoundRectPath(tp, (REAL)thX, (REAL)thY, (REAL)thW, (REAL)thH, (REAL)Sc(6));
+                    g.SetClip(&tp, CombineModeReplace);
+                    g.DrawImage(g_mediaThumb, thX, thY, thW, thH);
+                    g.ResetClip();
+                    Pen tborder(Color(60, 255, 255, 255), 1.0f);
+                    g.DrawPath(&tborder, &tp);
+
+                    textX = Sc(68);
+                    textW = w - Sc(86);
                 }
 
                 std::wstring showTit = tit.empty() ? L"Nothing playing" : tit;
-                DrawTextC(g, showTit, RGB(255, 255, 255), RectF((REAL)Sc(20), (REAL)Sc(34), (REAL)(w - Sc(40)), (REAL)Sc(24)), 12.f, true, StringAlignmentNear);
+                DrawTextC(g, showTit, RGB(255, 255, 255), RectF((REAL)textX, (REAL)Sc(26), (REAL)textW, (REAL)Sc(22)), 11.5f, true, StringAlignmentNear);
 
                 std::wstring showArt = art.empty() ? (app.empty() ? L"StarDesktop" : app) : art;
-                DrawTextC(g, showArt, RGB(170, 170, 170), RectF((REAL)Sc(20), (REAL)Sc(56), (REAL)(w - Sc(40)), (REAL)Sc(18)), 9.5f, false, StringAlignmentNear);
+                DrawTextC(g, showArt, RGB(170, 170, 170), RectF((REAL)textX, (REAL)Sc(48), (REAL)textW, (REAL)Sc(18)), 9.5f, false, StringAlignmentNear);
 
                 // Timeline progress bar
                 if (g_mediaEndSec > 0) {
-                    int barX = Sc(20);
-                    int barW = w - Sc(40);
-                    int barY = Sc(73);
+                    int barX = textX;
+                    int barW = textW;
+                    int barY = Sc(71);
                     int barH = Sc(3);
                     SolidBrush bgTrk(Color(45, 255, 255, 255));
                     g.FillRectangle(&bgTrk, (REAL)barX, (REAL)barY, (REAL)barW, (REAL)barH);
 
                     float pct = (float)g_mediaPosSec / (float)g_mediaEndSec;
-                    if (pct < 0.f) pct = 0.f;
-                    if (pct > 1.f) pct = 1.f;
+                    if (pct < 0.f) pct = 0.f; if (pct > 1.f) pct = 1.f;
                     int fillW = (int)(barW * pct);
                     if (fillW > 0) {
                         SolidBrush fillBr(Color(220, 59, 130, 246));
@@ -8208,8 +8355,8 @@ static void IslandRender(HWND h) {
 
                     std::wstring strPos = FormatSecs(g_mediaPosSec);
                     std::wstring strEnd = FormatSecs(g_mediaEndSec);
-                    DrawTextC(g, strPos, RGB(140, 140, 140), RectF((REAL)barX, (REAL)(barY + Sc(3)), (REAL)Sc(50), (REAL)Sc(11)), 7.5f, false, StringAlignmentNear);
-                    DrawTextC(g, strEnd, RGB(140, 140, 140), RectF((REAL)(barX + barW - Sc(50)), (REAL)(barY + Sc(3)), (REAL)Sc(50), (REAL)Sc(11)), 7.5f, false, StringAlignmentFar);
+                    DrawTextC(g, strPos, RGB(140, 140, 140), RectF((REAL)barX, (REAL)(barY + Sc(3)), (REAL)Sc(45), (REAL)Sc(11)), 7.5f, false, StringAlignmentNear);
+                    DrawTextC(g, strEnd, RGB(140, 140, 140), RectF((REAL)(barX + barW - Sc(45)), (REAL)(barY + Sc(3)), (REAL)Sc(45), (REAL)Sc(11)), 7.5f, false, StringAlignmentFar);
                 }
 
                 int bw = Sc(54), bh = Sc(28), by = Sc(88);
@@ -8265,13 +8412,40 @@ static bool STRenderIsland(HWND h, bool expanded) {
     return true;
 }
 
+static void IslandStartExpand(HWND h) {
+    if (g_islandExpanded && !g_islandAnimating) return;
+    g_islandExpanded = true;
+    SetCapture(h);
+    if (!g_anim) {
+        g_islandAnimating = false;
+        g_islandAnimProg = 1.0;
+        RECT r = IslandRect(true);
+        SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+        IslandRender(h);
+        return;
+    }
+    g_islandAnimating = true;
+    g_islandAnimTarget = 1;
+    g_islandAnimStart = GetTickCount64();
+    SetTimer(h, 2, 15, nullptr);
+}
+
 static void IslandCollapse(HWND h) {
-    if (!g_islandExpanded) return;
+    if (!g_islandExpanded && !g_islandAnimating) return;
     ReleaseCapture();
     g_islandExpanded = false;
-    RECT r = IslandRect(false);
-    SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
-    IslandRender(h);
+    if (!g_anim) {
+        g_islandAnimating = false;
+        g_islandAnimProg = 0.0;
+        RECT r = IslandRect(false);
+        SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+        IslandRender(h);
+        return;
+    }
+    g_islandAnimating = true;
+    g_islandAnimTarget = 0;
+    g_islandAnimStart = GetTickCount64();
+    SetTimer(h, 2, 15, nullptr);
 }
 
 static void SetIslandOn(bool on);
@@ -8280,34 +8454,84 @@ static HWND IslandMakeWindow();
 static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE:
-        SetTimer(h, 1, 1000, nullptr);
+        SetTimer(h, 1, 200, nullptr);
         return 0;
     case WM_TIMER: {
-        bool hasMedia = (!g_mediaTitle.empty() || !g_mediaTrack.empty()) && (g_mediaTick && (GetTickCount64() - g_mediaTick <= 20000));
-        if (g_islandOn && hasMedia) {
-            if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
+        if (w == 2) {
+            ULONGLONG dt = GetTickCount64() - g_islandAnimStart;
+            double t = dt / 120.0;
+            if (t >= 1.0) {
+                t = 1.0;
+                KillTimer(h, 2);
+                g_islandAnimating = false;
+                g_islandAnimProg = g_islandAnimTarget ? 1.0 : 0.0;
+            } else {
+                double ease = AnimEase(t);
+                g_islandAnimProg = g_islandAnimTarget ? ease : (1.0 - ease);
+            }
+            RECT r = IslandRect(g_islandExpanded);
+            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
             IslandRender(h);
-        } else if (g_islandOn && !hasMedia) {
-            if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+            return 0;
+        }
+        if (w == 1) {
+            if (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick > 1500)) {
+                g_islandHudType = 0;
+                IslandRender(h);
+            }
+            bool hasMedia = (!g_mediaTitle.empty() || !g_mediaTrack.empty()) && (g_mediaTick && (GetTickCount64() - g_mediaTick <= 20000));
+            bool hasHud = (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick <= 1500));
+            if (g_islandOn && (hasMedia || hasHud)) {
+                if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
+                IslandRender(h);
+            } else if (g_islandOn && !hasMedia && !hasHud) {
+                if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+            }
+            return 0;
         }
         return 0;
     }
     case WM_LBUTTONDOWN: {
         int hit = IslandHit((short)LOWORD(l), (short)HIWORD(l), g_islandExpanded);
         if (hit == 100) {
-            g_islandExpanded = true;
-            RECT r = IslandRect(true);
-            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
-            IslandRender(h);
-            SetCapture(h);
+            IslandStartExpand(h);
         } else if (hit == 1) {
             SmtcMediaCommand(1);
         } else if (hit == 2) {
             SmtcMediaCommand(2);
         } else if (hit == 3) {
             SmtcMediaCommand(3);
+        } else if (hit == 4 && g_islandExpanded && g_mediaEndSec > 0) {
+            int w = Sc(ISLAND_EXP_W);
+            int barX = g_mediaThumb ? Sc(68) : Sc(20);
+            int barW = w - (g_mediaThumb ? Sc(86) : Sc(40));
+            int clickX = (short)LOWORD(l);
+            float pct = (float)(clickX - barX) / (float)barW;
+            if (pct < 0.f) pct = 0.f; if (pct > 1.f) pct = 1.f;
+            int targetSec = (int)(pct * g_mediaEndSec);
+            g_mediaPosSec = targetSec;
+            SmtcMediaSeek(targetSec);
+            IslandRender(h);
         } else if (hit == 101 || (g_islandExpanded && hit == 0)) {
             IslandCollapse(h);
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE: {
+        if ((w & MK_LBUTTON) && g_islandExpanded && g_mediaEndSec > 0) {
+            int y = (short)HIWORD(l);
+            if (y >= Sc(60) && y <= Sc(85)) {
+                int w = Sc(ISLAND_EXP_W);
+                int barX = g_mediaThumb ? Sc(68) : Sc(20);
+                int barW = w - (g_mediaThumb ? Sc(86) : Sc(40));
+                int clickX = (short)LOWORD(l);
+                float pct = (float)(clickX - barX) / (float)barW;
+                if (pct < 0.f) pct = 0.f; if (pct > 1.f) pct = 1.f;
+                int targetSec = (int)(pct * g_mediaEndSec);
+                g_mediaPosSec = targetSec;
+                SmtcMediaSeek(targetSec);
+                IslandRender(h);
+            }
         }
         return 0;
     }
@@ -11463,6 +11687,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         SmtcPkg* p = (SmtcPkg*)l;
         if (p) {
             if (p->ok) {
+                if (p->title != g_mediaTitle) SetMediaThumb(p->thumbBytes);
                 g_mediaTitle = p->title;
                 g_mediaArtist = p->artist;
                 g_mediaApp = p->app;
@@ -11470,6 +11695,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_mediaPosSec = p->posSec;
                 g_mediaEndSec = p->endSec;
                 g_mediaTick = GetTickCount64();
+            } else {
+                SetMediaThumb({});
             }
             delete p;
         }
@@ -15453,7 +15680,7 @@ static DWORD WINAPI BrightWriteThread(LPVOID) {      // applies the latest reque
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         LONG t = InterlockedExchange(&g_brTarget, -1);
-        if (t >= 0) { __try { WmiSetBrightness((int)t); } __except (EXCEPTION_EXECUTE_HANDLER) {} continue; }
+        if (t >= 0) { __try { WmiSetBrightness((int)t); } __except (EXCEPTION_EXECUTE_HANDLER) {} if (g_islandOn) IslandShowHud(2, (int)t); continue; }
         InterlockedExchange(&g_brBusy, 0);
         if (g_brTarget >= 0 && InterlockedCompareExchange(&g_brBusy, 1, 0) == 0) continue;
         break;
@@ -26778,6 +27005,18 @@ static int RunSelfTest() {
         SmtcMediaCommand(0); // must safely no-op
         SmtcMediaCommand(99); // must safely no-op
         STCheck(fmtOk, L"SMTC timeline formatting and command boundary safety", L"");
+
+        // 4.44.0 checks: Interactive seeking, HUD timer, and Animation ease progress
+        int oldEnd = g_mediaEndSec;
+        g_mediaEndSec = 200;
+        int hitSeek = IslandHit(Sc(100), Sc(71), true);
+        g_mediaEndSec = oldEnd;
+        IslandShowHud(1, 45);
+        bool hudOk = (g_islandHudType == 1) && (g_islandHudVal == 45) && (g_islandHudTick > 0);
+        g_islandHudType = 0;
+        double a0 = AnimEase(0.0), aHalf = AnimEase(0.5), a1 = AnimEase(1.0);
+        bool animOk = (a0 == 0.0) && (a1 == 1.0) && (aHalf > 0.5); // ease-out starts fast
+        STCheck((hitSeek == 4) && hudOk && animOk, L"4.44.0 island interactive seeking, HUD overlay, and smooth animation easing", L"");
 
         // 3. Fallback browser title extraction
         std::wstring yt = MediaBrowserTitle(L"Never Gonna Give You Up - YouTube - Google Chrome", L"chrome");
