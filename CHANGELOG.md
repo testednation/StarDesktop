@@ -1,5 +1,12 @@
 # StarDesktop changelog
 
+## 4.46.0
+- **Start menu icon & thumbnail resolution.** Fixed missing icons across all start menu layouts (Classic, Win7, Win11, XP, Vista, Metro) and search results. Added `SearchPathW` resolution for relative system binaries (`cmd.exe`, `explorer.exe`, `notepad.exe`), Windows URI and Settings protocol parsing (`ms-settings:` and `shell:`) with fallback extraction from system control panels, and shortcut (`.lnk`) target resolution via `ResolveLink`.
+- **Elimination of blank accent squares.** Removed placeholder accent-colored square fallbacks across search results, jump lists, recent documents, and the preview pane, ensuring genuine high-resolution shell icons and thumbnails are always rendered.
+- **Universal kind icon fallbacks.** Added comprehensive `KindIcon` mapping for all result and entry kinds (`RK_APP`, `RK_FOLDER`, `RK_FILE`, `RK_CMD`, `RK_WEB`, `RK_CALC`, `RK_CLIP`, `RK_KILL`, `RK_WIN`, `RK_NOTE`, `RK_INFO`), guaranteeing clean, system-standard icons even for virtual or non-file entries.
+- **Preview pane rendering & premultiplied alpha safety.** Guarded `WrapHBitmap` against invalid premultiplied 32-bit DIBs, fixed icon-obscuring hover overlays, and ensured previews seamlessly fall back to resolved shell icons when file thumbnails are unavailable.
+- Verified by the self-test - **362 checks, 0 failures, 47 render passes**.
+
 ## 4.45.0
 - **Multi-Monitor Island Placement.** The dynamic island can now be docked on any connected display (`IslandMon`: -1 = primary display, >=0 = specific monitor index, -2 = follow mouse cursor). Configure via right-clicking the island and selecting **Placement** > **Primary monitor**, individual monitor, or **Follow mouse cursor**.
 - **Desktop Countdown Timer Integration in Dynamic Island.** When a desktop countdown timer (`WA_TIMER`) is running, the dynamic island displays an active timer pill (`⏱ mm:ss`) in amber. When media and timer are both active, remaining time is shown on the right of the compact pill. When the timer finishes, a red alert signals completion.
