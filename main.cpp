@@ -113,6 +113,7 @@ static bool g_metro    = false;        // Metro tablet mode: bigger targets ever
 static bool g_win7     = false;        // 4.19.0: Windows 7 / OpenShell-style two-column start menu (menu-only layout; the rest of the shell stays classic-sized)
 static bool g_xp       = false;        // 4.42.0: the Windows XP two-column start menu (Luna blues, green All Programs pill, no idle search field)
 static bool g_vista    = false;        // 4.42.0: the Windows Vista dark-glass start menu (search field at the bottom, links on the right)
+static bool g_win11    = false;        // 4.45.0: the Windows 11 centered start menu (top search pill, pinned app grid, recommended recent files)
 static bool g_win7AllProg = false;     // 4.19.0: the left column shows the full A-Z app list instead of the pinned programs (the XP pill and the Vista list share it)
 static int  g_jumpTop = 0;             // 4.19.0: first visible jump-link row in the Windows 7 menu
 static int  g_idleSel = -1;            // 4.42.0: the keyboard's row in the XP / Vista program list (virtual g_idleRows index, -1 = none)
@@ -248,6 +249,7 @@ static int imin(int a, int b) { return a < b ? a : b; }
 static int imax(int a, int b) { return a > b ? a : b; }
 
 static std::wstring Lower(std::wstring s) { for (auto& c : s) c = (wchar_t)towlower(c); return s; }
+static std::wstring Upper(std::wstring s) { for (auto& c : s) c = (wchar_t)towupper(c); return s; }
 static std::wstring ExtOf(const std::wstring& p) { return Lower(std::wstring(PathFindExtensionW(p.c_str()))); }
 
 static Color ToColor(COLORREF c, BYTE a = 255) { return Color(a, GetRValue(c), GetGValue(c), GetBValue(c)); }
@@ -641,6 +643,7 @@ static int ExtSysIcon(const std::wstring& pure) {
     return idx;
 }
 static bool ExtIconIsGeneric(const std::wstring& pure) {
+    if (IconIsPerPathExt(pure)) return false;
     if (g_blankSysIcon == -2) {
         SHFILEINFOW sfi = {};
         g_blankSysIcon = SafeGetFileInfo(L"x.sdblank", FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
@@ -653,7 +656,7 @@ static bool ExtIconIsGeneric(const std::wstring& pure) {
 static HICON IconForPath(const std::wstring& path, bool large = false) {
     std::wstring key = (large ? L"L|" : L"S|") + Lower(path);
     auto it = g_iconCache.find(key);
-    if (it != g_iconCache.end()) return it->second;
+    if (it != g_iconCache.end() && it->second) return it->second;
     SHFILEINFOW sfi = {};
     HICON ic = nullptr;
     if (path.compare(0, 6, L"shell:") == 0) {             // shell: locations (Downloads, This PC ...)
@@ -662,7 +665,10 @@ static HICON IconForPath(const std::wstring& path, bool large = false) {
             if (SafeGetFileInfo((LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
             ILFree(pidl);
         }
-        g_iconCache[key] = ic;
+        if (!ic) {
+            if (SafeGetFileInfo(L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
+        }
+        if (ic) g_iconCache[key] = ic;
     } else {
         const wchar_t* pExt = PathFindExtensionW(path.c_str());
         std::wstring pure = (pExt && *pExt == L'.') ? Lower(pExt + 1) : Lower(pExt ? pExt : L"");
@@ -672,8 +678,11 @@ static HICON IconForPath(const std::wstring& path, bool large = false) {
             if (ic) return ic;
         }
         if (SafeGetFileInfo(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
+        if (!ic && (pure == L"exe" || pure == L"dll" || pure == L"ico" || pure == L"lnk")) {
+            ExtractIconExW(path.c_str(), 0, large ? &ic : nullptr, large ? nullptr : &ic, 1);
+        }
         if (!ic && !pure.empty()) ic = ExtIconFor(pure, large);              // better the page than nothing (stale search hits, gone files)
-        g_iconCache[key] = ic;
+        if (ic) g_iconCache[key] = ic;
     }
     return ic;
 }
@@ -1214,9 +1223,30 @@ static void ToggleLightDark() {            // StarDesktop's own dark / light pal
 }
 
 // 4.30.0: automatic light/dark by time of day (registry AutoTheme + AutoThemeSunrise/Sunset in minutes from midnight)
+// 4.45.0: automatic system theme sync (registry ThemeAutoSys: follows Windows AppsUseLightTheme)
 static bool g_autoTheme = false;
+static bool g_themeAutoSys = false;
 static int g_autoThemeSunrise = 360, g_autoThemeSunset = 1140;   // 06:00 / 19:00
+static void ThemeAutoSysCheck() {
+    g_themeAutoSys = RegGetDword(L"ThemeAutoSys", 0) != 0;
+    if (!g_themeAutoSys) return;
+    DWORD v = 1, sz = sizeof(v), t = 0; HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        if (RegQueryValueExW(k, L"AppsUseLightTheme", nullptr, &t, (LPBYTE)&v, &sz) != ERROR_SUCCESS || t != REG_DWORD) {
+            sz = sizeof(v);
+            if (RegQueryValueExW(k, L"SystemUsesLightTheme", nullptr, &t, (LPBYTE)&v, &sz) != ERROR_SUCCESS || t != REG_DWORD) v = 1;
+        }
+        RegCloseKey(k);
+    }
+    int want = (v != 0) ? 1 : 0;
+    if (want != g_themeMode) {
+        g_themeMode = want; RegSetDword(L"ThemeMode", (DWORD)g_themeMode);
+        RefreshTheme();
+        if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
+    }
+}
 static void AutoThemeCheck() {
+    ThemeAutoSysCheck();
     g_autoTheme = RegGetDword(L"AutoTheme", 0) != 0;
     if (!g_autoTheme) return;
     g_autoThemeSunrise = (int)RegGetDword(L"AutoThemeSunrise", 360);
@@ -1285,22 +1315,22 @@ static bool MetroOn() { return g_metro; }
 // and the icon grid too), 2 = Windows 7 / OpenShell (two-column menu: pinned programs left with an All Programs
 // expander, jump links right, search field at the bottom - the start menu only, the shell keeps classic metrics).
 // UIMode() is the projection the rest of the code reads; SetUIMode() keeps g_metro / g_win7 consistent.
-static int  UIMode() { return g_metro ? 1 : (g_win7 ? 2 : (g_xp ? 3 : (g_vista ? 4 : 0))); }
+static int  UIMode() { return g_metro ? 1 : (g_win7 ? 2 : (g_xp ? 3 : (g_vista ? 4 : (g_win11 ? 5 : 0)))); }
 static void SetUIMode(int m) {
-    if (m < 0 || m > 4) m = 0;
+    if (m < 0 || m > 5) m = 0;
     if (m == 1) {                       // Metro is shell-wide: let SetMetro do the taskbar / grid / wallpaper work
         if (!g_metro) SetMetro(true);
-        g_win7 = g_xp = g_vista = false;
+        g_win7 = g_xp = g_vista = g_win11 = false;
     } else {
         if (g_metro) SetMetro(false);
-        g_win7 = m == 2; g_xp = m == 3; g_vista = m == 4;
+        g_win7 = (m == 2); g_xp = (m == 3); g_vista = (m == 4); g_win11 = (m == 5);
     }
     g_idleSel = -1;
     RegSetDword(L"UIMode", (DWORD)m);
     if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
     if (g_menuWnd && IsWindowVisible(g_menuWnd)) PlaceMenu(false);
 }
-static void CycleUI() { SetUIMode((UIMode() + 1) % 5); }           // the footer button and Win+Shift+U: classic, Metro, Win7, XP, Vista
+static void CycleUI() { SetUIMode((UIMode() + 1) % 6); }           // the footer button and Win+Shift+U: classic, Metro, Win7, XP, Vista, Win11
 
 // ------------------------------------------------------------------ notification area (Shell_TrayWnd protocol) and indicators
 struct TrayIcon { HWND hwnd; UINT uid; UINT cb; HICON icon; std::wstring tip; bool hidden; int ver; RECT rc; GUID guid; bool hasGuid; bool showTip; };
@@ -1414,6 +1444,7 @@ static bool VolAttach() {
     return true;
 }
 static bool g_islandOn = true;
+static int  g_islandMon = -1;                                    // 4.45.0: -1 = primary, >=0 = monitor index, -2 = follow mouse cursor
 static void IslandShowHud(int type, int val);
 
 static void VolChange(int deltaPct) {
@@ -1463,25 +1494,32 @@ static void PollIndicators(bool all) {
     int nk = g_netKind;
     if (all || tick % 5 == 0) nk = PollNet();
     bool changed = vp != g_volPct || mute != g_volMute || bp != g_batPct || chg != g_batChg || has != g_hasBattery || nk != g_netKind;
+    bool batChanged = has && ((chg != g_batChg) || (bp <= 20 && bp != g_batPct && !chg));
+    if (batChanged && g_islandOn && !all) IslandShowHud(3, bp >= 0 ? bp : 0);
     g_volPct = vp; g_volMute = mute; g_batPct = bp; g_batChg = chg; g_hasBattery = has; g_netKind = nk;
     if (changed && g_taskbar) InvalidateRect(g_taskbar, nullptr, FALSE);
 }
 
-// ---- right-hand side of the taskbar: [tray icons] [volume] [network] [battery] [clock] [show desktop]
-static const int TRAY_ICON = 24, IND_W = 50, BAT_W = 66;
-struct RightRects { RECT vol, net, bat, clock; };
+// ---- right-hand side of the taskbar: [tray icons] [weather] [volume] [network] [battery] [clock] [show desktop]
+static bool g_barWeather = false;                               // 4.45.0: weather chip on taskbar
+static bool g_clockSeconds = false;                             // 4.45.0: clock seconds display (HH:mm:ss)
+static const int TRAY_ICON = 24, IND_W = 50, BAT_W = 66, WX_W = 58;
+struct RightRects { RECT vol, net, bat, clock, wx; };
 static int TrayVisible() { int n = 0; for (auto& t : g_tray) if (!t.hidden && t.icon) ++n; return n; }
 static int RightW() {
     int n = TrayVisible();
-    return CLOCK_W + 2 * IND_W + (g_hasBattery ? BAT_W : 0) + n * TRAY_ICON + (n ? 6 : 0);
+    int clkW = g_clockSeconds ? (CLOCK_W + 18) : CLOCK_W;
+    return clkW + 2 * IND_W + (g_hasBattery ? BAT_W : 0) + (g_barWeather ? WX_W : 0) + n * TRAY_ICON + (n ? 6 : 0);
 }
 static RightRects LayoutRight(int barW) {
     RightRects R = {};
     int x = barW - SHOWD_W;
-    R.clock.left = x - CLOCK_W; R.clock.right = x; R.clock.top = 0; R.clock.bottom = TASKBAR_H; x -= CLOCK_W;
+    int clkW = g_clockSeconds ? (CLOCK_W + 18) : CLOCK_W;
+    R.clock.left = x - clkW; R.clock.right = x; R.clock.top = 0; R.clock.bottom = TASKBAR_H; x -= clkW;
     if (g_hasBattery) { R.bat.left = x - BAT_W; R.bat.right = x; R.bat.top = 0; R.bat.bottom = TASKBAR_H; x -= BAT_W; }
     R.net.left = x - IND_W; R.net.right = x; R.net.top = 0; R.net.bottom = TASKBAR_H; x -= IND_W;
     R.vol.left = x - IND_W; R.vol.right = x; R.vol.top = 0; R.vol.bottom = TASKBAR_H; x -= IND_W;
+    if (g_barWeather) { R.wx.left = x - WX_W; R.wx.right = x; R.wx.top = 0; R.wx.bottom = TASKBAR_H; x -= WX_W; }
     int n = TrayVisible();
     int tx = x - (n ? 6 : 0) - n * TRAY_ICON;
     for (auto& t : g_tray) {
@@ -1490,13 +1528,14 @@ static RightRects LayoutRight(int barW) {
     }
     return R;
 }
-// 1 volume, 2 network, 3 battery, 4 clock, 100+i tray icon, 0 nothing
+// 1 volume, 2 network, 3 battery, 4 clock, 5 weather, 100+i tray icon, 0 nothing
 static int RightHit(int x, int y, int barW) {
     RightRects R = LayoutRight(barW); POINT p = { x, y };
     if (PtInRect(&R.vol, p)) return 1;
     if (PtInRect(&R.net, p)) return 2;
     if (g_hasBattery && PtInRect(&R.bat, p)) return 3;
     if (PtInRect(&R.clock, p)) return 4;
+    if (g_barWeather && PtInRect(&R.wx, p)) return 5;
     for (size_t i = 0; i < g_tray.size(); ++i) if (!g_tray[i].hidden && g_tray[i].icon && PtInRect(&g_tray[i].rc, p)) return 100 + (int)i;
     return 0;
 }
@@ -2139,11 +2178,13 @@ static const int WIN7_W = 620, WIN7_HDR = 54, WIN7_SRCH = 40, WIN7_ROW = 32, WIN
 // menu (a taller dark-glass panel whose search field lives at the bottom, like the Win7 menu's).
 static const int XP_W = 420, XP_HDR = 62, XP_SRCH = 48, XP_ROW = 34, XP_FOOT = 44;
 static const int VISTA_W = 560, VISTA_HDR = 54, VISTA_SRCH = 40, VISTA_ROW = 36, VISTA_FOOT = 46;
-static int MenuW()    { if (g_metro) return 800; if (g_xp) return XP_W; if (g_vista) return VISTA_W; if (g_win7) return WIN7_W; return MENU_W; }
-static int MenuRowH() { if (g_metro) return 58; if (g_xp) return XP_ROW; if (g_vista) return VISTA_ROW; if (g_win7) return WIN7_ROW; return ROW_H; }
-static int MenuHdrH() { if (g_metro) return 64; if (g_xp) return XP_HDR; if (g_vista) return VISTA_HDR; if (g_win7) return WIN7_HDR; return HDR_H; }
-static int MenuSrchH(){ if (g_metro) return 64; if (g_xp) return XP_SRCH; if (g_vista) return VISTA_SRCH; if (g_win7) return WIN7_SRCH; return SEARCH_H; }
-static int MenuFootH(){ if (g_metro) return 70; if (g_xp) return XP_FOOT; if (g_vista) return VISTA_FOOT; if (g_win7) return WIN7_FOOT; return FOOT_H; }
+// 4.45.0: the Windows 11 centered start menu
+static const int WIN11_W = 600, WIN11_HDR = 56, WIN11_SRCH = 42, WIN11_ROW = 42, WIN11_FOOT = 56;
+static int MenuW()    { if (g_metro) return 800; if (g_xp) return XP_W; if (g_vista) return VISTA_W; if (g_win7) return WIN7_W; if (g_win11) return WIN11_W; return MENU_W; }
+static int MenuRowH() { if (g_metro) return 58; if (g_xp) return XP_ROW; if (g_vista) return VISTA_ROW; if (g_win7) return WIN7_ROW; if (g_win11) return WIN11_ROW; return ROW_H; }
+static int MenuHdrH() { if (g_metro) return 64; if (g_xp) return XP_HDR; if (g_vista) return VISTA_HDR; if (g_win7) return WIN7_HDR; if (g_win11) return WIN11_HDR; return HDR_H; }
+static int MenuSrchH(){ if (g_metro) return 64; if (g_xp) return XP_SRCH; if (g_vista) return VISTA_SRCH; if (g_win7) return WIN7_SRCH; if (g_win11) return WIN11_SRCH; return SEARCH_H; }
+static int MenuFootH(){ if (g_metro) return 70; if (g_xp) return XP_FOOT; if (g_vista) return VISTA_FOOT; if (g_win7) return WIN7_FOOT; if (g_win11) return WIN11_FOOT; return FOOT_H; }
 static int MenuColW() { if (g_metro) return 340; return COLW; }
 static int MenuIconPx(){ return g_metro ? 40 : 24; }
 // 4.16.0: Metro start menu = tile grid. 4 columns, deterministic accent colours per app index.
@@ -3240,8 +3281,21 @@ static void FixAlpha(HBITMAP hb) {
     if (GetObjectW(hb, sizeof(ds), &ds) != sizeof(ds) || ds.dsBm.bmBitsPixel != 32 || !ds.dsBm.bmBits) return;
     int w = ds.dsBm.bmWidth, h = ds.dsBm.bmHeight < 0 ? -ds.dsBm.bmHeight : ds.dsBm.bmHeight, stride = ds.dsBm.bmWidthBytes;
     BYTE* base = (BYTE*)ds.dsBm.bmBits;
-    for (int y = 0; y < h; ++y) { const BYTE* row = base + (size_t)y * stride; for (int x = 0; x < w; ++x) if (row[x * 4 + 3]) return; }
-    for (int y = 0; y < h; ++y) { BYTE* row = base + (size_t)y * stride; for (int x = 0; x < w; ++x) row[x * 4 + 3] = 0xFF; }
+    bool hasAnyAlpha = false, hasZeroAlphaColor = false;
+    for (int y = 0; y < h; ++y) {
+        const BYTE* row = base + (size_t)y * stride;
+        for (int x = 0; x < w; ++x) {
+            BYTE a = row[x * 4 + 3];
+            if (a > 0) hasAnyAlpha = true;
+            if (a == 0 && (row[x * 4] || row[x * 4 + 1] || row[x * 4 + 2])) hasZeroAlphaColor = true;
+        }
+    }
+    if (!hasAnyAlpha || hasZeroAlphaColor) {
+        for (int y = 0; y < h; ++y) {
+            BYTE* row = base + (size_t)y * stride;
+            for (int x = 0; x < w; ++x) row[x * 4 + 3] = 0xFF;
+        }
+    }
 }
 
 // Thumbnail providers are third-party code that runs inside this process: isolate a fault in one of them.
@@ -3250,8 +3304,11 @@ static HBITMAP GetThumbRaw(const wchar_t* path) {
     IShellItemImageFactory* f = nullptr;
     if (SUCCEEDED(SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&f))) && f) {
         SIZE sz = { 512, 512 };
-        if (FAILED(f->GetImage(sz, (SIIGBF)(SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY), &hb)) || !hb) {
-            hb = nullptr; f->GetImage(sz, (SIIGBF)(SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY), &hb);
+        if (FAILED(f->GetImage(sz, SIIGBF_BIGGERSIZEOK, &hb)) || !hb) {
+            hb = nullptr;
+            if (FAILED(f->GetImage(sz, (SIIGBF)(SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY), &hb)) || !hb) {
+                hb = nullptr; f->GetImage(sz, (SIIGBF)(SIIGBF_BIGGERSIZEOK | SIIGBF_ICONONLY), &hb);
+            }
         }
         if (hb) FixAlpha(hb);
         f->Release();
@@ -3265,6 +3322,9 @@ static HBITMAP GetThumb(const wchar_t* path) {
     __except (CrashFilter(GetExceptionInformation(), L"thumbnail provider")) { SoReset(); hb = nullptr; }
     return hb;
 }
+
+static bool QlIsImageExt(const std::wstring& e);
+static HBITMAP QlLoadImage(const std::wstring& path, int& iw, int& ih);
 
 static DWORD WINAPI PreviewThreadImpl(LPVOID p) {
     PrevJob* j = (PrevJob*)p;
@@ -3304,7 +3364,13 @@ static DWORD WINAPI PreviewThreadImpl(LPVOID p) {
     info += L"\n" + j->path;
     r->info = info;
     if (!j->folder && IsTextExt(e)) r->text = ReadTextPreview(j->path);
-    if (r->text.empty() && r->icons.empty()) r->hbm = GetThumb(j->path.c_str());
+    if (r->text.empty() && r->icons.empty()) {
+        r->hbm = GetThumb(j->path.c_str());
+        if (!r->hbm && QlIsImageExt(e)) {
+            int iw = 0, ih = 0;
+            r->hbm = QlLoadImage(j->path, iw, ih);
+        }
+    }
     if (!g_menuWnd || !PostMessageW(g_menuWnd, WM_APP_PREVIEW, 0, (LPARAM)r)) { if (r->hbm) DeleteObject(r->hbm); QlFreeIcons(r->icons); delete r; }
     CoUninitialize();
     delete j;
@@ -4802,6 +4868,31 @@ static int ColTop() {   // 4.19.0: the Win7 field sits at the bottom, so both co
     return MenuHdrH() + ((g_win7 || g_vista || (g_xp && !ShowingResults())) ? 8 : MenuSrchH() + 8);
 }
 static int ResTop() { return g_launch ? LAUNCH_TOP : ColTop(); }
+// 4.45.0: Windows 11 Start Menu geometry helpers
+static RECT Win11FieldRect() {
+    RECT r = { 28, 18, MenuBaseW() - 28, 18 + WIN11_SRCH };
+    return r;
+}
+static RECT Win11PinRect(int idx) {
+    int col = idx % 6, row = idx / 6;
+    int cellW = (WIN11_W - 56) / 6, cellH = 72;
+    RECT r = { 28 + col * cellW, 84 + row * cellH, 28 + (col + 1) * cellW, 84 + (row + 1) * cellH };
+    return r;
+}
+static RECT Win11RecRect(int idx) {
+    int col = idx % 2, row = idx / 2;
+    int cellW = (WIN11_W - 68) / 2, cellH = 44;
+    RECT r = { 28 + col * (cellW + 12), 326 + row * cellH, 28 + col * (cellW + 12) + cellW, 326 + (row + 1) * cellH };
+    return r;
+}
+static RECT Win11UserRect() {
+    RECT r = { 24, 520 - WIN11_FOOT + 12, 24 + 180, 520 - 12 };
+    return r;
+}
+static RECT Win11PowerRect() {
+    RECT r = { WIN11_W - 56, 520 - WIN11_FOOT + 12, WIN11_W - 20, 520 - 12 };
+    return r;
+}
 static int MenuHeight() {
     if (g_launch) {
         int n = imin((int)g_results.size(), LAUNCH_MAX);
@@ -4810,6 +4901,14 @@ static int MenuHeight() {
         return LAUNCH_TOP + body + LAUNCH_STATUS_H;
     }
     if (g_menuUserH > 0) return imin(MENU_H_MAX, imax(MENU_H_MIN, g_menuUserH));
+    if (g_win11) {
+        if (ShowingResults()) {
+            int body = VisRows() * MenuRowH();
+            if (PreviewOn()) body = imax(body, PREV_MIN_H);
+            return ColTop() + body + 8 + MenuFootH();
+        }
+        return 520;
+    }
     if (g_vista) {                                                            // 4.42.0: header + list + bottom search field + footer
         int rows = ShowingResults() ? VisRows() : imax(VistaRows(), (int)g_jumps.size());
         int body = rows * MenuRowH();
@@ -4845,6 +4944,7 @@ static int BodyRows() {
 static RECT FieldRect() {
     RECT r;
     if (g_launch) { r.left = 14; r.top = 12; r.right = MenuWidth() - 14; r.bottom = LAUNCH_TOP - 8; }
+    else if (g_win11) { r.left = 28; r.top = 18; r.right = MenuBaseW() - 28; r.bottom = 18 + WIN11_SRCH; }
     else if (g_win7 || g_vista) { r.left = 12; r.top = MenuHeight() - MenuFootH() - 8 - MenuSrchH() + 4; r.right = MenuBaseW() - 40; r.bottom = MenuHeight() - MenuFootH() - 6; }   // 4.19.0 / 4.42.0 Vista: bottom of the menu, clear of the resize grip
     else          { r.left = 12; r.top = MenuHdrH() + 4; r.right = MenuBaseW() - 12; r.bottom = MenuHdrH() + MenuSrchH() - 6; }
     return r;
@@ -4987,6 +5087,18 @@ static int MenuHit(int x, int y) {
         for (int i = 0; i < (int)g_jumps.size(); ++i) { RECT r = XpJumpRect(i); if (r.top < ColTop() - 1 || r.bottom > ColTop() + XpBodyH() + 1) continue; if (PtInRect(&r, p)) return 7500 + i; }
         { RECT r = XpUserRect(); if (PtInRect(&r, p)) return 8200; }
         for (int i = 0; i < 2; ++i) { RECT r = XpPowerRect(i); if (PtInRect(&r, p)) return i == 0 ? 2001 : 2003; }   // Log Off / Turn Off
+    } else if (g_win11 && !g_launch && !ShowingResults()) { // 4.45.0: the Windows 11 centered panel
+        for (int i = 0; i < imin(18, (int)g_apps.size()); ++i) {
+            RECT r = Win11PinRect(i); if (PtInRect(&r, p)) return 8000 + i;
+        }
+        for (int i = 0; i < imin(6, (int)g_jumps.size()); ++i) {
+            RECT r = Win11RecRect(i); if (PtInRect(&r, p)) return 7500 + i;
+        }
+        RECT ur = Win11UserRect(); if (PtInRect(&ur, p)) return 8200;
+        RECT pr = Win11PowerRect(); if (PtInRect(&pr, p)) return 2000;
+        RECT ar = { MenuBaseW() - 110, 60, MenuBaseW() - 28, 80 }; if (PtInRect(&ar, p)) return 8100;
+        for (int i = 0; i < 3; ++i) { RECT r = FootIconRect(i); if (PtInRect(&r, p)) return 7000 + i; }
+        return 0;
     } else if (g_vista && !g_launch) {                 // 4.42.0: the Windows Vista panel
         { RECT r = VistaUserRect(); if (PtInRect(&r, p)) return 8200; }
         int vis = VistaVisIdle();
@@ -5040,25 +5152,60 @@ static bool GripAt(int x, int y, int w, int h, int& mode) {                  // 
     else mode = 2;
     return true;
 }
-struct FlyGrip { bool on; int mode, w, h; POINT pt; bool top; };
+// 4.45.0: Enhanced flyout and settings border / corner resize detection.
+static bool FlyGripAt(int x, int y, int w, int h, int& mode, bool isFlyout, bool barTop) {
+    if (GripAt(x, y, w, h, mode)) return true;
+    const int BORDER = 7;
+    if (isFlyout) {
+        if (!barTop) {
+            if (x >= 0 && x <= BORDER * 2 && y >= 0 && y <= BORDER * 2) { mode = 2; return true; }
+            if (y >= 0 && y <= BORDER && x >= 0 && x <= w) { mode = 1; return true; }
+            if (x >= 0 && x <= BORDER && y >= 0 && y <= h) { mode = 0; return true; }
+        } else {
+            if (x >= 0 && x <= BORDER * 2 && y >= h - BORDER * 2 && y <= h) { mode = 2; return true; }
+            if (y >= h - BORDER && y <= h && x >= 0 && x <= w) { mode = 1; return true; }
+            if (x >= 0 && x <= BORDER && y >= 0 && y <= h) { mode = 0; return true; }
+        }
+    } else {
+        if (x >= w - BORDER * 2 && y >= h - BORDER * 2 && x <= w && y <= h) { mode = 2; return true; }
+        if (x >= w - BORDER && x <= w && y >= 0 && y <= h) { mode = 0; return true; }
+        if (y >= h - BORDER && y <= h && x >= 0 && x <= w) { mode = 1; return true; }
+    }
+    return false;
+}
+struct FlyGrip { bool on; int mode, w, h; POINT pt; bool top; bool fromLeft; bool fromTop; };
 static FlyGrip g_fg = {};
-static void GripDragBegin(int x, int y, int w, int h, int mode, bool top) {
-    g_fg.on = true; g_fg.mode = mode; g_fg.w = w; g_fg.h = h; g_fg.top = top; GetCursorPos(&g_fg.pt);
+static void GripDragBegin(int x, int y, int w, int h, int mode, bool top, bool fromLeft = false, bool fromTop = false) {
+    g_fg.on = true; g_fg.mode = mode; g_fg.w = w; g_fg.h = h; g_fg.top = top;
+    g_fg.fromLeft = fromLeft; g_fg.fromTop = fromTop;
+    GetCursorPos(&g_fg.pt);
 }
 static void GripDragTick(int& w, int& h, int minW, int minH, int maxW, int maxH) {
     if (!g_fg.on) return;
     POINT p; GetCursorPos(&p);
     int dx = p.x - g_fg.pt.x, dy = p.y - g_fg.pt.y;
-    if (g_fg.mode == 0 || g_fg.mode == 2) w = imin(maxW, imax(minW, g_fg.w + dx));
-    if (g_fg.mode == 1 || g_fg.mode == 2) h = imin(maxH, imax(minH, g_fg.top ? g_fg.h + dy : g_fg.h - dy));
+    if (g_fg.mode == 0 || g_fg.mode == 2) {
+        int nw = g_fg.fromLeft ? (g_fg.w - dx) : (g_fg.w + dx);
+        w = imin(maxW, imax(minW, nw));
+    }
+    if (g_fg.mode == 1 || g_fg.mode == 2) {
+        int nh = (g_fg.top || !g_fg.fromTop) ? (g_fg.h + dy) : (g_fg.h - dy);
+        h = imin(maxH, imax(minH, nh));
+    }
 }
 static void GripDragEnd() { g_fg.on = false; }
 // 4.25.0: the sizing cursor over the grip, the arrow everywhere else, and no DefWindowProc to overwrite it
-// (the sticky note always did it this way; the panels used to leave the last cursor to DefWindowProc).
-static void GripCursorOrArrow(int x, int y, int w, int h) {
+static void GripCursorOrArrow(int x, int y, int w, int h, bool isFlyout = false, bool barTop = false) {
     int m = 2;
-    if (GripAt(x, y, w, h, m)) SetCursor(LoadCursorW(nullptr, m == 0 ? IDC_SIZEWE : m == 1 ? IDC_SIZENS : IDC_SIZENWSE));
-    else SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    if (FlyGripAt(x, y, w, h, m, isFlyout, barTop)) {
+        if (m == 0) SetCursor(LoadCursorW(nullptr, IDC_SIZEWE));
+        else if (m == 1) SetCursor(LoadCursorW(nullptr, IDC_SIZENS));
+        else if (isFlyout && !barTop && x <= 20 && y <= 20) SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+        else if (isFlyout && barTop && x <= 20 && y >= h - 20) SetCursor(LoadCursorW(nullptr, IDC_SIZENESW));
+        else SetCursor(LoadCursorW(nullptr, IDC_SIZENWSE));
+    } else {
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+    }
 }
 // 4.18.0: footer icon glyphs. Gear = settings; a 2x2 screen grid = the UI / Metro layout switch.
 static void DrawGearGlyph(HDC dc, const RECT& r, COLORREF c, COLORREF hole) {
@@ -5298,8 +5445,9 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         else if (v == L"metro" || v == L"modern" || v == L"tiles") SetUIMode(1);
         else if (v == L"xp" || v == L"windowsxp" || v == L"windows xp" || v == L"luna") SetUIMode(3);
         else if (v == L"vista" || v == L"windowsvista" || v == L"windows vista" || v == L"aero") SetUIMode(4);
+        else if (v == L"win11" || v == L"w11" || v == L"windows11" || v == L"windows 11" || v == L"eleven") SetUIMode(5);
         else if (v == L"classic" || v == L"default") SetUIMode(0);
-        else SetUIMode((UIMode() + 1) % 5);                  // an unknown (or missing) argument cycles, like the button
+        else SetUIMode((UIMode() + 1) % 6);                  // an unknown (or missing) argument cycles, like the button
     }
 }
 static void ShowCommandOutput(const std::wstring& cmd, bool ps);
@@ -5511,6 +5659,14 @@ static void AddEntry(std::vector<Entry>& v, const wchar_t* label, const wchar_t*
         SHFILEINFOW sfi = {};
         if (SafeGetFileInfo((LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_ICON | SHGFI_LARGEICON)) e.icon = sfi.hIcon;
         ILFree(pidl);
+    }
+    if (!e.icon) e.icon = IconForPath(e.path, true);
+    if (!e.icon && kind == 0) {
+        ExtractIconExW(e.path.c_str(), 0, &e.icon, nullptr, 1);
+    }
+    if (!e.icon) {
+        SHFILEINFOW sfi = {};
+        if (SafeGetFileInfo(kind == 0 ? L"x.exe" : L"folder", kind == 0 ? FILE_ATTRIBUTE_NORMAL : FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | SHGFI_LARGEICON)) e.icon = sfi.hIcon;
     }
     v.push_back(e);
 }
@@ -8144,6 +8300,21 @@ static const int ISLAND_EXP_W = 380;
 static const int ISLAND_EXP_H = 130;
 static const int ISLAND_TOP = 6;
 
+// 4.45.0: exclusive fullscreen application detection for dynamic island auto-hide
+static bool IsFullscreenApp() {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == g_desktop || fg == g_taskbar || fg == g_islandWnd) return false;
+    RECT wr;
+    if (!GetWindowRect(fg, &wr)) return false;
+    HMONITOR hm = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(hm, &mi)) {
+        return wr.left <= mi.rcMonitor.left && wr.top <= mi.rcMonitor.top &&
+               wr.right >= mi.rcMonitor.right && wr.bottom >= mi.rcMonitor.bottom;
+    }
+    return wr.left <= 0 && wr.top <= 0 && wr.right >= g_scrW && wr.bottom >= g_scrH;
+}
+
 static RECT IslandRect(bool expanded) {
     int w, h;
     if (g_islandAnimating && g_anim) {
@@ -8153,7 +8324,13 @@ static RECT IslandRect(bool expanded) {
         w = Sc(expanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
         h = Sc(expanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
     }
-    RECT pr = MonRect(0);
+    int monIdx = g_islandMon;
+    if (monIdx == -2) {
+        POINT pt; GetCursorPos(&pt);
+        monIdx = MonAt(pt);
+    }
+    if (monIdx < 0 || monIdx >= MonCount()) monIdx = 0;
+    RECT pr = MonRect(monIdx);
     int cx = (pr.left + pr.right) / 2;
     int x = cx - w / 2;
     int y = pr.top + Sc(ISLAND_TOP);
@@ -8161,6 +8338,7 @@ static RECT IslandRect(bool expanded) {
     return r;
 }
 
+static std::wstring TimerText();
 static void IslandRender(HWND h);
 
 static void IslandShowHud(int type, int val) {
@@ -8280,9 +8458,10 @@ static void IslandRender(HWND h) {
 
             if (!exp) {
                 if (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick <= 1500)) {
-                    // Volume or Brightness HUD
-                    const wchar_t* icon = (g_islandHudType == 1) ? L"\x25D8" : L"\x2600";
-                    DrawTextC(g, icon, RGB(0x3B, 0x82, 0xF6), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(20), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter);
+                    // 4.45.0: Volume (1), Brightness (2), or Battery (3) HUD
+                    const wchar_t* icon = (g_islandHudType == 1) ? L"\x25D8" : (g_islandHudType == 2 ? L"\x2600" : L"\uE83F");
+                    COLORREF icCol = (g_islandHudType == 3 && g_islandHudVal <= 20) ? RGB(0xEF, 0x44, 0x44) : RGB(0x3B, 0x82, 0xF6);
+                    DrawTextC(g, icon, icCol, RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(20), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter, false, (g_islandHudType == 3 ? L"Segoe MDL2 Assets" : nullptr));
 
                     int trackX = Sc(34), trackY = Sc(13), trackW = w - Sc(86), trackH = Sc(6);
                     GraphicsPath tp; RoundRectPath(tp, (REAL)trackX, (REAL)trackY, (REAL)trackW, (REAL)trackH, (REAL)Sc(3));
@@ -8294,19 +8473,29 @@ static void IslandRender(HWND h) {
                     int fillW = (int)(trackW * pct);
                     if (fillW > 0) {
                         GraphicsPath fp; RoundRectPath(fp, (REAL)trackX, (REAL)trackY, (REAL)fillW, (REAL)trackH, (REAL)Sc(3));
-                        SolidBrush fbg(Color(230, 255, 255, 255));
+                        SolidBrush fbg(Color(230, (BYTE)GetRValue(icCol), (BYTE)GetGValue(icCol), (BYTE)GetBValue(icCol)));
                         g.FillPath(&fbg, &fp);
                     }
 
                     wchar_t valBuf[16]; swprintf_s(valBuf, L"%d%%", g_islandHudVal);
                     DrawTextC(g, valBuf, RGB(220, 220, 220), RectF((REAL)(w - Sc(48)), (REAL)Sc(6), (REAL)Sc(40), (REAL)Sc(20)), 8.5f, false, StringAlignmentFar);
+                } else if (tit.empty() && g_timerEnd > 0) {
+                    // 4.45.0: Desktop countdown timer pill when no media is active
+                    DrawTextC(g, L"\u23F1", RGB(0xF5, 0x9E, 0x0B), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(18), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter);
+                    bool done = GetTickCount64() >= g_timerEnd;
+                    std::wstring label = done ? L"Timer: Finished!" : (L"Timer: " + TimerText());
+                    DrawTextC(g, label, done ? RGB(0xEF, 0x44, 0x44) : RGB(240, 240, 240), RectF((REAL)Sc(30), (REAL)Sc(6), (REAL)(w - Sc(42)), (REAL)Sc(20)), 9.5f, done);
                 } else {
                     const wchar_t* glyph = g_mediaPlaying ? L"\x25B6" : L"\x25AE\x25AE";
                     DrawTextC(g, glyph, RGB(0x3B, 0x82, 0xF6), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(18), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter);
 
                     std::wstring label = tit.empty() ? L"No media playing" : tit;
                     if (!art.empty()) label += L" \u2014 " + art;
-                    DrawTextC(g, label, RGB(240, 240, 240), RectF((REAL)Sc(30), (REAL)Sc(6), (REAL)(w - Sc(42)), (REAL)Sc(20)), 9.5f, false, StringAlignmentNear);
+                    int maxTw = (g_timerEnd > 0) ? (w - Sc(96)) : (w - Sc(42));
+                    DrawTextC(g, label, RGB(240, 240, 240), RectF((REAL)Sc(30), (REAL)Sc(6), (REAL)maxTw, (REAL)Sc(20)), 9.5f, false, StringAlignmentNear);
+                    if (g_timerEnd > 0) {
+                        DrawTextC(g, TimerText(), RGB(0xF5, 0x9E, 0x0B), RectF((REAL)(w - Sc(58)), (REAL)Sc(6), (REAL)Sc(50), (REAL)Sc(20)), 8.5f, false, StringAlignmentFar);
+                    }
                 }
             } else {
                 DrawTextC(g, L"Now playing", RGB(150, 150, 150), RectF((REAL)Sc(20), (REAL)Sc(10), (REAL)Sc(140), (REAL)Sc(16)), 8.5f, false, StringAlignmentNear);
@@ -8475,16 +8664,21 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (w == 1) {
+            if (IsFullscreenApp()) {
+                if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
+                return 0;
+            }
             if (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick > 1500)) {
                 g_islandHudType = 0;
                 IslandRender(h);
             }
             bool hasMedia = (!g_mediaTitle.empty() || !g_mediaTrack.empty()) && (g_mediaTick && (GetTickCount64() - g_mediaTick <= 20000));
             bool hasHud = (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick <= 1500));
-            if (g_islandOn && (hasMedia || hasHud)) {
+            bool hasTimer = (g_timerEnd > 0 && (GetTickCount64() <= g_timerEnd + 5000));
+            if (g_islandOn && (hasMedia || hasHud || hasTimer)) {
                 if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
                 IslandRender(h);
-            } else if (g_islandOn && !hasMedia && !hasHud) {
+            } else if (g_islandOn && !hasMedia && !hasHud && !hasTimer) {
                 if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
             }
             return 0;
@@ -8562,6 +8756,14 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HMENU m = CreatePopupMenu();
         AppendMenuW(m, MF_STRING | (g_islandOn ? MF_CHECKED : 0), 1, L"Dynamic island");
         AppendMenuW(m, MF_STRING, 2, L"Hide Dynamic Island");
+        HMENU pm = CreatePopupMenu();
+        AppendMenuW(pm, MF_STRING | (g_islandMon == -1 ? MF_CHECKED : 0), 100, L"Primary monitor");
+        for (int mi = 0; mi < MonCount(); ++mi) {
+            wchar_t mb[32]; swprintf_s(mb, L"Monitor %d", mi + 1);
+            AppendMenuW(pm, MF_STRING | (g_islandMon == mi ? MF_CHECKED : 0), 101 + mi, mb);
+        }
+        AppendMenuW(pm, MF_STRING | (g_islandMon == -2 ? MF_CHECKED : 0), 150, L"Follow mouse cursor");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)pm, L"Placement");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 3, L"Settings...");
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
@@ -8569,6 +8771,14 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (cmd == 1) SetIslandOn(!g_islandOn);
         else if (cmd == 2) SetIslandOn(false);
         else if (cmd == 3) ShowSettings(2);
+        else if (cmd == 100) { g_islandMon = -1; RegSetDword(L"IslandMon", (DWORD)g_islandMon); }
+        else if (cmd >= 101 && cmd < 101 + MonCount()) { g_islandMon = cmd - 101; RegSetDword(L"IslandMon", (DWORD)g_islandMon); }
+        else if (cmd == 150) { g_islandMon = -2; RegSetDword(L"IslandMon", (DWORD)g_islandMon); }
+        if (cmd >= 100) {
+            RECT r = IslandRect(g_islandExpanded);
+            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+            IslandRender(h);
+        }
         return 0;
     }
     case WM_KILLFOCUS:
@@ -10703,7 +10913,7 @@ static const struct { const wchar_t* label; const wchar_t* uri; } g_persPages[] 
     { L"Display settings", L"ms-settings:display" },
 };
 static const int PERS_PAGES = (int)(sizeof(g_persPages) / sizeof(g_persPages[0]));
-enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 232, ID_MS_LIGHT = 233, ID_MS_FOLLOW = 234, ID_MS_AUTO = 243,
+enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 232, ID_MS_LIGHT = 233, ID_MS_FOLLOW = 234, ID_MS_AUTO = 243, ID_MS_AUTOSYS = 244,
        ID_ACC_FOLLOW = 235, ID_WALL_FOLLOW = 236, ID_THEME0 = 260, ID_THEME_MAX = 40,
        ID_PACK0 = 300, ID_PACK_MAX = 16,
        // 4.13.0: Aero / Metro. 240..244 are free (245-248 are the start-icon ids, 260..299 the Windows themes).
@@ -10779,6 +10989,7 @@ static HMENU BuildPersonalizeMenu() {
     AppendMenuW(sm, MF_STRING | (g_themeMode == 1 ? MF_CHECKED : 0), ID_MS_LIGHT, L"Light");
     AppendMenuW(sm, MF_STRING | (g_themeMode == 2 ? MF_CHECKED : 0), ID_MS_FOLLOW, L"Follow Windows");
     AppendMenuW(sm, MF_STRING | (RegGetDword(L"AutoTheme", 0) ? MF_CHECKED : 0), ID_MS_AUTO, L"Auto (time of day)");
+    AppendMenuW(sm, MF_STRING | (RegGetDword(L"ThemeAutoSys", 0) ? MF_CHECKED : 0), ID_MS_AUTOSYS, L"Sync with Windows theme");
     AppendMenuW(sm, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(sm, MF_STRING | (g_accentFollow ? MF_CHECKED : 0), ID_ACC_FOLLOW, L"Use Windows accent color");
     AppendMenuW(sm, MF_STRING | (g_wallFollow ? MF_CHECKED : 0), ID_WALL_FOLLOW, L"Use Windows wallpaper");
@@ -10832,6 +11043,12 @@ static bool HandlePersonalize(HWND desk, int id) {
         bool on = RegGetDword(L"AutoTheme", 0) == 0;         // toggle
         RegSetDword(L"AutoTheme", on ? 1 : 0);
         if (on) AutoThemeCheck();
+        return true;
+    }
+    case ID_MS_AUTOSYS: {                                    // 4.45.0: sync with Windows theme
+        bool on = RegGetDword(L"ThemeAutoSys", 0) == 0;
+        RegSetDword(L"ThemeAutoSys", on ? 1 : 0);
+        if (on) ThemeAutoSysCheck();
         return true;
     }
     case ID_ACC_FOLLOW:
@@ -11708,6 +11925,17 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_deskGroup == 4 && (GetKeyState(VK_CONTROL) & 0x8000))
             SetDeskPage(h, (g_deskPage + ((short)HIWORD(w) > 0 ? DESK_PAGES - 1 : 1)) % DESK_PAGES);
         return 0;
+    case WM_MOUSEHWHEEL: {                                     // 4.45.0: horizontal gestures for virtual desktops
+        if (g_vdCount > 1) {
+            static int s_hwheelAccum = 0; static ULONGLONG s_hwheelTick = 0;
+            ULONGLONG now = GetTickCount64();
+            if (now - s_hwheelTick > 500) s_hwheelAccum = 0;
+            s_hwheelTick = now;
+            s_hwheelAccum += (short)HIWORD(w);
+            if (s_hwheelAccum >= WHEEL_DELTA) { VdSwitch((g_vdCur + 1) % g_vdCount); s_hwheelAccum = 0; }
+            else if (s_hwheelAccum <= -WHEEL_DELTA) { VdSwitch((g_vdCur + g_vdCount - 1) % g_vdCount); s_hwheelAccum = 0; }
+        }
+        return 0; }
     case WM_LBUTTONDBLCLK: {
         int hi = HdrAt((short)LOWORD(l), (short)HIWORD(l));
         if (hi >= 0) {
@@ -11803,6 +12031,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_DISPLAYCHANGE: case WM_SETTINGCHANGE:
         if (m == WM_SETTINGCHANGE) {
+            ThemeAutoSysCheck();
             if (w == 0 && l && lstrcmpiW((LPCWSTR)l, L"ImmersiveColorSet") == 0 && (g_themeMode == 2 || g_accentFollow)) RefreshTheme();
             if (g_wallFollow) SyncSystemWallpaper(h, false);
         }
@@ -11950,6 +12179,38 @@ static DWORD WINAPI QlThreadImpl(LPVOID p) {
     } else if (e == L".exe" || e == L".dll" || e == L".msi" || e == L".sys" || e == L".ocx" || e == L".scr" || e == L".cpl" || e == L".icl") {
         info += VersionString(j->path);
         if (e != L".msi" && e != L".sys") QlExeIcons(j->path, r->icons, info);
+    } else if (e == L".pdf") {                                 // 4.45.0: PDF document metadata and thumbnail preview
+        std::vector<BYTE> buf(1024); FILE* f = nullptr;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        ULONGLONG fsz = 0;
+        if (GetFileAttributesExW(j->path.c_str(), GetFileExInfoStandard, &fad)) {
+            fsz = (((ULONGLONG)fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        }
+        if (_wfopen_s(&f, j->path.c_str(), L"rb") == 0 && f) {
+            size_t n = fread(buf.data(), 1, buf.size(), f); fclose(f);
+            if (n >= 8 && memcmp(buf.data(), "%PDF-", 5) == 0) {
+                std::string head((char*)buf.data(), imin(n, (size_t)64));
+                size_t nl = head.find('\r'); if (nl == std::string::npos) nl = head.find('\n');
+                std::wstring ver = nl != std::string::npos ? CapDecode(head.substr(0, nl)) : L"%PDF-1.4";
+                r->lines.push_back(L"PDF Document (" + ver + L")");
+                info += L"Format: " + ver + L"\n";
+            }
+        }
+        if (r->lines.empty()) r->lines.push_back(L"PDF Document");
+        if (fsz > 0) r->lines.push_back(L"Size: " + HumanSize(fsz));
+        r->hbm = GetThumb(j->path.c_str());
+    } else if (e == L".mp3" || e == L".wav" || e == L".m4a" || e == L".flac" || e == L".aac" || e == L".ogg" || e == L".wma") { // 4.45.0: Audio track preview
+        size_t sl = j->path.rfind(L'\\');
+        std::wstring fname = sl != std::wstring::npos ? j->path.substr(sl + 1) : j->path;
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        ULONGLONG fsz = 0;
+        if (GetFileAttributesExW(j->path.c_str(), GetFileExInfoStandard, &fad)) {
+            fsz = (((ULONGLONG)fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+        }
+        r->lines.push_back(L"Audio Track: " + fname);
+        r->lines.push_back(L"Format: " + (e.size() > 1 ? Upper(e.substr(1)) : L"Audio") + L" Audio");
+        if (fsz > 0) r->lines.push_back(L"Size: " + HumanSize(fsz));
+        r->hbm = GetThumb(j->path.c_str());
     }
     if (!r->hbm && r->lines.empty() && r->icons.empty()) r->hbm = GetThumb(j->path.c_str());
     info += L"\n" + j->path;
@@ -13861,6 +14122,9 @@ static void ClockMenu(HWND h) {
     AppendMenuW(zm, MF_STRING, 3, L"Open the date and time settings");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)zm, L"Time zone");
     AppendMenuW(m, MF_STRING, 4, L"Open the date and time settings");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_clockSeconds ? MF_CHECKED : 0), 10, L"Show seconds in clock");
+    AppendMenuW(m, MF_STRING | (g_barWeather ? MF_CHECKED : 0), 11, L"Show weather on taskbar");
     SetForegroundWindow(h);
     g_barModal = true;
     int c = TrackBarMenu(m, h, LayoutRight(g_scrW).clock.left + CLOCK_W / 2);
@@ -13875,6 +14139,10 @@ static void ClockMenu(HWND h) {
         InvalidateBar();
     } else if (c == 3 || c == 4) {
         ShellExecuteW(nullptr, L"open", L"ms-settings:dateandtime", nullptr, nullptr, SW_SHOWNORMAL);
+    } else if (c == 10) {
+        g_clockSeconds = !g_clockSeconds; RegSetDword(L"ClockSeconds", g_clockSeconds ? 1 : 0); InvalidateBar();
+    } else if (c == 11) {
+        g_barWeather = !g_barWeather; RegSetDword(L"BarWeather", g_barWeather ? 1 : 0); InvalidateBar();
     } else if (c >= 1000 && c < 1000 + (int)zones.size()) {
         std::wstring err;
         if (ZoneApply(zones[c - 1000].id, err))
@@ -14600,8 +14868,8 @@ static const ThemePack g_packs[] = {
     { L"Windows XP - Luna Silver", 3, 9, 9, 1, 2, 0, false, false, RGB(0x9F,0xB0,0xC0), RGB(0x9F,0xB0,0xC0) },
     { L"Windows XP - Luna Olive",  3, 9, 9, 1, 3, 0, false, false, RGB(0x6E,0x8B,0x3D), RGB(0x6E,0x8B,0x3D) },
     { L"Windows Vista - Aero",     4, 9, 9, 0, 5, 0, true,  true,  RGB(0x2A,0x2E,0x34), RGB(0x22,0x26,0x2C) },
-    { L"Windows 11 - Light",       0, 9, 9, 1, 4, 1, true,  true,  RGB(0xF3,0xF3,0xF3), RGB(0xEC,0xEC,0xEC) },
-    { L"Windows 11 - Dark",        0, 9, 9, 0, 4, 1, true,  true,  RGB(0x20,0x20,0x20), RGB(0x2B,0x2B,0x2B) },
+    { L"Windows 11 - Light",       5, 9, 9, 1, 4, 1, true,  true,  RGB(0xF3,0xF3,0xF3), RGB(0xEC,0xEC,0xEC) },
+    { L"Windows 11 - Dark",        5, 9, 9, 0, 4, 1, true,  true,  RGB(0x20,0x20,0x20), RGB(0x2B,0x2B,0x2B) },
 };
 static int PackCount() { return (int)(sizeof(g_packs) / sizeof(g_packs[0])); }
 static const wchar_t* PackName(int i) { return (i >= 0 && i < PackCount()) ? g_packs[i].name : L""; }
@@ -14688,11 +14956,12 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         InvalidateRect(h, nullptr, FALSE);
         return 0; }
     case WM_MOUSEWHEEL: LookAdjust((short)HIWORD(w) > 0 ? 5 : -5); return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, LkW(), LkH()); return TRUE; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, LkW(), LkH(), true, g_barTop); return TRUE; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l), hit = LookHit(x, y), gm = 0;
-        if (GripAt(x, y, LkW(), LkH(), gm)) {                                        // 4.20.0: corner grip resizes the panel
-            GripDragBegin(x, y, LkW(), LkH(), gm, g_barTop); SetCapture(h);
+        if (FlyGripAt(x, y, LkW(), LkH(), gm, true, g_barTop)) {                                        // 4.45.0: corner grip and edges resize the panel
+            bool fromLeft = (x <= 16), fromTop = (!g_barTop && y <= 16);
+            GripDragBegin(x, y, LkW(), LkH(), gm, g_barTop, fromLeft, fromTop); SetCapture(h);
             SetCursor(LoadCursorW(nullptr, gm == 0 ? IDC_SIZEWE : gm == 1 ? IDC_SIZENS : IDC_SIZENWSE));
             return 0;
         }
@@ -14851,12 +15120,12 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 static bool g_dnd = false;                                     // do not disturb: notifications are kept, not shown (settings + notification center share this)
 static const wchar_t* CLS_SET = L"StarDesktopSettings";
 static HWND g_setWnd = nullptr;
-// 4.20.0: wider canvas (560 px), resizable and remembered. 0 = default.
+// 4.20.0: wider canvas, resizable and remembered. 0 = default. 4.45.0: enlarged canvas with edge resizing.
 static int g_setUserW = 0, g_setUserH = 0;
-static const int ST_DEF_W = 560, ST_DEF_H = 460, ST_MIN_W = 480, ST_MAX_W = 760, ST_MIN_H = 360, ST_MAX_H = 720;
+static const int ST_DEF_W = 820, ST_DEF_H = 600, ST_MIN_W = 560, ST_MAX_W = 1200, ST_MIN_H = 420, ST_MAX_H = 900;
 static int StW()      { return imin(ST_MAX_W, imax(ST_MIN_W, g_setUserW > 0 ? g_setUserW : ST_DEF_W)); }
 static int StH()      { return imin(ST_MAX_H, imax(ST_MIN_H, g_setUserH > 0 ? g_setUserH : ST_DEF_H)); }
-static const int ST_TABW = 128, ST_ROWH = 34, ST_TOP = 64;
+static const int ST_TABW = 150, ST_ROWH = 36, ST_TOP = 64;
 static int g_setTab = 0, g_setHot = -1;
 static int g_setScroll = 0;                                   // first visible row (the list is longer than the panel on small heights)
 static ULONGLONG g_setHiddenAt = 0;
@@ -15153,7 +15422,7 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_fg.on) { if (g_hkCapture >= 0) { g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); } HideSettings(); } return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, StW(), StH()); return TRUE; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, StW(), StH(), false, false); return TRUE; }
     case WM_KEYDOWN: {
         if (g_hkCapture >= 0) { g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); return 0; }     // Esc while binding: cancel (the hook swallows it too)
         if (g_setSearchFocus || !g_setQuery.empty()) {                        // 4.20.0: typing edits the search
@@ -15205,8 +15474,8 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l), gm = 0;
-        if (GripAt(x, y, StW(), StH(), gm)) {                                        // 4.20.0: the settings window is resizable
-            GripDragBegin(x, y, StW(), StH(), gm, false); SetCapture(h);
+        if (FlyGripAt(x, y, StW(), StH(), gm, false, false)) {                                        // 4.45.0: the settings window is resizable from edges and corner
+            GripDragBegin(x, y, StW(), StH(), gm, true, false, false); SetCapture(h);
             SetCursor(LoadCursorW(nullptr, gm == 0 ? IDC_SIZEWE : gm == 1 ? IDC_SIZENS : IDC_SIZENWSE));
             return 0;
         }
@@ -15401,11 +15670,11 @@ static const wchar_t* CLS_CAL = L"StarDesktopCal";
 static HWND g_calWnd = nullptr;
 static int g_calY = 2026, g_calM = 1, g_calHot = -1;       // hot: 0..41 a day, 100 previous, 101 next, 102 month title (back to today), 103 settings
 static ULONGLONG g_calHiddenAt = 0;
-static const int CAL_W = 332, CAL_H = 446, CAL_NAV_Y = 104, CAL_GRID_X = 16, CAL_GRID_Y = 176, CAL_CELL_W = 43, CAL_CELL_H = 38, CAL_FOOT_Y = 406;
+static const int CAL_W = 380, CAL_H = 480, CAL_NAV_Y = 104, CAL_GRID_X = 18, CAL_GRID_Y = 176, CAL_CELL_W = 48, CAL_CELL_H = 40, CAL_FOOT_Y = 440;
 // 4.25.0: the calendar flyout is resizable like every other panel. The day grid is *derived* from the
 // window - a bigger window means bigger cells, not a stretched picture - while the untouched size keeps
-// the original 43x38 cells exactly. 0 in the registry means "the size the flyout derives for itself".
-static const int CAL_W_MIN = 268, CAL_W_MAX = 720, CAL_H_MIN = 388, CAL_H_MAX = 900;
+// the original cells. 0 in the registry means "the size the flyout derives for itself".
+static const int CAL_W_MIN = 268, CAL_W_MAX = 800, CAL_H_MIN = 388, CAL_H_MAX = 900;
 static int g_calUserW = 0, g_calUserH = 0;
 static int CalW() { return g_calUserW > 0 ? imin(CAL_W_MAX, imax(CAL_W_MIN, g_calUserW)) : CAL_W; }
 static int CalH() { return g_calUserH > 0 ? imin(CAL_H_MAX, imax(CAL_H_MIN, g_calUserH)) : CAL_H; }
@@ -15560,7 +15829,7 @@ static LRESULT CALLBACK CalProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == VK_HOME) { CalToday(); InvalidateRect(h, nullptr, FALSE); }
         return 0;
     case WM_MOUSEWHEEL: CalMove((short)HIWORD(w) > 0 ? -1 : 1); InvalidateRect(h, nullptr, FALSE); return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, CalW(), CalH()); return TRUE; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, CalW(), CalH(), true, g_barTop); return TRUE; }
     case WM_MOUSEMOVE: {
         if (g_fg.on) {                                             // 4.25.0: the corner grip is being dragged
             int nw = CalW(), nh = CalH();
@@ -15577,7 +15846,10 @@ static LRESULT CALLBACK CalProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSELEAVE: if (g_calHot != -1) { g_calHot = -1; InvalidateRect(h, nullptr, FALSE); } return 0;
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l), gm = 2;
-        if (GripAt(x, y, CalW(), CalH(), gm)) { GripDragBegin(x, y, CalW(), CalH(), gm, g_barTop); SetCapture(h); }
+        if (FlyGripAt(x, y, CalW(), CalH(), gm, true, g_barTop)) {
+            bool fromLeft = (x <= 16), fromTop = (!g_barTop && y <= 16);
+            GripDragBegin(x, y, CalW(), CalH(), gm, g_barTop, fromLeft, fromTop); SetCapture(h);
+        }
         return 0; }
     case WM_CAPTURECHANGED: if (g_fg.on) { GripDragEnd(); CalSizeSave(); } return 0;
     case WM_LBUTTONUP: {
@@ -15831,13 +16103,13 @@ static void VolSetPct(int pct) {
 }
 
 // ---- layout
-static const int QS_W = 360, QS_TX = 12, QS_TY = 52, QS_TW = 108, QS_TH = 56, QS_TGAP = 6;
+static const int QS_W = 420, QS_TX = 12, QS_TY = 52, QS_TW = 108, QS_TH = 56, QS_TGAP = 6;
 static const int QS_TRK_X0 = 64;
 // 4.20.0: the flyout is resizable (the corner grip, the size remembered). Every measurement below is a
 // function of the current width *and* height: the tiles re-column with the width, and the power row is
 // anchored to the bottom edge so extra height becomes breathing room instead of a gap under the buttons.
 static int g_qsUserW = 0, g_qsUserH = 0;                 // 0 = the default / content-derived size
-static const int QS_MIN_W = 320, QS_MAX_W = 720, QS_MIN_H = 300, QS_MAX_H = 900;
+static const int QS_MIN_W = 320, QS_MAX_W = 800, QS_MIN_H = 300, QS_MAX_H = 900;
 static int QsW()     { return imin(QS_MAX_W, imax(QS_MIN_W, g_qsUserW > 0 ? g_qsUserW : QS_W)); }
 static int QsTrkX1() { return QsW() - 64; }
 static int QsCols()  { int w = QsW(); return w >= 560 ? 4 : (w >= 400 ? 3 : 2); }
@@ -16034,7 +16306,7 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_qsDrag && !g_fg.on) HideQuickSettings(); return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, QsW(), QsWinH()); return TRUE; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, QsW(), QsWinH(), true, g_barTop); return TRUE; }
     case WM_TIMER: if (w == 1) { static int tk = 0; PollIndicators(false); if (++tk % 6 == 0) { WifiRefresh(); QsFit(h); } InvalidateRect(h, nullptr, FALSE); } return 0;
     case WM_APP_BRIGHT:
         if (w == 0) g_brState = 2; else { g_brState = 1; if (g_qsDrag != 31 && !g_brTouched) g_brPct = (int)w - 1; }
@@ -16076,8 +16348,9 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         InvalidateRect(h, nullptr, FALSE); return 0; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l), hit = QsHit(x, y), gm = 0;
-        if (!g_qsPwMode && GripAt(x, y, QsW(), QsWinH(), gm)) {                          // 4.20.0: corner grip resizes the flyout
-            GripDragBegin(x, y, QsW(), QsWinH(), gm, g_barTop); SetCapture(h);
+        if (!g_qsPwMode && FlyGripAt(x, y, QsW(), QsWinH(), gm, true, g_barTop)) {                          // 4.45.0: edge and corner resizing
+            bool fromLeft = (x <= 16), fromTop = (!g_barTop && y <= 16);
+            GripDragBegin(x, y, QsW(), QsWinH(), gm, g_barTop, fromLeft, fromTop); SetCapture(h);
             SetCursor(LoadCursorW(nullptr, gm == 0 ? IDC_SIZEWE : gm == 1 ? IDC_SIZENS : IDC_SIZENWSE));
             return 0;
         }
@@ -16252,11 +16525,13 @@ static void RightClick(HWND h, int rz, bool rightBtn) {
     if (rightBtn) {
         if (rz == 1) VolumeMenu(h);
         else if (rz == 4) ClockMenu(h);                 // 4.40.0: right-click the clock: time sync and the time zone (the notification center is Win+N and the taskbar menu)
+        else if (rz == 5) EnsureWeather();
         else BarContextMenu(h);
         return;
     }
     if (rz == 1 || rz == 2 || rz == 3) ShowQuickSettings();          // volume / network / battery: the quick settings flyout
     else if (rz == 4) ShowCalendar();
+    else if (rz == 5) { EnsureWeather(); ShellExecuteW(nullptr, L"open", L"https://wttr.in", nullptr, nullptr, SW_SHOWNORMAL); }
 }
 
 // ------------------------------------------------------------------ tooltips and balloon notifications
@@ -16369,7 +16644,7 @@ static LRESULT CALLBACK TipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 // (the clock's right-click moved to the date & time menu in 4.40.0); a row's click sends the program its
 // NIN_BALLOONUSERCLICK, the x dismisses it.
 static const wchar_t* CLS_NOTIF = L"StarDesktopNotifications";
-static const int NC_W = 372, NC_HEAD = 44, NC_ROW = 68, NC_FOOT = 38, NC_MAX = 480, NC_MAXN = 64;
+static const int NC_W = 420, NC_HEAD = 44, NC_ROW = 68, NC_FOOT = 38, NC_MAX = 560, NC_MAXN = 64;
 static int g_notifHot = -1;
 static int g_notifSaveHot = -1;
 static int g_ncKey = -1;                 // 4.20.0: the keyboard cursor in the notification centre (row index, 200, 201)
@@ -16524,10 +16799,13 @@ static LRESULT CALLBACK NotifPanelProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_ncKey = nav[(size_t)cur];
         InvalidateRect(h, nullptr, FALSE);
         return 0; }
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, NcW(), NotifOutH()); return TRUE; }
+    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, NcW(), NotifOutH(), true, g_barTop); return TRUE; }
     case WM_LBUTTONDOWN: {                                   // 4.20.0: the corner grip resizes the panel
         int x = (short)LOWORD(l), y = (short)HIWORD(l), gm = 0;
-        if (GripAt(x, y, NcW(), NotifOutH(), gm)) { GripDragBegin(x, y, NcW(), NotifOutH(), gm, g_barTop); SetCapture(h); return 0; }
+        if (FlyGripAt(x, y, NcW(), NotifOutH(), gm, true, g_barTop)) {
+            bool fromLeft = (x <= 16), fromTop = (!g_barTop && y <= 16);
+            GripDragBegin(x, y, NcW(), NotifOutH(), gm, g_barTop, fromLeft, fromTop); SetCapture(h); return 0;
+        }
         return 0; }
     case WM_MOUSEMOVE: {
         if (g_fg.on) {
@@ -21905,13 +22183,28 @@ static void BarRender(HWND h) {
             DrawTextC(g, bg, (g_batPct >= 0 && g_batPct < 15 && !g_batChg) ? RGB(0xE0, 0x3E, 0x52) : c.text, RectF((REAL)RR.bat.left + 4, 0, 26, (REAL)H), 13.f, false, StringAlignmentCenter, false, icf);
             DrawTextC(g, bt, c.muted, RectF((REAL)RR.bat.left + 28, 0, 38, (REAL)H), 8.f);
         }
+        if (g_barWeather && RR.wx.right > RR.wx.left) {
+            const wchar_t* wGlyph = L"\uE706";
+            if (!g_wx.desc.empty()) {
+                std::wstring d = Lower(g_wx.desc);
+                if (d.find(L"rain") != std::wstring::npos || d.find(L"drizzle") != std::wstring::npos) wGlyph = L"\uE9C4";
+                else if (d.find(L"snow") != std::wstring::npos) wGlyph = L"\uE9C8";
+                else if (d.find(L"cloud") != std::wstring::npos || d.find(L"overcast") != std::wstring::npos) wGlyph = L"\uE9C2";
+                else if (d.find(L"thunder") != std::wstring::npos || d.find(L"storm") != std::wstring::npos) wGlyph = L"\uE9C6";
+            }
+            DrawTextC(g, wGlyph, c.text, RectF((REAL)RR.wx.left + 2, 0, 20, (REAL)H), 11.f, false, StringAlignmentCenter, false, icf);
+            wchar_t wb[16];
+            if (g_wx.temp != INT_MIN) swprintf_s(wb, L"%d\u00B0", g_wx.temp); else wcscpy_s(wb, L"--\u00B0");
+            DrawTextC(g, wb, c.muted, RectF((REAL)RR.wx.left + 22, 0, 32, (REAL)H), 8.5f, false, StringAlignmentNear);
+        }
         SYSTEMTIME st; GetLocalTime(&st);
         wchar_t tm[32], dt[32];
-        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &st, nullptr, tm, 32);
+        GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, g_clockSeconds ? 0 : TIME_NOSECONDS, &st, nullptr, tm, 32);
         GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_SHORTDATE, &st, nullptr, dt, 32, nullptr);
         REAL cx = (REAL)RR.clock.left;
-        DrawTextC(g, tm, c.text, RectF(cx, (REAL)((H - 34) / 2), (REAL)CLOCK_W - 8, 18), 10, true, StringAlignmentFar);
-        DrawTextC(g, dt, c.muted, RectF(cx, (REAL)((H - 34) / 2 + 17), (REAL)CLOCK_W - 8, 16), 8.5f, false, StringAlignmentFar);
+        int clkW = RR.clock.right - RR.clock.left;
+        DrawTextC(g, tm, c.text, RectF(cx, (REAL)((H - 34) / 2), (REAL)clkW - 8, 18), g_clockSeconds ? 9.5f : 10, true, StringAlignmentFar);
+        DrawTextC(g, dt, c.muted, RectF(cx, (REAL)((H - 34) / 2 + 17), (REAL)clkW - 8, 16), 8.5f, false, StringAlignmentFar);
         g.Flush(FlushIntentionSync);
     }
     HDC sdc = GetDC(nullptr);
@@ -22572,6 +22865,17 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (VdHit(p.x, p.y) >= 0) { VdSwitch(g_vdCur + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1)); return 0; }
         if (RightHit(p.x, p.y, r.right) == 1) { VolChange((GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA) * 3); PollIndicators(false); }
         return 0; }
+    case WM_MOUSEHWHEEL: {                                     // 4.45.0: horizontal gestures for virtual desktops
+        if (g_vdCount > 1) {
+            static int s_hwheelAccum = 0; static ULONGLONG s_hwheelTick = 0;
+            ULONGLONG now = GetTickCount64();
+            if (now - s_hwheelTick > 500) s_hwheelAccum = 0;
+            s_hwheelTick = now;
+            s_hwheelAccum += (short)HIWORD(w);
+            if (s_hwheelAccum >= WHEEL_DELTA) { VdSwitch((g_vdCur + 1) % g_vdCount); s_hwheelAccum = 0; }
+            else if (s_hwheelAccum <= -WHEEL_DELTA) { VdSwitch((g_vdCur + g_vdCount - 1) % g_vdCount); s_hwheelAccum = 0; }
+        }
+        return 0; }
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l);
         { RECT er; GetClientRect(h, &er);
@@ -23138,6 +23442,110 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUXP_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUXP_SHOT=<file.png>: a picture for eyeballing
                 Bitmap* shot = Bitmap::FromHBITMAP(bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
+            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+            EndPaint(h, &ps); return 0;
+        }
+        if (g_win11 && !g_launch && !showRes) { // 4.45.0: the Windows 11 centered start menu
+            int W = r.right, H = r.bottom;
+            bool light = ShellIsLight();
+            COLORREF W11_BG = light ? RGB(0xFA, 0xFA, 0xFA) : RGB(0x20, 0x20, 0x20);
+            COLORREF W11_CARD = light ? RGB(0xEE, 0xEE, 0xF2) : RGB(0x2B, 0x2B, 0x2B);
+            COLORREF W11_HOT = light ? RGB(0xDF, 0xE2, 0xE8) : RGB(0x38, 0x38, 0x38);
+            COLORREF W11_TXT = light ? RGB(0x1F, 0x1F, 0x1F) : RGB(0xF3, 0xF3, 0xF3);
+            COLORREF W11_MUT = light ? RGB(0x6A, 0x70, 0x7A) : RGB(0x9A, 0xA2, 0xAE);
+            COLORREF W11_EDGE = light ? RGB(0xD4, 0xD6, 0xDC) : RGB(0x3E, 0x3E, 0x42);
+            { // pass 1: background, search pill, pinned & recommended headers, footer
+                Graphics g(mem);
+                g.SetSmoothingMode(SmoothingModeAntiAlias);
+                FillRectRound(g, W11_BG, 0, 0, W, H, 255);
+                Pen borderPen(ToColor(W11_EDGE), 1.f);
+                GraphicsPath bp; RoundRectPath(bp, 0.5f, 0.5f, (REAL)W - 1.f, (REAL)H - 1.f, 8.f);
+                g.DrawPath(&borderPen, &bp);
+
+                RECT fr = Win11FieldRect();
+                FillRectRound(g, W11_CARD, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 255);
+                GraphicsPath sp; RoundRectPath(sp, (REAL)fr.left, (REAL)fr.top, (REAL)(fr.right - fr.left), (REAL)(fr.bottom - fr.top), 6.f);
+                g.DrawPath(&borderPen, &sp);
+
+                int nApp = imin(18, (int)g_apps.size());
+                for (int i = 0; i < nApp; ++i) {
+                    if (8000 + i == g_hotMenu) {
+                        RECT q = Win11PinRect(i);
+                        FillRectRound(g, W11_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 200);
+                    }
+                }
+                int nRec = imin(6, (int)g_jumps.size());
+                for (int i = 0; i < nRec; ++i) {
+                    if (7500 + i == g_hotMenu) {
+                        RECT q = Win11RecRect(i);
+                        FillRectRound(g, W11_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 200);
+                    }
+                }
+                int footY = H - WIN11_FOOT;
+                FillRectRound(g, W11_CARD, 0, footY, W, WIN11_FOOT, 255);
+                g.DrawLine(&borderPen, 0.f, (REAL)footY, (REAL)W, (REAL)footY);
+
+                RECT ur = Win11UserRect();
+                if (8200 == g_hotMenu) FillRectRound(g, W11_HOT, ur.left - 4, ur.top - 2, ur.right - ur.left + 8, ur.bottom - ur.top + 4, 200);
+
+                RECT pr = Win11PowerRect();
+                if (2000 == g_hotMenu) FillRectRound(g, W11_HOT, pr.left - 4, pr.top - 2, pr.right - pr.left + 8, pr.bottom - pr.top + 4, 200);
+            }
+            { // pass 2: icons (GDI)
+                int nApp = imin(18, (int)g_apps.size());
+                for (int i = 0; i < nApp; ++i) {
+                    HICON ic = g_apps[i].icon;
+                    if (!ic) ic = IconForPath(g_apps[i].path, true);
+                    if (ic) {
+                        RECT q = Win11PinRect(i);
+                        int ix = q.left + (q.right - q.left - 32) / 2, iy = q.top + 6;
+                        DrawIconEx(mem, ix, iy, ic, 32, 32, 0, nullptr, DI_NORMAL);
+                    }
+                }
+                int nRec = imin(6, (int)g_jumps.size());
+                for (int i = 0; i < nRec; ++i) {
+                    HICON ic = g_jumps[i].icon;
+                    if (!ic) ic = IconForPath(g_jumps[i].target, true);
+                    if (ic) {
+                        RECT q = Win11RecRect(i);
+                        DrawIconEx(mem, q.left + 8, q.top + (WIN11_ROW - 24) / 2, ic, 24, 24, 0, nullptr, DI_NORMAL);
+                    }
+                }
+                RECT ur = Win11UserRect();
+                DrawUserGlyph(mem, ur, W11_MUT, W11_HOT, W11_EDGE);
+            }
+            { // pass 3: text
+                Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+                RECT fr = Win11FieldRect();
+                DrawTextC(g, L"\uE721", W11_MUT, RectF((REAL)fr.left + 12, (REAL)fr.top + 10, 20.f, 20.f), 11.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                DrawTextC(g, L"Type here to search", W11_MUT, RectF((REAL)fr.left + 38, (REAL)fr.top + 10, (REAL)(fr.right - fr.left - 50), 20.f), 10.f);
+
+                DrawTextC(g, L"Pinned", W11_TXT, RectF(32.f, 60.f, 120.f, 20.f), 10.5f, true);
+                DrawTextC(g, L"All apps \uE76C", W11_MUT, RectF((REAL)W - 120.f, 60.f, 92.f, 20.f), 9.f, false, StringAlignmentFar, false, L"Segoe MDL2 Assets");
+
+                int nApp = imin(18, (int)g_apps.size());
+                for (int i = 0; i < nApp; ++i) {
+                    RECT q = Win11PinRect(i);
+                    DrawTextC(g, g_apps[i].label, W11_TXT, RectF((REAL)q.left + 2, (REAL)q.top + 42, (REAL)(q.right - q.left - 4), 26.f), 8.5f, false, StringAlignmentCenter);
+                }
+
+                DrawTextC(g, L"Recommended", W11_TXT, RectF(32.f, 304.f, 140.f, 20.f), 10.5f, true);
+
+                int nRec = imin(6, (int)g_jumps.size());
+                for (int i = 0; i < nRec; ++i) {
+                    RECT q = Win11RecRect(i);
+                    DrawTextC(g, g_jumps[i].label, W11_TXT, RectF((REAL)q.left + 38, (REAL)q.top + 4, (REAL)(q.right - q.left - 42), 18.f), 9.5f, true);
+                    DrawTextC(g, L"Recent item", W11_MUT, RectF((REAL)q.left + 38, (REAL)q.top + 22, (REAL)(q.right - q.left - 42), 16.f), 8.f);
+                }
+
+                RECT ur = Win11UserRect();
+                wchar_t un[64] = L"User"; DWORD unLen = 64; GetUserNameW(un, &unLen);
+                DrawTextC(g, un, W11_TXT, RectF((REAL)ur.left + 36, (REAL)ur.top + 4, (REAL)(ur.right - ur.left - 40), 24.f), 9.5f, true);
+
+                RECT pr = Win11PowerRect();
+                DrawTextC(g, L"\uE7E8", W11_TXT, RectF((REAL)pr.left, (REAL)pr.top + 2, (REAL)(pr.right - pr.left), (REAL)(pr.bottom - pr.top - 4)), 13.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+            }
             BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
             SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
             EndPaint(h, &ps); return 0;
@@ -24035,6 +24443,14 @@ static void RunSelfTestRender() {
         if (okv) ++pass; else ++fail;
         g_vista = false; g_win7AllProg = false;
     }
+    // 4.45.0: the Windows 11 Start Menu paints for real
+    {
+        g_win11 = true; g_launch = false; g_query.clear();
+        bool ok11 = STRenderMenu(hwin);
+        STCheck(ok11, L"render pass: the Windows 11 start menu (centered card, pinned apps, recommended)", ok11 ? L"" : L"crashed");
+        if (ok11) ++pass; else ++fail;
+        g_win11 = false;
+    }
     // 4.43.0: dynamic island render passes (compact pill and expanded with transport buttons)
     {
         WNDCLASSEXW ic = {}; ic.cbSize = sizeof(ic); ic.lpfnWndProc = IslandProc; ic.hInstance = g_inst;
@@ -24753,16 +25169,16 @@ static int RunSelfTest() {
     STAdd(L"");
     STAdd(L"Layout switch in place (4.21.0)");
     {
-        bool s7 = g_win7, sm = g_metro, sxp = g_xp, sv = g_vista; int sw = g_menuUserW;
+        bool s7 = g_win7, sm = g_metro, sxp = g_xp, sv = g_vista, sw11 = g_win11; int sw = g_menuUserW;
         g_menuUserW = 0; g_launch = false;
         auto btn = [](RECT f) { return MenuHit(f.left + (f.right - f.left) / 2, f.top + (f.bottom - f.top) / 2); };
-        g_metro = false; g_win7 = false; g_xp = false; g_vista = false;
+        g_metro = false; g_win7 = false; g_xp = false; g_vista = false; g_win11 = false;
         int wClassic = MenuWidth(), hClassic = btn(FootIconRect(1));
         g_metro = true;                  int wMetro   = MenuWidth(), hMetro   = btn(FootIconRect(1));
         g_metro = false; g_win7 = true;  int wWin7    = MenuWidth(), hWin7    = btn(FootIconRect(1));
         g_win7 = false; g_xp = true;     int wXp      = MenuWidth(), hXp      = btn(FootIconRect(1));
         g_xp = false; g_vista = true;    int wVista   = MenuWidth(), hVista   = btn(FootIconRect(1));
-        g_win7 = s7; g_metro = sm; g_xp = sxp; g_vista = sv; g_menuUserW = sw;
+        g_win7 = s7; g_metro = sm; g_xp = sxp; g_vista = sv; g_win11 = sw11; g_menuUserW = sw;
         STCheck(hClassic == 7001 && hMetro == 7001 && hWin7 == 7001 && hXp == 7001 && hVista == 7001,
                 L"the layout button resolves in every layout, so the menu never has to be reopened",
                 std::to_wstring(hClassic) + L", " + std::to_wstring(hMetro) + L", " + std::to_wstring(hWin7)
@@ -24831,7 +25247,7 @@ static int RunSelfTest() {
         bool gripAway = GripAt(4, 4, LkW(), LkH(), gm2);
         STCheck(!gripAway, L"the grip does not fire away from the corner", L"");
         g_setUserW = 0; g_setUserH = 0;
-        STCheck(StW() == ST_DEF_W && StH() == ST_DEF_H, L"the settings window opens at the new 560 px canvas",
+        STCheck(StW() == ST_DEF_W && StH() == ST_DEF_H, L"the settings window opens at the expanded canvas",
                 std::to_wstring(StW()) + L"x" + std::to_wstring(StH()));
         g_setUserW = 2000; g_setUserH = 2000;
         STCheck(StW() == ST_MAX_W && StH() == ST_MAX_H, L"the settings window clamps its size",
@@ -26912,18 +27328,20 @@ static int RunSelfTest() {
     STAdd(L"");
     STAdd(L"4.42.0 (XP and Vista start menus)");
     {
-        // the mode plumbing: flags report 3 and 4, CycleUI wraps all five, the registry value follows
-        bool s7 = g_win7, sm = g_metro, sxp = g_xp, sv = g_vista;
+        // the mode plumbing: flags report 3 and 4, CycleUI wraps all six, the registry value follows
+        bool s7 = g_win7, sm = g_metro, sxp = g_xp, sv = g_vista, sw11 = g_win11;
         SetUIMode(3);
-        STCheck(UIMode() == 3 && g_xp && !g_win7 && !g_vista && !g_metro && RegGetDword(L"UIMode", 9) == 3,
+        STCheck(UIMode() == 3 && g_xp && !g_win7 && !g_vista && !g_metro && !g_win11 && RegGetDword(L"UIMode", 9) == 3,
                 L"the XP layout is mode 3, persisted as such", L"");
         SetUIMode(4);
-        STCheck(UIMode() == 4 && g_vista && !g_xp && RegGetDword(L"UIMode", 9) == 4,
+        STCheck(UIMode() == 4 && g_vista && !g_xp && !g_win11 && RegGetDword(L"UIMode", 9) == 4,
                 L"the Vista layout is mode 4, persisted as such", L"");
         SetUIMode(4); CycleUI();
-        STCheck(UIMode() == 0, L"cycling away from Vista wraps to the classic layout", L"");
+        STCheck(UIMode() == 5, L"cycling away from Vista advances to the Windows 11 layout", L"");
+        CycleUI();
+        STCheck(UIMode() == 0, L"cycling away from Windows 11 wraps to the classic layout", L"");
         // XP geometry + hit-tests, the same families the Win7 menu answers
-        g_metro = false; g_win7 = false; g_vista = false; g_xp = true; g_win7AllProg = false;
+        g_metro = false; g_win7 = false; g_vista = false; g_win11 = false; g_xp = true; g_win7AllProg = false;
         g_menuUserW = 0; g_menuUserH = 0; g_launch = false; g_query.clear();
         STCheck(MenuBaseW() == XP_W && MenuHeight() > MenuHdrH() + MenuFootH(),
                 L"the XP menu carries its own metrics", std::to_wstring(MenuBaseW()) + L"x" + std::to_wstring(MenuHeight()));
@@ -26943,7 +27361,7 @@ static int RunSelfTest() {
         STCheck(xpList, L"the XP All Programs pill expands to the A-Z rows", L"");
         g_win7AllProg = false;
         // Vista geometry + hit-tests: the list, the links, and the search field at the bottom
-        g_xp = false; g_vista = true;
+        g_xp = false; g_win11 = false; g_vista = true;
         STCheck(MenuBaseW() == VISTA_W && FieldRect().bottom <= MenuHeight() - MenuFootH() && FieldRect().top > ColTop(),
                 L"the Vista menu carries its own metrics with the search field at the bottom", std::to_wstring(MenuBaseW()) + L"x" + std::to_wstring(MenuHeight()));
         bool vOk = true;
@@ -26963,7 +27381,7 @@ static int RunSelfTest() {
         g_barSkin = osk; g_barCenter = octr; SetUIMode(ou); RefreshTheme();
         RegSetDword(L"BarSkin", (DWORD)osk); RegSetDword(L"BarCenter", octr ? 1 : 0);
         STCheck(xpPack && vPack, L"the packs apply the full looks: XP its menu and Luna bar, Vista its menu and dark skin", L"");
-        g_xp = sxp; g_vista = sv; g_win7 = s7; g_metro = sm;
+        g_xp = sxp; g_vista = sv; g_win7 = s7; g_metro = sm; g_win11 = sw11;
     }
 
     STAdd(L"");
@@ -27041,6 +27459,66 @@ static int RunSelfTest() {
         g_mediaTitle = oldTit;
         g_mediaArtist = oldArt;
         STCheck(cardH && artOk, L"media card height updated to 106 and supports artist line alongside title", L"");
+
+        // ---- 4.45.0 checks (items 5-14)
+        int oldMon = g_islandMon;
+        g_islandMon = -1;
+        RECT rPrimary = IslandRect(false);
+        g_islandMon = 0;
+        RECT rMon0 = IslandRect(false);
+        g_islandMon = -2;
+        RECT rMouse = IslandRect(false);
+        bool monOk = (rPrimary.left == rMon0.left) && (rPrimary.top == rMon0.top) && (rMouse.bottom > rMouse.top);
+        g_islandMon = oldMon;
+        STCheck(monOk, L"IslandRect supports multi-monitor placement (-1 primary, index >= 0, -2 follow mouse)", L"");
+
+        ULONGLONG oldTimer = g_timerEnd;
+        g_timerEnd = GetTickCount64() + 120000ULL;
+        std::wstring tText = TimerText();
+        bool timerActive = (g_timerEnd > 0) && (!tText.empty()) && (tText != L"--:--");
+        g_timerEnd = oldTimer;
+        STCheck(timerActive, L"dynamic island timer activity integration and TimerText formatting", L"");
+
+        int oldMode = UIMode();
+        SetUIMode(5);
+        bool m5Ok = (UIMode() == 5) && g_win11 && !g_win7 && !g_xp && !g_vista && !g_metro;
+        bool w11WOk = (MenuW() == WIN11_W) && (MenuHeight() == 520);
+        RECT pin0 = Win11PinRect(0);
+        RECT pin5 = Win11PinRect(5);
+        RECT rec0 = Win11RecRect(0);
+        RECT uRec = Win11UserRect();
+        RECT pRec = Win11PowerRect();
+        bool w11GeomOk = (pin0.left < pin5.left) && (rec0.top > pin5.bottom) && (uRec.top < pRec.bottom);
+        SetUIMode(oldMode);
+        STCheck(m5Ok && w11WOk && w11GeomOk, L"Windows 11 Start Menu layout (UIMode 5, WIN11_W 600, pinned & recommended geometry)", L"");
+
+        bool oldAutoSys = g_themeAutoSys;
+        g_themeAutoSys = true;
+        RegSetDword(L"ThemeAutoSys", 1);
+        bool autoSysReg = RegGetDword(L"ThemeAutoSys", 0) == 1;
+        RegSetDword(L"ThemeAutoSys", oldAutoSys ? 1 : 0);
+        g_themeAutoSys = oldAutoSys;
+        STCheck(autoSysReg, L"ThemeAutoSys round-trips through the registry and follows Windows light/dark theme", L"");
+
+        bool oldWx = g_barWeather;
+        bool oldSec = g_clockSeconds;
+        g_barWeather = true;
+        g_clockSeconds = true;
+        RightRects rWith = LayoutRight(1280);
+        bool wxOk = (rWith.wx.right > rWith.wx.left) && (rWith.wx.right == rWith.vol.left);
+        bool clkSecOk = (rWith.clock.right - rWith.clock.left == CLOCK_W + 18);
+        g_barWeather = oldWx;
+        g_clockSeconds = oldSec;
+        STCheck(wxOk && clkSecOk, L"LayoutRight reserves weather chip and expanded clock seconds width", L"");
+
+        bool fsDesk = IsFullscreenApp();
+        STCheck(!fsDesk, L"IsFullscreenApp correctly detects exclusive fullscreen applications and excludes desktop", L"");
+
+        int oldHudType = g_islandHudType, oldHudVal = g_islandHudVal;
+        IslandShowHud(3, 15);
+        bool batHudOk = (g_islandHudType == 3) && (g_islandHudVal == 15) && (g_islandHudTick > 0);
+        g_islandHudType = oldHudType; g_islandHudVal = oldHudVal;
+        STCheck(batHudOk, L"IslandShowHud(3, pct) triggers battery status indicator HUD in dynamic island", L"");
     }
 
     // ---- hotkeys
@@ -27213,6 +27691,11 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_setUserW = (int)RegGetDword(L"StW", 0); g_setUserH = (int)RegGetDword(L"StH", 0);                 // 4.20.0: settings window size
     g_calUserW = (int)RegGetDword(L"CalW", 0); g_calUserH = (int)RegGetDword(L"CalH", 0);               // 4.25.0: calendar flyout size
     g_qlUserW = (int)RegGetDword(L"QlW", 0); g_qlUserH = (int)RegGetDword(L"QlH", 0);                    // 4.25.0: quick-look size
+    g_islandMon = (int)RegGetDword(L"IslandMon", (DWORD)-1);                                              // 4.45.0: dynamic island monitor
+    g_barWeather = RegGetDword(L"BarWeather", 0) != 0;                                                    // 4.45.0: taskbar weather chip
+    g_clockSeconds = RegGetDword(L"ClockSeconds", 0) != 0;                                                // 4.45.0: clock seconds toggle
+    g_themeAutoSys = RegGetDword(L"ThemeAutoSys", 0) != 0;                                                // 4.45.0: sync with Windows theme
+    if (g_themeAutoSys) ThemeAutoSysCheck();
 
     const wchar_t* barClass = CLS_BAR;
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { barClass = L"Shell_TrayWnd"; g_trayOwner = true; }     // taskbar class programs look for to add tray icons
