@@ -7783,6 +7783,8 @@ static std::wstring g_mediaArtist;                           // 4.43.0: artist l
 static std::wstring g_mediaApp;                              // 4.43.0: source app / player
 static bool g_mediaPlaying = false;                          // 4.43.0: is media actively playing
 static ULONGLONG g_mediaTick = 0;                            // when it was last seen, so a closed player fades out
+static int g_mediaPosSec = 0;                                // 4.43.0: playback position in seconds
+static int g_mediaEndSec = 0;                                // 4.43.0: track duration in seconds
 static const wchar_t* g_mediaPlayers[] = {
     L"spotify", L"vlc", L"foobar2000", L"aimp", L"wmplayer", L"musicbee", L"mediamonkey",
     L"groove", L"itunes", L"winamp", L"audacious", L"quodlibet", L"mpc-hc", L"mpc-be", L"potplayer", L"kodi"
@@ -7936,18 +7938,40 @@ struct SmtcPkg {
     bool ok = false;
     std::wstring title, artist, app;
     bool playing = false;
+    int posSec = 0, endSec = 0;
 };
 static HANDLE g_smtcThread = nullptr;
 static bool g_smtcRunning = false;
 static bool g_smtcStop = false;
+static HANDLE g_smtcWakeEvent = nullptr;
+static LONG g_smtcPendingCmd = 0;
+
+static void SmtcMediaCommand(int cmd) {
+    if (cmd < 1 || cmd > 4) return;
+    if (g_smtcRunning && g_smtcWakeEvent) {
+        InterlockedExchange(&g_smtcPendingCmd, cmd);
+        SetEvent(g_smtcWakeEvent);
+    } else {
+        static const int appCmds[4] = { 11, 14, 12, 13 };
+        SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, appCmds[cmd - 1]));
+    }
+}
 
 static DWORD WINAPI SmtcThread(LPVOID) {
     winrt::init_apartment();
-    try {
-        auto mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
-        while (!g_smtcStop) {
-            bool posted = false;
-            if (mgr) {
+    winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager mgr = nullptr;
+    while (!g_smtcStop) {
+        if (!mgr) {
+            try {
+                mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
+            } catch (...) {
+                mgr = nullptr;
+            }
+        }
+        bool posted = false;
+        int cmd = InterlockedExchange(&g_smtcPendingCmd, 0);
+        if (mgr) {
+            try {
                 winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession best = nullptr;
                 try {
                     auto sessions = mgr.GetSessions();
@@ -7964,40 +7988,77 @@ static DWORD WINAPI SmtcThread(LPVOID) {
                     if (!best) {
                         try { best = mgr.GetCurrentSession(); } catch (...) {}
                     }
-                    if (best) {
-                        auto props = best.TryGetMediaPropertiesAsync().get();
-                        if (props) {
-                            std::wstring tit = props.Title().c_str();
-                            std::wstring art = props.Artist().c_str();
-                            std::wstring app = best.SourceAppUserModelId().c_str();
-                            auto info = best.GetPlaybackInfo();
-                            bool playing = info && (info.PlaybackStatus() == winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
-                            if (!tit.empty()) {
-                                SmtcPkg* pkg = new SmtcPkg();
-                                pkg->ok = true;
-                                pkg->title = tit;
-                                pkg->artist = art;
-                                size_t sl = app.rfind(L'\\');
-                                if (sl != std::wstring::npos) app = app.substr(sl + 1);
-                                size_t ex = app.rfind(L'!');
-                                if (ex != std::wstring::npos) app = app.substr(0, ex);
-                                pkg->app = app;
-                                pkg->playing = playing;
-                                if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
-                                posted = true;
+                } catch (...) {
+                    mgr = nullptr;
+                }
+
+                if (best && cmd > 0) {
+                    bool cmdOk = false;
+                    try {
+                        if (cmd == 1) { auto op = best.TrySkipPreviousAsync(); if (op) cmdOk = op.get(); }
+                        else if (cmd == 2) { auto op = best.TryTogglePlayPauseAsync(); if (op) cmdOk = op.get(); }
+                        else if (cmd == 3) { auto op = best.TrySkipNextAsync(); if (op) cmdOk = op.get(); }
+                        else if (cmd == 4) { auto op = best.TryStopAsync(); if (op) cmdOk = op.get(); }
+                    } catch (...) {}
+                    if (!cmdOk) {
+                        static const int appCmds[4] = { 11, 14, 12, 13 };
+                        SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, appCmds[cmd - 1]));
+                    }
+                    cmd = 0;
+                }
+
+                if (best) {
+                    auto props = best.TryGetMediaPropertiesAsync().get();
+                    if (props) {
+                        std::wstring tit = props.Title().c_str();
+                        std::wstring art = props.Artist().c_str();
+                        std::wstring app = best.SourceAppUserModelId().c_str();
+                        auto info = best.GetPlaybackInfo();
+                        bool playing = info && (info.PlaybackStatus() == winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing);
+                        int posSec = 0, endSec = 0;
+                        try {
+                            auto tl = best.GetTimelineProperties();
+                            if (tl) {
+                                posSec = (int)(tl.Position().count() / 10000000);
+                                endSec = (int)(tl.EndTime().count() / 10000000);
                             }
+                        } catch (...) {}
+                        if (!tit.empty()) {
+                            SmtcPkg* pkg = new SmtcPkg();
+                            pkg->ok = true;
+                            pkg->title = tit;
+                            pkg->artist = art;
+                            size_t sl = app.rfind(L'\\');
+                            if (sl != std::wstring::npos) app = app.substr(sl + 1);
+                            size_t ex = app.rfind(L'!');
+                            if (ex != std::wstring::npos) app = app.substr(0, ex);
+                            pkg->app = app;
+                            pkg->playing = playing;
+                            pkg->posSec = posSec;
+                            pkg->endSec = endSec;
+                            if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
+                            posted = true;
                         }
                     }
-                } catch (...) {}
-            }
-            if (!posted) {
-                SmtcPkg* pkg = new SmtcPkg();
-                pkg->ok = false;
-                if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
-            }
+                }
+            } catch (...) {}
+        }
+        if (cmd > 0) {
+            static const int appCmds[4] = { 11, 14, 12, 13 };
+            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, appCmds[cmd - 1]));
+            cmd = 0;
+        }
+        if (!posted) {
+            SmtcPkg* pkg = new SmtcPkg();
+            pkg->ok = false;
+            if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
+        }
+        if (g_smtcWakeEvent) {
+            WaitForSingleObject(g_smtcWakeEvent, 2000);
+        } else {
             for (int i = 0; i < 20 && !g_smtcStop; ++i) Sleep(100);
         }
-    } catch (...) {}
+    }
     winrt::uninit_apartment();
     g_smtcRunning = false;
     return 0;
@@ -8008,11 +8069,13 @@ static void EnsureSmtc() {
     if (need && !g_smtcRunning) {
         g_smtcStop = false;
         g_smtcRunning = true;
+        if (!g_smtcWakeEvent) g_smtcWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
         g_smtcThread = CreateThread(nullptr, 0, SmtcThread, nullptr, 0, nullptr);
         if (g_smtcThread) CloseHandle(g_smtcThread);
         else g_smtcRunning = false;
     } else if (!need && g_smtcRunning) {
         g_smtcStop = true;
+        if (g_smtcWakeEvent) SetEvent(g_smtcWakeEvent);
     }
 }
 
@@ -8038,13 +8101,22 @@ static RECT IslandRect(bool expanded) {
     return r;
 }
 
+static std::wstring FormatSecs(int secs) {
+    if (secs < 0) secs = 0;
+    int m = secs / 60;
+    int s = secs % 60;
+    wchar_t buf[32];
+    swprintf_s(buf, L"%d:%02d", m, s);
+    return buf;
+}
+
 static int IslandHit(int x, int y, bool expanded) {
     int w = Sc(expanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
     int h = Sc(expanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
     if (x < 0 || y < 0 || x >= w || y >= h) return 0;
     if (!expanded) return 100;
 
-    int bw = Sc(54), bh = Sc(30), by = Sc(84);
+    int bw = Sc(54), bh = Sc(28), by = Sc(88);
     int gap = Sc(12);
     int total = 3 * bw + 2 * gap;
     int startX = (w - total) / 2;
@@ -8114,9 +8186,33 @@ static void IslandRender(HWND h) {
                 DrawTextC(g, showTit, RGB(255, 255, 255), RectF((REAL)Sc(20), (REAL)Sc(34), (REAL)(w - Sc(40)), (REAL)Sc(24)), 12.f, true, StringAlignmentNear);
 
                 std::wstring showArt = art.empty() ? (app.empty() ? L"StarDesktop" : app) : art;
-                DrawTextC(g, showArt, RGB(170, 170, 170), RectF((REAL)Sc(20), (REAL)Sc(58), (REAL)(w - Sc(40)), (REAL)Sc(20)), 10.f, false, StringAlignmentNear);
+                DrawTextC(g, showArt, RGB(170, 170, 170), RectF((REAL)Sc(20), (REAL)Sc(56), (REAL)(w - Sc(40)), (REAL)Sc(18)), 9.5f, false, StringAlignmentNear);
 
-                int bw = Sc(54), bh = Sc(30), by = Sc(84);
+                // Timeline progress bar
+                if (g_mediaEndSec > 0) {
+                    int barX = Sc(20);
+                    int barW = w - Sc(40);
+                    int barY = Sc(73);
+                    int barH = Sc(3);
+                    SolidBrush bgTrk(Color(45, 255, 255, 255));
+                    g.FillRectangle(&bgTrk, (REAL)barX, (REAL)barY, (REAL)barW, (REAL)barH);
+
+                    float pct = (float)g_mediaPosSec / (float)g_mediaEndSec;
+                    if (pct < 0.f) pct = 0.f;
+                    if (pct > 1.f) pct = 1.f;
+                    int fillW = (int)(barW * pct);
+                    if (fillW > 0) {
+                        SolidBrush fillBr(Color(220, 59, 130, 246));
+                        g.FillRectangle(&fillBr, (REAL)barX, (REAL)barY, (REAL)fillW, (REAL)barH);
+                    }
+
+                    std::wstring strPos = FormatSecs(g_mediaPosSec);
+                    std::wstring strEnd = FormatSecs(g_mediaEndSec);
+                    DrawTextC(g, strPos, RGB(140, 140, 140), RectF((REAL)barX, (REAL)(barY + Sc(3)), (REAL)Sc(50), (REAL)Sc(11)), 7.5f, false, StringAlignmentNear);
+                    DrawTextC(g, strEnd, RGB(140, 140, 140), RectF((REAL)(barX + barW - Sc(50)), (REAL)(barY + Sc(3)), (REAL)Sc(50), (REAL)Sc(11)), 7.5f, false, StringAlignmentFar);
+                }
+
+                int bw = Sc(54), bh = Sc(28), by = Sc(88);
                 int gap = Sc(12);
                 int total = 3 * bw + 2 * gap;
                 int startX = (w - total) / 2;
@@ -8205,16 +8301,38 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             IslandRender(h);
             SetCapture(h);
         } else if (hit == 1) {
-            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, 11));
+            SmtcMediaCommand(1);
         } else if (hit == 2) {
-            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, 14));
+            SmtcMediaCommand(2);
         } else if (hit == 3) {
-            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, 12));
-        } else if (hit == 101) {
+            SmtcMediaCommand(3);
+        } else if (hit == 101 || (g_islandExpanded && hit == 0)) {
             IslandCollapse(h);
         }
         return 0;
     }
+    case WM_MOUSEWHEEL: {
+        short delta = (short)HIWORD(w);
+        if (delta != 0) {
+            VolChange(delta > 0 ? 3 : -3);
+            if (g_taskbar) InvalidateRect(g_taskbar, nullptr, FALSE);
+        }
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) {
+            IslandCollapse(h);
+            return 0;
+        }
+        break;
+    case WM_CAPTURECHANGED:
+        if (g_islandExpanded && (HWND)l != h) {
+            g_islandExpanded = false;
+            RECT r = IslandRect(false);
+            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+            IslandRender(h);
+        }
+        return 0;
     case WM_RBUTTONUP: {
         POINT pt; GetCursorPos(&pt);
         HMENU m = CreatePopupMenu();
@@ -8731,11 +8849,9 @@ static void WidgetClick(HWND h, int applet, int action) {
         else if (action >= 10 && action - 10 < (int)g_notes.size()) NoteRaise(action - 10);   // a row: that note
         else { bool any = false; for (auto w : g_noteWnd) if (w && IsWindowVisible(w)) any = true; any ? NotesHideAll() : NotesShowAll(); }
         if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
-    } else if (applet == WA_MEDIA) {                    // 4.33.0: transport buttons, the Windows media command way
-        static const int cmds[4] = { 11 /*APPCOMMAND_MEDIA_PREVIOUSTRACK*/, 14 /*APPCOMMAND_MEDIA_PLAYPAUSE*/,
-                                     12 /*APPCOMMAND_MEDIA_NEXTTRACK*/, 13 /*APPCOMMAND_MEDIA_STOP*/ };
+    } else if (applet == WA_MEDIA) {                    // 4.33.0: transport buttons; 4.43.0: direct SMTC
         if (action >= 1 && action <= 4)
-            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, cmds[action - 1]));
+            SmtcMediaCommand(action);
     } else if (applet == WA_WEATHER) {                  // 4.33.0: the card opens the full forecast (4.34.0: of the saved place)
         ShellExecuteW(nullptr, L"open", g_wxPlace.empty() ? L"https://wttr.in/" : (L"https://wttr.in/" + WxEncode(g_wxPlace)).c_str(), nullptr, nullptr, SW_SHOW);
     }
@@ -11351,6 +11467,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_mediaArtist = p->artist;
                 g_mediaApp = p->app;
                 g_mediaPlaying = p->playing;
+                g_mediaPosSec = p->posSec;
+                g_mediaEndSec = p->endSec;
                 g_mediaTick = GetTickCount64();
             }
             delete p;
@@ -26651,6 +26769,15 @@ static int RunSelfTest() {
         int hitOutside = IslandHit(-5, -5, false);
         bool hitOk = (hitCompact == 100) && (hitPrev == 1) && (hitPlay == 2) && (hitNext == 3) && (hitBody == 101) && (hitOutside == 0);
         STCheck(hitOk, L"dynamic island hit-tests (expand on compact click, Prev/Play/Next buttons, collapse on body)", L"");
+
+        // SMTC media command & timeline formatting
+        std::wstring t0 = FormatSecs(0);
+        std::wstring t1 = FormatSecs(75);
+        std::wstring t2 = FormatSecs(3605);
+        bool fmtOk = (t0 == L"0:00") && (t1 == L"1:15") && (t2 == L"60:05");
+        SmtcMediaCommand(0); // must safely no-op
+        SmtcMediaCommand(99); // must safely no-op
+        STCheck(fmtOk, L"SMTC timeline formatting and command boundary safety", L"");
 
         // 3. Fallback browser title extraction
         std::wstring yt = MediaBrowserTitle(L"Never Gonna Give You Up - YouTube - Google Chrome", L"chrome");
