@@ -5,6 +5,7 @@
 - **Elimination of blank accent squares.** Removed placeholder accent-colored square fallbacks across search results, jump lists, recent documents, and the preview pane, ensuring genuine high-resolution shell icons and thumbnails are always rendered.
 - **Universal kind icon fallbacks.** Added comprehensive `KindIcon` mapping for all result and entry kinds (`RK_APP`, `RK_FOLDER`, `RK_FILE`, `RK_CMD`, `RK_WEB`, `RK_CALC`, `RK_CLIP`, `RK_KILL`, `RK_WIN`, `RK_NOTE`, `RK_INFO`), guaranteeing clean, system-standard icons even for virtual or non-file entries.
 - **Preview pane rendering & premultiplied alpha safety.** Guarded `WrapHBitmap` against invalid premultiplied 32-bit DIBs, fixed icon-obscuring hover overlays, and ensured previews seamlessly fall back to resolved shell icons when file thumbnails are unavailable.
+- **Fixed Icon, Thumbnail, and Both Cache Flush Actions in Settings.** Corrected cache clearing logic so clearing the thumbnail cache preserves icons, and clearing icon caches purges all in-memory start menu entries (`g_apps`, `g_places`, `g_jumps`), launchpad icons (`g_lpLinkIcons`), and taskbar pins before rebuilding fresh from disk. Added deletion for legacy `%LocalAppData%\IconCache.db` with attribute clearing and reboot delay fallbacks, freed in-memory preview/thumbnail bitmaps, and added instant visual checkmark feedback (`✓ Cleared`) to the Settings buttons.
 - Verified by the self-test - **362 checks, 0 failures, 47 render passes**.
 
 ## 4.45.0

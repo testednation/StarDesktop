@@ -15186,6 +15186,8 @@ static const int ST_TABW = 150, ST_ROWH = 36, ST_TOP = 64;
 static int g_setTab = 0, g_setHot = -1;
 static int g_setScroll = 0;                                   // first visible row (the list is longer than the panel on small heights)
 static ULONGLONG g_setHiddenAt = 0;
+static ULONGLONG g_cacheFlushedAt = 0;
+static int g_cacheFlushedRow = -1;
 static std::wstring g_setQuery;                               // 4.20.0: settings search - when set, every tab is scanned and a flat list is shown
 static bool g_setSearchFocus = false;
 struct StHit { int tab, row; };
@@ -15404,8 +15406,13 @@ static void ST_Run(int tab, int row) {
     if (tab == 0 && row == 8) { ShowTranslate(); return; }    // 4.31.0: the string editor
     if (tab == 2 && row >= 6 && row <= 8) {                   // 4.36.0: the cache section - icons, thumbnails, both
         static const int kinds[3] = { 1, 2, 3 };
+        g_cacheFlushedRow = row;
+        g_cacheFlushedAt = GetTickCount64();
         IconCacheFlushKind(kinds[row - 6]);
-        if (g_setWnd) InvalidateRect(g_setWnd, nullptr, FALSE);
+        if (g_setWnd) {
+            SetTimer(g_setWnd, 98, 3000, nullptr);
+            InvalidateRect(g_setWnd, nullptr, FALSE);
+        }
         return;
     }
     int type = ST_ROWS[tab][row].type;
@@ -15477,6 +15484,14 @@ static void ST_DrawChoice(Graphics& g, int x, int y, int w, int h, const wchar_t
 static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
+    case WM_TIMER:
+        if (w == 98) {
+            KillTimer(h, 98);
+            g_cacheFlushedRow = -1;
+            InvalidateRect(h, nullptr, FALSE);
+            return 0;
+        }
+        return 0;
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_fg.on) { if (g_hkCapture >= 0) { g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); } HideSettings(); } return 0;
     case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, StW(), StH(), false, false); return TRUE; }
@@ -15620,9 +15635,17 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     int cxl = (srw.type == 0) ? W - 60 - 10 : (srw.type == 1 ? W - 14 : W - 160 - 10);   // the control's left edge, so a long label cannot run under it
                     if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry - 4, W - ST_TABW - 4, ST_ROWH - 2);
                     if (srw.type == 1) {
-                        if (hot) FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                        bool flushed = (s.tab == 2 && s.row >= 6 && s.row <= 8 && g_cacheFlushedRow == s.row && GetTickCount64() - g_cacheFlushedAt < 3000);
+                        if (flushed) {
+                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                            FillRectC(g, C_ACCENT, ST_TABW + 10, ry + 4, 4, 24);
+                        } else if (hot) {
+                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                        }
                         { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
-                        DrawTextC(g, Tr(srw.label), C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
+                        std::wstring text = Tr(srw.label);
+                        if (flushed) text += L"  \u2713 Cleared";
+                        DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
                         continue;
                     }
                     int lw = imax(120, cxl - (ST_TABW + 14));
@@ -15672,9 +15695,17 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     bool hot = g_setHot == i;
                     if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry - 4, W - ST_TABW - 4, ST_ROWH - 2);
                     if (sr.type == 1) {                    // a plain button row: the whole row is the control
-                        if (hot) FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                        bool flushed = (g_setTab == 2 && i >= 6 && i <= 8 && g_cacheFlushedRow == i && GetTickCount64() - g_cacheFlushedAt < 3000);
+                        if (flushed) {
+                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                            FillRectC(g, C_ACCENT, ST_TABW + 10, ry + 4, 4, 24);
+                        } else if (hot) {
+                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                        }
                         { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
-                        DrawTextC(g, Tr(sr.label), C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
+                        std::wstring text = Tr(sr.label);
+                        if (flushed) text += L"  \u2713 Cleared";
+                        DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
                         continue;
                     }
                     int cxl = (sr.type == 0) ? W - 70 : W - 170;          // the control's left edge: a long label stops before it
@@ -22640,30 +22671,91 @@ static bool IconCacheName(const std::wstring& lower, int kind = 3) {   // is thi
     return false;
 }
 static int IconCacheFlushKind(int kind) {                       // 4.36.0: 1 icons only, 2 thumbnails only, 3 both
-    g_iconCache.clear();                                        // the handles stay alive for whoever holds one (the bar, the
-    g_extIconCache.clear();                                     // launchpad): dropping the map is enough to re-ask the shell
+    if (kind & 1) {
+        g_iconCache.clear();
+        g_extIconCache.clear();
+        g_lpLinkIcons.clear();
+        g_apps.clear();
+        g_places.clear();
+        g_jumps.clear();
+        BuildMenuEntries();
+        BuildIdleRows();
+        BuildStartIndex();
+        for (auto& r : g_results) r.icon = nullptr;
+        for (auto& b : g_btns) b.icon = nullptr;
+        EnumDesktop(g_desktop);
+        if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+        if (g_taskbar) InvalidateRect(g_taskbar, nullptr, FALSE);
+        if (g_lpWnd) { LpBuild(); LpView(); InvalidateRect(g_lpWnd, nullptr, FALSE); }
+    }
+    if (kind & 2) {
+        if (g_prev.hbm) { DeleteObject(g_prev.hbm); g_prev.hbm = nullptr; }
+        QlFreeIcons(g_prev.icons);
+        g_prev.title.clear(); g_prev.info.clear(); g_prev.text.clear(); g_prev.path.clear(); g_prev.ready = false;
+        if (g_ql.hbm) { DeleteObject(g_ql.hbm); g_ql.hbm = nullptr; }
+        QlFreeIcons(g_ql.icons);
+        g_ql.title.clear(); g_ql.info.clear(); g_ql.lines.clear(); g_ql.ready = false;
+        if (g_mediaThumb) { delete g_mediaThumb; g_mediaThumb = nullptr; }
+        g_thumbCells.clear();
+        HideThumb();
+        if (g_thumbWnd) InvalidateRect(g_thumbWnd, nullptr, FALSE);
+    }
+    if (g_menuWnd) InvalidateRect(g_menuWnd, nullptr, FALSE);
+
     int gone = 0;
     PWSTR base = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_LocalAppData, 0, nullptr, &base)) && base) {
-        std::wstring dir = std::wstring(base) + L"\\Microsoft\\Windows\\Explorer";
+        std::wstring localApp = base;
         CoTaskMemFree(base);
+
+        if (kind & 1) {
+            std::wstring leg = localApp + L"\\IconCache.db";
+            DWORD attr = GetFileAttributesW(leg.c_str());
+            if (attr != INVALID_FILE_ATTRIBUTES) {
+                SetFileAttributesW(leg.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (DeleteFileW(leg.c_str())) ++gone;
+                else MoveFileExW(leg.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
+            }
+        }
+
+        std::wstring dir = localApp + L"\\Microsoft\\Windows\\Explorer";
         WIN32_FIND_DATAW fd;
         HANDLE f = FindFirstFileW((dir + L"\\*").c_str(), &fd);
         if (f != INVALID_HANDLE_VALUE) {
             do {
                 if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                if (!IconCacheName(Lower(fd.cFileName), kind)) continue;
-                if (DeleteFileW((dir + L"\\" + fd.cFileName).c_str())) ++gone;
+                std::wstring fn = Lower(fd.cFileName);
+                if (!IconCacheName(fn, kind)) {
+                    if ((kind & 1) && fn.compare(0, 9, L"iconcache") == 0 && fn.size() > 9 && fn.find(L".del") != std::wstring::npos) {
+                        std::wstring p = dir + L"\\" + fd.cFileName;
+                        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+                        DeleteFileW(p.c_str());
+                    } else if ((kind & 2) && fn.compare(0, 10, L"thumbcache") == 0 && fn.size() > 10 && fn.find(L".del") != std::wstring::npos) {
+                        std::wstring p = dir + L"\\" + fd.cFileName;
+                        SetFileAttributesW(p.c_str(), FILE_ATTRIBUTE_NORMAL);
+                        DeleteFileW(p.c_str());
+                    }
+                    continue;
+                }
+                std::wstring fullPath = dir + L"\\" + fd.cFileName;
+                SetFileAttributesW(fullPath.c_str(), FILE_ATTRIBUTE_NORMAL);
+                if (DeleteFileW(fullPath.c_str())) ++gone;
+                else MoveFileExW(fullPath.c_str(), nullptr, MOVEFILE_DELAY_UNTIL_REBOOT);
             } while (FindNextFileW(f, &fd));
             FindClose(f);
         }
     }
     SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);   // what makes the shell rebuild its own cache
-    EnumDesktop(g_desktop);                                     // and our own list, icon by icon
-    if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
-    std::wstring note = gone ? (std::to_wstring(gone) + L" cache file" + (gone == 1 ? L"" : L"s") + L" removed, the rest were in use")
-                             : std::wstring(L"every cache file was in use; the icons were re-read anyway");
-    NotifAdd(L"StarDesktop", kind == 1 ? L"Icon cache" : (kind == 2 ? L"Thumbnail cache" : L"Icon cache"), note, nullptr, NIIF_INFO, nullptr);
+
+    std::wstring notifTitle = (kind == 1 ? L"Icon cache" : (kind == 2 ? L"Thumbnail cache" : L"Icon & thumbnail caches"));
+    std::wstring note;
+    if (gone > 0) {
+        note = std::to_wstring(gone) + L" cache file" + (gone == 1 ? L"" : L"s") + L" removed; " +
+               (kind == 1 ? L"icons refreshed from disk" : (kind == 2 ? L"thumbnails and previews refreshed" : L"all caches refreshed"));
+    } else {
+        note = (kind == 2 ? L"Thumbnail and preview caches refreshed" : (kind == 1 ? L"Icon caches re-read from disk" : L"All caches re-read and refreshed"));
+    }
+    NotifAdd(L"StarDesktop", notifTitle, note, nullptr, NIIF_INFO, nullptr);
     return gone;
 }
 static int IconCacheFlush() { return IconCacheFlushKind(3); }     // 4.35.0: Ctrl+Alt+I clears both
