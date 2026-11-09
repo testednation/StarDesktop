@@ -653,37 +653,64 @@ static bool ExtIconIsGeneric(const std::wstring& pure) {
     return ExtSysIcon(pure) == g_blankSysIcon;
 }
 
+static std::wstring ResolveLink(const std::wstring& lnk);
+
 static HICON IconForPath(const std::wstring& path, bool large = false) {
+    if (path.empty()) return LoadIconW(nullptr, IDI_APPLICATION);
     std::wstring key = (large ? L"L|" : L"S|") + Lower(path);
     auto it = g_iconCache.find(key);
     if (it != g_iconCache.end() && it->second) return it->second;
     SHFILEINFOW sfi = {};
     HICON ic = nullptr;
-    if (path.compare(0, 6, L"shell:") == 0) {             // shell: locations (Downloads, This PC ...)
+
+    if (path.compare(0, 6, L"shell:") == 0 || path.compare(0, 12, L"ms-settings:") == 0 || path.find(L"://") != std::wstring::npos) {
         PIDLIST_ABSOLUTE pidl = nullptr;
         if (SUCCEEDED(SHParseDisplayName(path.c_str(), nullptr, &pidl, 0, nullptr)) && pidl) {
             if (SafeGetFileInfo((LPCWSTR)pidl, 0, &sfi, sizeof(sfi), SHGFI_PIDL | SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
             ILFree(pidl);
         }
+        if (!ic && path.compare(0, 12, L"ms-settings:") == 0) {
+            wchar_t sp[MAX_PATH] = {};
+            if (GetSystemDirectoryW(sp, MAX_PATH)) {
+                std::wstring ss = std::wstring(sp) + L"\\SystemSettingsAdminFlows.exe";
+                ExtractIconExW(ss.c_str(), 0, large ? &ic : nullptr, large ? nullptr : &ic, 1);
+                if (!ic) {
+                    ss = std::wstring(sp) + L"\\control.exe";
+                    ExtractIconExW(ss.c_str(), 0, large ? &ic : nullptr, large ? nullptr : &ic, 1);
+                }
+            }
+        }
         if (!ic) {
             if (SafeGetFileInfo(L"folder", FILE_ATTRIBUTE_DIRECTORY, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_USEFILEATTRIBUTES | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
         }
         if (ic) g_iconCache[key] = ic;
-    } else {
-        const wchar_t* pExt = PathFindExtensionW(path.c_str());
-        std::wstring pure = (pExt && *pExt == L'.') ? Lower(pExt + 1) : Lower(pExt ? pExt : L"");
-        DWORD attr = GetFileAttributesW(path.c_str());
-        if (!IconNeedsRealPath(pure, attr) && !ExtIconIsGeneric(pure)) {      // 4.41.0: a white-page extension answer is no answer
-            ic = ExtIconFor(pure, large);
-            if (ic) return ic;
-        }
-        if (SafeGetFileInfo(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
-        if (!ic && (pure == L"exe" || pure == L"dll" || pure == L"ico" || pure == L"lnk")) {
-            ExtractIconExW(path.c_str(), 0, large ? &ic : nullptr, large ? nullptr : &ic, 1);
-        }
-        if (!ic && !pure.empty()) ic = ExtIconFor(pure, large);              // better the page than nothing (stale search hits, gone files)
-        if (ic) g_iconCache[key] = ic;
+        return ic ? ic : LoadIconW(nullptr, IDI_APPLICATION);
     }
+
+    std::wstring realPath = path;
+    wchar_t resolved[MAX_PATH] = {};
+    if (GetFileAttributesW(realPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (SearchPathW(nullptr, realPath.c_str(), nullptr, MAX_PATH, resolved, nullptr)) realPath = resolved;
+    }
+
+    const wchar_t* pExt = PathFindExtensionW(realPath.c_str());
+    std::wstring pure = (pExt && *pExt == L'.') ? Lower(pExt + 1) : Lower(pExt ? pExt : L"");
+    DWORD attr = GetFileAttributesW(realPath.c_str());
+    if (!IconNeedsRealPath(pure, attr) && !ExtIconIsGeneric(pure)) {      // 4.41.0: a white-page extension answer is no answer
+        ic = ExtIconFor(pure, large);
+        if (ic) return ic;
+    }
+    if (SafeGetFileInfo(realPath.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | (large ? SHGFI_LARGEICON : SHGFI_SMALLICON))) ic = sfi.hIcon;
+    if (!ic && pure == L"lnk") {
+        std::wstring target = ResolveLink(realPath);
+        if (!target.empty() && target != realPath) ic = IconForPath(target, large);
+    }
+    if (!ic && (pure == L"exe" || pure == L"dll" || pure == L"ico" || pure == L"lnk")) {
+        ExtractIconExW(realPath.c_str(), 0, large ? &ic : nullptr, large ? nullptr : &ic, 1);
+    }
+    if (!ic && !pure.empty()) ic = ExtIconFor(pure, large);              // better the page than nothing (stale search hits, gone files)
+    if (!ic) ic = LoadIconW(nullptr, IDI_APPLICATION);
+    if (ic) g_iconCache[key] = ic;
     return ic;
 }
 
@@ -2216,6 +2243,33 @@ static const PowerItem g_power[4] = { { L"Lock", 0 }, { L"Sign out", 1 }, { L"Re
 // ---- search results
 enum { RK_APP = 0, RK_FILE, RK_FOLDER, RK_CMD, RK_WEB, RK_CALC, RK_INFO, RK_CLIP, RK_KILL, RK_WIN, RK_NOTE, RK_COLOR, RK_ACT, RK_EVDL };
 struct Result { int kind; std::wstring name, path, args, detail; HICON icon; };
+
+static HICON KindIcon(int kind, bool large = true) {
+    switch (kind) {
+    case RK_APP: return IconForPath(L"explorer.exe", large);
+    case RK_FOLDER: return IconForPath(L"shell:Desktop", large);
+    case RK_FILE: return IconForPath(L"notepad.exe", large);
+    case RK_CMD: return IconForPath(L"cmd.exe", large);
+    case RK_WEB: {
+        HICON ic = nullptr;
+        ExtractIconExW(L"shell32.dll", 14, large ? &ic : nullptr, large ? nullptr : &ic, 1);
+        if (!ic) ic = IconForPath(L"https://www.google.com", large);
+        return ic ? ic : LoadIconW(nullptr, IDI_APPLICATION);
+    }
+    case RK_CALC: return IconForPath(L"calc.exe", large);
+    case RK_CLIP: {
+        HICON ic = nullptr;
+        ExtractIconExW(L"shell32.dll", 260, large ? &ic : nullptr, large ? nullptr : &ic, 1);
+        if (!ic) ic = LoadIconW(nullptr, IDI_INFORMATION);
+        return ic;
+    }
+    case RK_KILL: return LoadIconW(nullptr, IDI_SHIELD);
+    case RK_WIN: return LoadIconW(nullptr, IDI_WINLOGO);
+    case RK_NOTE: return IconForPath(L"notepad.exe", large);
+    case RK_INFO: return LoadIconW(nullptr, IDI_INFORMATION);
+    default: return LoadIconW(nullptr, IDI_APPLICATION);
+    }
+}
 static std::vector<Result> g_results;
 static std::wstring g_query, g_status;
 static int g_resSel = 0, g_resTop = 0;
@@ -3395,7 +3449,7 @@ static void StartPreview() {
     if (g_menuWnd) KillTimer(g_menuWnd, 12);
     if (!PreviewOn() || g_resSel < 0 || g_resSel >= (int)g_results.size()) return;
     const Result r = g_results[g_resSel];
-    bool real = ResultIsPinnable(r) && r.path.compare(0, 6, L"shell:") != 0 && r.path.compare(0, 12, L"ms-settings:") != 0;
+    bool real = (ResultIsPinnable(r) || r.kind == RK_APP || r.kind == RK_FILE || r.kind == RK_FOLDER) && !r.path.empty();
     if (!real) {
         FreePreview();
         g_prev.gen = g_prevGen; g_prev.ready = true; g_prev.title = r.name; g_prev.path = r.path;
@@ -3434,7 +3488,9 @@ static Bitmap* WrapHBitmap(HBITMAP hb) {
     if (GetObjectW(hb, sizeof(ds), &ds) == sizeof(ds) && ds.dsBm.bmBitsPixel == 32 && ds.dsBm.bmBits) {
         int stride = ds.dsBm.bmWidthBytes; BYTE* bits = (BYTE*)ds.dsBm.bmBits;
         if (ds.dsBmih.biHeight > 0) { bits += (size_t)(ds.dsBm.bmHeight - 1) * stride; stride = -stride; }   // bottom-up DIB
-        return new Bitmap(ds.dsBm.bmWidth, ds.dsBm.bmHeight, stride, PixelFormat32bppPARGB, bits);
+        Bitmap* bm = new Bitmap(ds.dsBm.bmWidth, ds.dsBm.bmHeight, stride, PixelFormat32bppPARGB, bits);
+        if (bm && bm->GetLastStatus() == Ok) return bm;
+        delete bm;
     }
     return Bitmap::FromHBITMAP(hb, nullptr);
 }
@@ -4643,9 +4699,10 @@ static std::wstring g_qLowerCur; static std::vector<std::wstring> g_toksCur;
 static void FillResultIcons(size_t from = 0) {
     for (size_t i = from; i < g_results.size(); ++i) {
         Result& r = g_results[i];
-        if (!r.icon && (r.kind == RK_APP || r.kind == RK_FILE || r.kind == RK_FOLDER) &&
-            r.path.compare(0, 6, L"shell:") != 0 && r.path.compare(0, 12, L"ms-settings:") != 0)
-            r.icon = IconForPath(r.path, true);
+        if (!r.icon) {
+            if (!r.path.empty()) r.icon = IconForPath(r.path, true);
+            if (!r.icon && r.kind != RK_COLOR) r.icon = KindIcon(r.kind, true);
+        }
     }
 }
 
@@ -4711,7 +4768,7 @@ static void UpdateResults() {
     EnterCriticalSection(&g_startCs);
     for (auto& s : g_startIdx) {
         int sq = MatchQuality(Lower(s.name), ql, toks);
-        if (sq < 4) { Scored sc = {}; sc.q = sq; sc.len = s.name.size(); sc.r.kind = RK_APP; sc.r.name = s.name; sc.r.path = s.path; sc.r.detail = L"Start menu"; apps.push_back(sc); }
+        if (sq < 4) { Scored sc = {}; sc.q = sq; sc.len = s.name.size(); sc.r.kind = RK_APP; sc.r.name = s.name; sc.r.path = s.path; sc.r.detail = L"Start menu"; sc.r.icon = IconForPath(s.path, true); apps.push_back(sc); }
     }
     LeaveCriticalSection(&g_startCs);
     std::stable_sort(apps.begin(), apps.end(), [](const Scored& a, const Scored& b) { return a.q != b.q ? a.q < b.q : a.len < b.len; });
@@ -22953,8 +23010,6 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 // ------------------------------------------------------------------ start menu window
 static void DrawEntryRow(Graphics& g, const Entry& e, RECT r, bool hot) {
-    if (hot) FillRectC(g, C_HOVER, r.left, r.top, r.right - r.left, r.bottom - r.top);
-    if (!e.icon) FillRectC(g, C_ACCENT, r.left + 10, r.top + (MenuRowH() - 18) / 2, 18, 18);
     DrawTextC(g, e.label, C_TEXT, RectF((REAL)r.left + 44, (REAL)r.top, (REAL)(r.right - r.left) - 50, (REAL)MenuRowH()), 10.5f);
 }
 
@@ -23053,9 +23108,14 @@ static void PaintPreviewIcon(HDC dc) {      // GDI pass: icon for items that hav
         return;
     }
     if (!g_prev.ready || g_prev.hbm || !g_prev.text.empty()) return;
-    if (g_resSel < 0 || g_resSel >= (int)g_results.size() || !g_results[g_resSel].icon) return;
+    if (g_resSel < 0 || g_resSel >= (int)g_results.size()) return;
+    HICON ic = g_results[g_resSel].icon;
+    if (!ic && !g_results[g_resSel].path.empty()) ic = IconForPath(g_results[g_resSel].path, true);
+    if (!ic) ic = KindIcon(g_results[g_resSel].kind);
+    if (!ic) return;
     RECT mr = PrevMediaRect(PreviewRect());
-    DrawIconEx(dc, mr.left + (mr.right - mr.left - 32) / 2, mr.top + (mr.bottom - mr.top - 32) / 2, g_results[g_resSel].icon, 32, 32, 0, nullptr, DI_NORMAL);
+    int isz = 48;
+    DrawIconEx(dc, mr.left + (mr.right - mr.left - isz) / 2, mr.top + (mr.bottom - mr.top - isz) / 2, ic, isz, isz, 0, nullptr, DI_NORMAL);
 }
 
 static void PaintPreviewText(Graphics& g) {
@@ -23082,10 +23142,6 @@ static void PaintPreviewText(Graphics& g) {
     } else if (!g_prev.text.empty()) {
         RectF t(mrf.X + 8, mrf.Y + 6, mrf.Width - 16, mrf.Height - 12);
         DrawTextC(g, g_prev.text, C_TEXT, t, 8.f, false, StringAlignmentNear, true, L"Consolas");
-    } else if (!g_prev.hbm && !rs.icon) {
-        REAL cx = mrf.X + (mrf.Width - 44) / 2, cy = mrf.Y + (mrf.Height - 44) / 2;
-        FillRectC(g, C_ACCENT, (int)cx, (int)cy, 44, 44);
-        DrawTextC(g, KindGlyph(rs.kind), RGB(0, 0, 0), RectF(cx, cy, 44, 44), 16.f, true, StringAlignmentCenter);
     }
     REAL ix = (REAL)pr.left + 12, iw = (REAL)(pr.right - pr.left) - 24, iy = (REAL)(pr.bottom - PREV_INFO_H);
     DrawTextC(g, g_prev.title, C_TEXT, RectF(ix, iy, iw, 22), 10.5f, true);
@@ -23263,19 +23319,32 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     int vis = Win7VisIdle();
                     for (int v = 0; v < vis; ++v) {
                         int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
-                        if (g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                        if (g_idleRows[vr].kind == IR_APP) {
+                            int ai = g_idleRows[vr].appIdx;
+                            if (!g_apps[ai].icon && !g_apps[ai].path.empty()) g_apps[ai].icon = IconForPath(g_apps[ai].path, true);
+                            if (!g_apps[ai].icon) g_apps[ai].icon = KindIcon(RK_APP);
                             RECT q = Win7IdleRect(v);
-                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[g_idleRows[vr].appIdx].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[ai].icon, 24, 24, 0, nullptr, DI_NORMAL);
                         }
                     }
                 } else {
-                    for (int i = 0; i < Win7ProgVis(); ++i) if (g_apps[i].icon) { RECT q = Win7ProgRect(i); DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[i].icon, 24, 24, 0, nullptr, DI_NORMAL); }
-                    if (nApp == 0) { RECT q = Win7AllProgRect(); RECT sq = { q.left + 8, q.top + (MenuRowH() - 18) / 2, q.left + 26, q.top + (MenuRowH() + 18) / 2 }; HBRUSH fb = CreateSolidBrush(C_ACCENT); FillRect(mem, &sq, fb); DeleteObject(fb); }
+                    for (int i = 0; i < Win7ProgVis(); ++i) {
+                        if (!g_apps[i].icon && !g_apps[i].path.empty()) g_apps[i].icon = IconForPath(g_apps[i].path, true);
+                        if (!g_apps[i].icon) g_apps[i].icon = KindIcon(RK_APP);
+                        RECT q = Win7ProgRect(i);
+                        DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                    }
+                    if (nApp == 0) {
+                        RECT q = Win7AllProgRect();
+                        HICON fld = IconForPath(L"shell:Desktop", true);
+                        DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, fld ? fld : KindIcon(RK_FOLDER), 24, 24, 0, nullptr, DI_NORMAL);
+                    }
                 }
                 for (int i = 0; i < nJump; ++i) {
                     RECT q = Win7JumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + Win7BodyH()) continue;
-                    if (g_jumps[i].icon) DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
-                    else { RECT sq = { q.left + 10, q.top + (MenuRowH() - 18) / 2, q.left + 28, q.top + (MenuRowH() + 18) / 2 }; HBRUSH fb = CreateSolidBrush(C_ACCENT); FillRect(mem, &sq, fb); DeleteObject(fb); }
+                    if (!g_jumps[i].icon && !g_jumps[i].target.empty()) g_jumps[i].icon = IconForPath(g_jumps[i].target, true);
+                    if (!g_jumps[i].icon) g_jumps[i].icon = KindIcon(RK_FOLDER);
+                    DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
                 }
                 { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? C_TEXT : C_MUTED, C_BG); }
                 { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, 7001 == g_hotMenu ? C_ACCENT : C_ACCENT, 2); }   // the Win7 layout is active: the glyph shows two columns
@@ -23382,24 +23451,37 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     int vis = XpVisIdle();
                     for (int v = 0; v < vis; ++v) {
                         int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
-                        if (g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                        if (g_idleRows[vr].kind == IR_APP) {
+                            int ai = g_idleRows[vr].appIdx;
+                            if (!g_apps[ai].icon && !g_apps[ai].path.empty()) g_apps[ai].icon = IconForPath(g_apps[ai].path, true);
+                            if (!g_apps[ai].icon) g_apps[ai].icon = KindIcon(RK_APP);
                             RECT q = XpIdleRect(v);
-                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[g_idleRows[vr].appIdx].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[ai].icon, 24, 24, 0, nullptr, DI_NORMAL);
                         }
                     }
                 } else {
-                    for (int i = 0; i < XpPinnedVis(); ++i) if (g_apps[i].icon) { RECT q = XpProgRect(i); DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[i].icon, 24, 24, 0, nullptr, DI_NORMAL); }
+                    for (int i = 0; i < XpPinnedVis(); ++i) {
+                        if (!g_apps[i].icon && !g_apps[i].path.empty()) g_apps[i].icon = IconForPath(g_apps[i].path, true);
+                        if (!g_apps[i].icon) g_apps[i].icon = KindIcon(RK_APP);
+                        RECT q = XpProgRect(i);
+                        DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                    }
                     for (int i = 0; i < imin(XpRecentCount(), 5); ++i) {
                         int vr = g_idleRecFirst + i;
-                        if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                        if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) {
+                            int ai = g_idleRows[vr].appIdx;
+                            if (!g_apps[ai].icon && !g_apps[ai].path.empty()) g_apps[ai].icon = IconForPath(g_apps[ai].path, true);
+                            if (!g_apps[ai].icon) g_apps[ai].icon = KindIcon(RK_APP);
                             RECT q = XpRecentRect(i);
-                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[g_idleRows[vr].appIdx].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                            DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[ai].icon, 24, 24, 0, nullptr, DI_NORMAL);
                         }
                     }
                 }
                 for (int i = 0; i < nJump; ++i) {
                     RECT q = XpJumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + XpBodyH()) continue;
-                    if (g_jumps[i].icon) DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                    if (!g_jumps[i].icon && !g_jumps[i].target.empty()) g_jumps[i].icon = IconForPath(g_jumps[i].target, true);
+                    if (!g_jumps[i].icon) g_jumps[i].icon = KindIcon(RK_FOLDER);
+                    DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
                 }
                 { RECT u = XpUserRect(); DrawUserGlyph(mem, u, RGB(0xC9, 0xDA, 0xF2), RGB(0xEA, 0xF1, 0xFB), XP_HDR_BOT); }
                 { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? XP_HDR_BOT : RGB(0x40, 0x50, 0x70), XP_L_BOT); }
@@ -23496,7 +23578,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int nApp = imin(18, (int)g_apps.size());
                 for (int i = 0; i < nApp; ++i) {
                     HICON ic = g_apps[i].icon;
-                    if (!ic) ic = IconForPath(g_apps[i].path, true);
+                    if (!ic && !g_apps[i].path.empty()) ic = g_apps[i].icon = IconForPath(g_apps[i].path, true);
+                    if (!ic) ic = KindIcon(RK_APP);
                     if (ic) {
                         RECT q = Win11PinRect(i);
                         int ix = q.left + (q.right - q.left - 32) / 2, iy = q.top + 6;
@@ -23506,7 +23589,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int nRec = imin(6, (int)g_jumps.size());
                 for (int i = 0; i < nRec; ++i) {
                     HICON ic = g_jumps[i].icon;
-                    if (!ic) ic = IconForPath(g_jumps[i].target, true);
+                    if (!ic && !g_jumps[i].target.empty()) ic = g_jumps[i].icon = IconForPath(g_jumps[i].target, true);
+                    if (!ic) ic = KindIcon(RK_FOLDER);
                     if (ic) {
                         RECT q = Win11RecRect(i);
                         DrawIconEx(mem, q.left + 8, q.top + (WIN11_ROW - 24) / 2, ic, 24, 24, 0, nullptr, DI_NORMAL);
@@ -23588,14 +23672,19 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int vis = VistaVisIdle();
                 for (int v = 0; v < vis; ++v) {
                     int vr = VistaFrom() + v; if (vr < 0 || vr >= (int)g_idleRows.size()) break;
-                    if (g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                    if (g_idleRows[vr].kind == IR_APP) {
+                        int ai = g_idleRows[vr].appIdx;
+                        if (!g_apps[ai].icon && !g_apps[ai].path.empty()) g_apps[ai].icon = IconForPath(g_apps[ai].path, true);
+                        if (!g_apps[ai].icon) g_apps[ai].icon = KindIcon(RK_APP);
                         RECT q = VistaIdleRect(v);
-                        DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[g_idleRows[vr].appIdx].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                        DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_apps[ai].icon, 24, 24, 0, nullptr, DI_NORMAL);
                     }
                 }
                 for (int i = 0; i < nJump; ++i) {
                     RECT q = VistaJumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + VistaBodyH()) continue;
-                    if (g_jumps[i].icon) DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                    if (!g_jumps[i].icon && !g_jumps[i].target.empty()) g_jumps[i].icon = IconForPath(g_jumps[i].target, true);
+                    if (!g_jumps[i].icon) g_jumps[i].icon = KindIcon(RK_FOLDER);
+                    DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
                 }
                 { RECT u = VistaUserRect(); DrawUserGlyph(mem, u, V_MUT, V_HOT, V_EDGE); }
                 { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? V_TXT : V_MUT, V_FOOT); }
@@ -23664,6 +23753,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 for (int i = 0; i < n; ++i) {
                     RECT tr = MetroTileRect(i);
                     if (tr.bottom <= MetroTilesY() - 4 || tr.top >= MenuHeight() - MenuFootH()) continue;
+                    if (!g_apps[i].icon && !g_apps[i].path.empty()) g_apps[i].icon = IconForPath(g_apps[i].path, true);
+                    if (!g_apps[i].icon) g_apps[i].icon = KindIcon(RK_APP);
                     if (g_apps[i].icon) {
                         int ic = imin(MetroTileSize() - 40, 80);
                         DrawIconEx(mem, tr.left + (tr.right - tr.left - ic) / 2, tr.top + (tr.bottom - tr.top - ic) / 2 - 8, g_apps[i].icon, ic, ic, 0, nullptr, DI_NORMAL);
@@ -23727,9 +23818,9 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     RECT q = ResultRect(s); int idx = g_resTop + s;
                     if (idx == g_resSel) { FillRectC(g, C_HOVER, q.left, q.top, q.right - q.left, q.bottom - q.top); FillRectC(g, C_ACCENT, q.left, q.top + 5, 3, MenuRowH() - 10); }
                     if (g_results[idx].kind == RK_EVDL && g_dlState == DL_RUN) EvDrawBar(g, q);
-                    if (!g_results[idx].icon) {
-                        if (g_results[idx].kind == RK_COLOR) { FillRectC(g, C_BORDER, q.left + 11, q.top + (MenuRowH() - MenuIconPx()) / 2 - 1, MenuIconPx() + 2, MenuIconPx() + 2); FillRectC(g, ResColor(g_results[idx]), q.left + 12, q.top + (MenuRowH() - MenuIconPx()) / 2, MenuIconPx(), MenuIconPx()); }
-                        else FillRectC(g, C_ACCENT, q.left + 12, q.top + (MenuRowH() - MenuIconPx()) / 2, MenuIconPx(), MenuIconPx());
+                    if (g_results[idx].kind == RK_COLOR) {
+                        FillRectC(g, C_BORDER, q.left + 11, q.top + (MenuRowH() - MenuIconPx()) / 2 - 1, MenuIconPx() + 2, MenuIconPx() + 2);
+                        FillRectC(g, ResColor(g_results[idx]), q.left + 12, q.top + (MenuRowH() - MenuIconPx()) / 2, MenuIconPx(), MenuIconPx());
                     }
                 }
             } else {
@@ -23750,19 +23841,30 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (PreviewOn()) PaintPreviewIcon(mem);
         if (showRes) {
             for (int s = 0; s < vis; ++s) {
-                RECT q = ResultRect(s); const Result& rs = g_results[g_resTop + s];
+                RECT q = ResultRect(s); Result& rs = g_results[g_resTop + s];
+                if (rs.kind == RK_COLOR) continue;
+                if (!rs.icon && !rs.path.empty()) rs.icon = IconForPath(rs.path, true);
+                if (!rs.icon) rs.icon = KindIcon(rs.kind);
                 if (rs.icon) DrawIconEx(mem, q.left + 12, q.top + (MenuRowH() - MenuIconPx()) / 2, rs.icon, MenuIconPx(), MenuIconPx(), 0, nullptr, DI_NORMAL);
             }
         } else {
             int vis = imin(VisRows(), fit);
             for (int v = 0; v < vis; ++v) {
                 int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
-                if (g_idleRows[vr].kind == IR_APP && g_apps[g_idleRows[vr].appIdx].icon) {
+                if (g_idleRows[vr].kind == IR_APP) {
+                    int ai = g_idleRows[vr].appIdx;
+                    if (!g_apps[ai].icon && !g_apps[ai].path.empty()) g_apps[ai].icon = IconForPath(g_apps[ai].path, true);
+                    if (!g_apps[ai].icon) g_apps[ai].icon = KindIcon(RK_APP);
                     RECT q = IdleRowRect(v);
-                    DrawIconEx(mem, q.left + 10, q.top + (MenuRowH() - MenuIconPx()) / 2, g_apps[g_idleRows[vr].appIdx].icon, MenuIconPx(), MenuIconPx(), 0, nullptr, DI_NORMAL);
+                    DrawIconEx(mem, q.left + 10, q.top + (MenuRowH() - MenuIconPx()) / 2, g_apps[ai].icon, MenuIconPx(), MenuIconPx(), 0, nullptr, DI_NORMAL);
                 }
             }
-            for (int i = 0; i < imin((int)g_places.size(), fit); ++i) if (g_places[i].icon) { RECT q = PlaceRect(i); DrawIconEx(mem, q.left + 10, q.top + (MenuRowH() - MenuIconPx()) / 2, g_places[i].icon, MenuIconPx(), MenuIconPx(), 0, nullptr, DI_NORMAL); }
+            for (int i = 0; i < imin((int)g_places.size(), fit); ++i) {
+                if (!g_places[i].icon && !g_places[i].path.empty()) g_places[i].icon = IconForPath(g_places[i].path, true);
+                if (!g_places[i].icon) g_places[i].icon = KindIcon(RK_FOLDER);
+                RECT q = PlaceRect(i);
+                DrawIconEx(mem, q.left + 10, q.top + (MenuRowH() - MenuIconPx()) / 2, g_places[i].icon, MenuIconPx(), MenuIconPx(), 0, nullptr, DI_NORMAL);
+            }
             if (!g_launch) {                               // 4.18.0: settings gear + UI (layout) toggle glyphs
                 RECT gg = FootIconRect(0);
                 DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? C_TEXT : C_MUTED, C_BG);
@@ -23788,7 +23890,6 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 for (int s = 0; s < vis; ++s) {
                     RECT q = ResultRect(s); const Result& rs = g_results[g_resTop + s];
                     REAL tw = (REAL)(q.right - q.left) - 60;
-                    if (!rs.icon && rs.kind != RK_COLOR) DrawTextC(g, KindGlyph(rs.kind), RGB(0, 0, 0), RectF((REAL)q.left + 12, (REAL)q.top + (MenuRowH() - MenuIconPx()) / 2, (REAL)MenuIconPx(), (REAL)MenuIconPx()), 10, true, StringAlignmentCenter);
                     bool big = rs.kind == RK_CALC;
                     if (rs.detail.empty()) DrawTextHL(g, rs.name, g_toksCur, RectF((REAL)q.left + (REAL)MenuIconPx() + 24, (REAL)q.top, tw, (REAL)MenuRowH()), 10.5f, false, C_TEXT);
                     else {
