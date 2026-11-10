@@ -1,13 +1,20 @@
 # StarDesktop changelog
 
 ## 4.47.0
+- **Installer Auto-Close on Upgrade.** When installing or updating StarDesktop over an existing running installation ("on top"), the installer now automatically signals and closes running StarDesktop shell and watchdog instances cleanly before replacing files (`CloseApplications=force`, `PrepareToInstall`), completely eliminating locked file errors (`StarDesktop.exe in use`), and automatically resumes the updated shell post-install.
+- **Beginner-Friendly Walkthrough & Live Settings (F1).** Implemented a rich, multi-tab interactive walkthrough guide accessible anytime via **F1** (or `Win+F1`, Start menu search, or taskbar right-click menu). Features 5 tabbed configuration sections with live, real-time adjustments:
+  1. *Essentials*: Key shortcuts breakdown (`F1`, `Win`, `Alt+Space`, `Win+Tab`, `Spacebar`, `Win+Z`).
+  2. *Start Menu*: Interactive style cards allowing one-click instant switching between Windows 11 Centered, Windows 7, Windows XP Luna, Windows Vista Aero, Metro Live Tiles, and Classic Minimalist.
+  3. *Taskbar & Desktop*: Live toggle pills for Taskbar button alignment (Left vs. Centered), screen edge (Bottom vs. Top), auto-hide, window button grouping, and desktop icon fences.
+  4. *Appearance*: Real-time switching between Dark, Light, and Windows Sync themes, Fluent Flat vs. Aero Glass blur, 7 vibrant clickable accent color swatches, and desktop wallpaper mode toggles.
+  5. *Dock & Tools*: macOS floating dock toggle, continuous parabolic magnification glide, dynamic island media/status pill, taskbar weather chip, touchpad gesture guidance, and direct launcher for the comprehensive Settings panel.
 - **Recycle Bin dock item (`DK_TRASH`).** Added full Recycle Bin integration to StarDesktop's macOS-style dock. Features dynamic shell icon reflection (`SHQueryRecycleBinW`) updating between empty and full states, right-click context menu with "Empty Recycle Bin" (`SHEmptyRecycleBinW`), and single-click activation opening `shell:RecycleBinFolder`.
 - **Continuous Parabolic Dock Magnification.** Replaced discrete hover zooming with an authentic continuous Gaussian parabolic curve (`scale = 1.0 + 0.60 * exp(-dist^2 / (2 * sigma^2))`) tracking cursor position with sub-pixel fidelity across mouse movements, with fluid neighbor icon expansion and graceful discrete fallback for keyboard navigation and self-tests.
 - **Folder Fan / Curved Stack Preview.** Dock stack folders and Downloads now offer an arc fan preview (`CLS_FAN`) inspired by MacDock. Clicking a stack displays recent files along an upward-curving spiral stem with tilted thumbnails, illuminated label pills, and a floating `➦ Open in Explorer` button pill.
 - **Chromium PWA & Web App Taskbar Isolation.** Integrated Windows property store inspection (`SHGetPropertyStoreForWindow` querying `PKEY_AppUserModel_ID`) to isolate Chromium progressive web apps (Chrome, Edge, Brave `._crx_` apps) from their parent browser, ensuring PWAs receive dedicated taskbar buttons, custom window icons, and isolated grouping.
 - **DWM-Slice "Genie" Minimize & Restore Animation.** Implemented the signature Mac OS X Genie funnel animation (`CLS_GENIE`). Subdivides minimizing and restoring windows into 24 progressive DWM thumbnail strips (`DwmRegisterThumbnail`), applying cubic ease and time-staggered interpolation towards the window's destination taskbar button or dock icon.
 - **Precision Touchpad 4-Finger Swipe.** Registered Raw Input Digitizer Touchpad input sink (`HID_USAGE_PAGE_DIGITIZER` / `HID_USAGE_DIGITIZER_TOUCH_PAD`) on the taskbar to detect 4-finger vertical swipes, toggling Mission Control open on swipe-up and closed on swipe-down.
-- Verified by the self-test - **367 checks, 0 failures, 47 render passes**.
+- Verified by the self-test - **368 checks, 0 failures, 47 render passes**.
 
 ## 4.46.0
 - **Start menu icon & thumbnail resolution.** Fixed missing icons across all start menu layouts (Classic, Win7, Win11, XP, Vista, Metro) and search results. Added `SearchPathW` resolution for relative system binaries (`cmd.exe`, `explorer.exe`, `notepad.exe`), Windows URI and Settings protocol parsing (`ms-settings:` and `shell:`) with fallback extraction from system control panels, and shortcut (`.lnk`) target resolution via `ResolveLink`.

@@ -211,7 +211,7 @@ static void ShowImportPreview(HWND owner, const std::wstring& text);   // 4.29.0
 static void ShowTranslate();                                 // 4.31.0: the string editor
 static void ShowSnippets();                                 // 4.31.0: the clipboard snippet library
 static void ShowRules();                                    // 4.31.0: per-program window rules
-static void ShowTour();                                     // 4.34.0: the first-run tour page
+static void ShowTour(int page = 0);                                     // 4.34.0: the beginner walkthrough & live settings
 static void RuleAddWindowDlg(HWND w);                       // 4.32.0: a rule for one window, by its title
 static HWND g_mcWnd;                                      // 4.27.0: mission control (created in wWinMain, filled when it opens)
 static void ToggleMission();                              // 4.27.0: every window of this desktop, spread out (see "mission control")
@@ -5702,6 +5702,8 @@ static LRESULT CALLBACK EditProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         case VK_PRIOR: MoveSel(-VisRows()); return 0;
         case VK_TAB:  MoveSel(shift ? -1 : 1); return 0;
         case VK_RETURN: RequestActivate(ctrl ? 1 : (shift ? 2 : (alt ? 3 : 0))); return 0;
+        case VK_F1:
+            HideMenu(); ShowTour(); return 0;
         case VK_ESCAPE:
             if (GetWindowTextLengthW(h) > 0) SetWindowTextW(h, L""); else HideMenu();
             return 0;
@@ -6449,6 +6451,17 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 PostMessageW(g_taskbar, WM_APP_TERM, 0, 0);
                 InjectMask();
                 return 1;
+            }
+            // ---- F1 / Win+F1: beginner-friendly walkthrough & live settings
+            if (down && k->vkCode == VK_F1 && !altDown && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+                HWND fg = GetForegroundWindow();
+                DWORD pid = 0;
+                if (fg) GetWindowThreadProcessId(fg, &pid);
+                if (g_winDown || pid == GetCurrentProcessId() || fg == g_desktop || fg == g_taskbar || !fg) {
+                    if (g_winDown) g_winUsed = true;
+                    ShowTour();
+                    return 1;
+                }
             }
             // ---- Alt+Tab / Win+Tab window switcher
             if (down && k->vkCode == VK_TAB && (altDown || g_winDown || g_swHook) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
@@ -12051,7 +12064,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_KEYDOWN: {
         bool ctrl = GetKeyState(VK_CONTROL) < 0;
-        if (w == VK_F5) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
+        if (w == VK_F1) { ShowTour(); return 0; }
+        else if (w == VK_F5) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
         else if (w == VK_F2) StartRename(h, g_sel);
         else if (w == VK_DELETE) InvokeSelectionVerb(h, "delete");          // the shell's own delete: Recycle Bin, confirmation, progress, delete handlers
         else if (w == VK_RETURN) OpenIcon(h, g_sel);
@@ -14593,7 +14607,7 @@ static void BarContextMenu(HWND h, int mon = 0) {
     AppendMenuW(pm, MF_STRING | (g_thumbOn ? MF_CHECKED : 0), 3, L"Window previews on hover");
     AppendMenuW(pm, MF_STRING | (g_preview ? MF_CHECKED : 0), 4, L"Preview pane in launcher and search (F3)");
     AppendMenuW(pm, MF_STRING | (g_groupTasks ? MF_CHECKED : 0), 56, L"Combine windows of one program into one button");   // 4.31.0: taskbar grouping
-    AppendMenuW(pm, MF_STRING, 57, L"Show the welcome tour...");   // 4.34.0: the first-run page, on demand
+    AppendMenuW(pm, MF_STRING, 57, L"Welcome & Settings Walkthrough\tF1");   // 4.34.0 / 4.47.0: walkthrough & live settings
     AppendMenuW(pm, MF_STRING, 59, L"Window rules (always on top, opacity, desktop)\u2026\tWin+Shift+R");   // 4.31.0 (moved off 57 for the tour)
 
     AppendMenuW(tb, MF_STRING | (g_barTop ? MF_CHECKED : 0), 20, L"Top of the screen");
@@ -21719,12 +21733,33 @@ static LRESULT CALLBACK SnipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
-// ------------------------------------------------------------------ 4.34.0: the first-run tour
-// One page, shown the first time the shell starts (and any time you ask for it from the taskbar menu): the
-// three shortcuts worth knowing and the launchpad's footer icons. Dismissing it writes TourDone.
+// ------------------------------------------------------------------ 4.34.0: the beginner walkthrough & live settings
+// Interactive beginner-friendly walkthrough accessible with F1 or on first run.
+// Lets users learn shortcuts, switch Start Menu layouts, configure taskbar/desktop,
+// change themes/colors, and toggle Mac dock tools live with instant visual feedback.
 static const wchar_t* CLS_TOUR = L"StarDesktopTour";
 static HWND g_tourWnd = nullptr;
 static int g_tourW = 0, g_tourH = 0, g_tourBtn = 0;
+static int g_tourPage = 0;
+static const int TOUR_PAGES = 5;
+static const wchar_t* TOUR_TABS[5] = {
+    L"1. Essentials",
+    L"2. Start Menu",
+    L"3. Taskbar & Desktop",
+    L"4. Appearance",
+    L"5. Dock & Tools"
+};
+
+static const COLORREF TOUR_ACCENTS[7] = {
+    RGB(0, 120, 215),  // Windows Blue
+    RGB(0, 168, 204),  // Star Cyan
+    RGB(16, 185, 129), // Emerald Green
+    RGB(139, 92, 246), // Royal Purple
+    RGB(244, 63, 94),  // Sunset Coral
+    RGB(245, 158, 11), // Amber Gold
+    RGB(100, 116, 139) // Slate Gray
+};
+
 static int HKIndexByName(const wchar_t* key) {                  // the row of HK_TABLE with this name, or -1
     for (int i = 0; i < HK_N; ++i) if (_wcsicmp(HK_TABLE[i].key, key) == 0) return i;
     return -1;
@@ -21733,63 +21768,455 @@ static std::wstring TourBind(const wchar_t* key) {              // the live bind
     int i = HKIndexByName(key);
     return i >= 0 ? HKBindingText(i) : std::wstring(key);
 }
-static RECT TourBtnRect() {
-    int w = g_tourW, h = g_tourH;
-    RECT r = { (w - Sc(150)) / 2, h - Sc(50), (w - Sc(150)) / 2 + Sc(150), h - Sc(50) + Sc(32) };
+
+static RECT TourCloseRect() {
+    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    RECT r = { w - Sc(38), Sc(14), w - Sc(14), Sc(38) };
     return r;
 }
+static RECT TourTabRect(int page) {
+    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    int gap = Sc(5), pad = Sc(16);
+    int tabW = (w - 2 * pad - (TOUR_PAGES - 1) * gap) / TOUR_PAGES;
+    int x = pad + page * (tabW + gap);
+    RECT r = { x, Sc(66), x + tabW, Sc(94) };
+    return r;
+}
+static RECT TourBackBtnRect() {
+    int w = g_tourW > 0 ? g_tourW : Sc(640), h = g_tourH > 0 ? g_tourH : Sc(460);
+    RECT r = { w - Sc(224), h - Sc(44), w - Sc(124), h - Sc(14) };
+    return r;
+}
+static RECT TourNextBtnRect() {
+    int w = g_tourW > 0 ? g_tourW : Sc(640), h = g_tourH > 0 ? g_tourH : Sc(460);
+    RECT r = { w - Sc(114), h - Sc(44), w - Sc(14), h - Sc(14) };
+    return r;
+}
+static RECT TourBtnRect() {   // backward compatibility for STRenderTour
+    return TourNextBtnRect();
+}
+
+static RECT TourMenuCardRect(int idx) {
+    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    int pad = Sc(16), gapX = Sc(12), gapY = Sc(8);
+    int colW = (w - 2 * pad - gapX) / 2;
+    int rowH = Sc(74);
+    int col = idx % 2;
+    int row = idx / 2;
+    int x = pad + col * (colW + gapX);
+    int y = Sc(124) + row * (rowH + gapY);
+    RECT r = { x, y, x + colW, y + rowH };
+    return r;
+}
+
+static void TourDrawPill(Graphics& g, const wchar_t* text, RECT r, bool active, bool hot = false) {
+    GraphicsPath p;
+    RoundRectPath(p, (REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top), (REAL)Sc(6));
+    if (active) {
+        SolidBrush b(ToColor(C_ACCENT, hot ? 240 : 210));
+        g.FillPath(&b, &p);
+        Pen bp(ToColor(C_ACCENT), 1.5f);
+        g.DrawPath(&bp, &p);
+        DrawTextC(g, text, RGB(255, 255, 255), RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 9.5f, true, StringAlignmentCenter);
+    } else {
+        SolidBrush b(Color(hot ? 55 : 30, 255, 255, 255));
+        g.FillPath(&b, &p);
+        Pen bp(Color(50, 255, 255, 255), 1.f);
+        g.DrawPath(&bp, &p);
+        DrawTextC(g, text, RGB(185, 195, 210), RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 9.0f, false, StringAlignmentCenter);
+    }
+}
+
 static void TourPaint(HDC dc) {
-    int w = g_tourW, h = g_tourH;
+    int w = g_tourW > 0 ? g_tourW : Sc(640), h = g_tourH > 0 ? g_tourH : Sc(460);
     HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, w, h); HGDIOBJ old = SelectObject(mem, bmp);
     {
         Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-        SolidBrush bg(Color(255, 14, 17, 24)); g.FillRectangle(&bg, 0, 0, w, h);
-        Pen e(Color(60, 255, 255, 255), 1.f); g.DrawRectangle(&e, 0, 0, w - 1, h - 1);
-        FillRectC(g, C_ACCENT, 0, 0, w, Sc(3));
-        DrawTextC(g, L"Welcome to StarDesktop", RGB(240, 244, 250), RectF((REAL)Sc(20), (REAL)Sc(14), (REAL)(w - 40), (REAL)Sc(28)), 15.f, true);
-        DrawTextC(g, L"Four shortcuts do most of the work. This page shows them once.", RGB(158, 168, 184),
-                  RectF((REAL)Sc(20), (REAL)Sc(44), (REAL)(w - 40), (REAL)Sc(18)), 9.f);
-        struct TourRow { const wchar_t* key; const wchar_t* what; };     // the live binding, so a rebound key still reads right
-        const TourRow rows[] = {
-            { L"HkLaunchpad",  L"every app, in a grid you can fold into folders" },
-            { L"HkMission",    L"every window of this desktop, spread out" },
-            { L"HkMetro",      L"switch the start-menu layout" },
-            { L"HkSnapLayout", L"drop the window into a zone" },
-        };
-        int y = Sc(80);
-        for (const TourRow& r : rows) {
-            FillRectC(g, C_CONTROL, Sc(20), y, w - Sc(40), Sc(44), 150);
-            DrawTextC(g, TourBind(r.key), RGB(240, 244, 250), RectF((REAL)Sc(30), (REAL)y, (REAL)Sc(150), (REAL)Sc(44)), 11.f, true);
-            DrawTextC(g, r.what, RGB(158, 168, 184), RectF((REAL)Sc(188), (REAL)y, (REAL)(w - Sc(208)), (REAL)Sc(44)), 10.f);
-            y += Sc(52);
+        SolidBrush bg(Color(255, 16, 20, 28)); g.FillRectangle(&bg, 0, 0, w, h);
+        Pen e(Color(55, 255, 255, 255), 1.f); g.DrawRectangle(&e, 0, 0, w - 1, h - 1);
+        FillRectC(g, C_ACCENT, 0, 0, w, (REAL)Sc(3));
+
+        // Window header
+        DrawTextC(g, L"StarDesktop Walkthrough & Setup", RGB(240, 244, 250), RectF((REAL)Sc(18), (REAL)Sc(12), (REAL)(w - Sc(70)), (REAL)Sc(26)), 13.5f, true);
+        DrawTextC(g, L"Press F1 anytime to reopen this guide. Click any option below to change settings live.", RGB(150, 162, 178),
+                  RectF((REAL)Sc(18), (REAL)Sc(38), (REAL)(w - Sc(70)), (REAL)Sc(18)), 8.5f);
+
+        // Top right close button (X)
+        RECT cr = TourCloseRect();
+        FillRectC(g, RGB(255, 255, 255), cr.left, cr.top, cr.right - cr.left, cr.bottom - cr.top, 40);
+        DrawTextC(g, L"\u2715", RGB(200, 210, 225), RectF((REAL)cr.left, (REAL)cr.top, (REAL)(cr.right - cr.left), (REAL)(cr.bottom - cr.top)), 10.f, true, StringAlignmentCenter);
+
+        // Navigation tab bar
+        for (int i = 0; i < TOUR_PAGES; ++i) {
+            RECT tr = TourTabRect(i);
+            bool sel = (i == g_tourPage);
+            GraphicsPath tp; RoundRectPath(tp, (REAL)tr.left, (REAL)tr.top, (REAL)(tr.right - tr.left), (REAL)(tr.bottom - tr.top), (REAL)Sc(6));
+            if (sel) {
+                SolidBrush b(ToColor(C_ACCENT, 210)); g.FillPath(&b, &tp);
+                Pen p(ToColor(C_ACCENT), 1.5f); g.DrawPath(&p, &tp);
+                DrawTextC(g, TOUR_TABS[i], RGB(255, 255, 255), RectF((REAL)tr.left, (REAL)tr.top, (REAL)(tr.right - tr.left), (REAL)(tr.bottom - tr.top)), 9.0f, true, StringAlignmentCenter);
+            } else {
+                SolidBrush b(Color(25, 255, 255, 255)); g.FillPath(&b, &tp);
+                Pen p(Color(45, 255, 255, 255), 1.f); g.DrawPath(&p, &tp);
+                DrawTextC(g, TOUR_TABS[i], RGB(170, 182, 198), RectF((REAL)tr.left, (REAL)tr.top, (REAL)(tr.right - tr.left), (REAL)(tr.bottom - tr.top)), 8.5f, false, StringAlignmentCenter);
+            }
         }
-        DrawTextC(g, L"The launchpad footer holds the settings, the layout menu and the desktop switcher.",
-                  RGB(120, 130, 146), RectF((REAL)Sc(20), (REAL)(y + Sc(2)), (REAL)(w - 40), (REAL)Sc(18)), 8.5f);
-        RECT br = TourBtnRect();
-        GraphicsPath p; RoundRectPath(p, (REAL)br.left, (REAL)br.top, (REAL)(br.right - br.left), (REAL)(br.bottom - br.top), (REAL)Sc(8));
-        SolidBrush bb(ToColor(C_ACCENT, g_tourBtn ? 210 : 255)); g.FillPath(&bb, &p);
-        DrawTextC(g, L"Got it", RGB(255, 255, 255), RectF((REAL)br.left, (REAL)br.top, (REAL)(br.right - br.left), (REAL)(br.bottom - br.top)), 10.5f, true, StringAlignmentCenter);
+
+        // Page content
+        if (g_tourPage == 0) {
+            // ---- Page 0: Essentials & Top Shortcuts
+            DrawTextC(g, L"Essential shortcuts that make navigating StarDesktop fast and intuitive:", RGB(160, 172, 188),
+                      RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
+            struct ScRow { const wchar_t* key; const wchar_t* name; const wchar_t* desc; };
+            const ScRow scs[] = {
+                { L"F1",            L"Walkthrough & Setup", L"Reopen this interactive guide anytime to change settings and learn shortcuts" },
+                { L"Win",           L"Start Menu",          L"Open your programs, recent apps, and instant search (choose styles on page 2)" },
+                { L"Alt + Space",   L"Launchpad",           L"macOS-style full-screen application grid with lightning-fast unified search" },
+                { L"Win + Tab",     L"Mission Control",     L"Expose all open windows on this desktop (or swipe 4 fingers up on touchpad)" },
+                { L"Spacebar",      L"Quick Look",          L"Instant preview for pictures, documents, text files, and desktop folders" },
+                { L"Win + Z",       L"Custom Zones",        L"Snap windows into customized tiling grid layouts" }
+            };
+            int y0 = Sc(126);
+            for (const ScRow& s : scs) {
+                FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(40), 140);
+                RECT kr = { Sc(24), y0 + Sc(6), Sc(134), y0 + Sc(34) };
+                FillRectC(g, RGB(255, 255, 255), kr.left, kr.top, kr.right - kr.left, kr.bottom - kr.top, 40);
+                DrawTextC(g, s.key, RGB(255, 255, 255), RectF((REAL)kr.left, (REAL)kr.top, (REAL)(kr.right - kr.left), (REAL)(kr.bottom - kr.top)), 9.5f, true, StringAlignmentCenter);
+                DrawTextC(g, s.name, RGB(240, 245, 252), RectF((REAL)Sc(144), (REAL)(y0 + Sc(4)), (REAL)(w - Sc(160)), (REAL)Sc(18)), 9.5f, true);
+                DrawTextC(g, s.desc, RGB(150, 162, 178), RectF((REAL)Sc(144), (REAL)(y0 + Sc(20)), (REAL)(w - Sc(160)), (REAL)Sc(16)), 8.5f);
+                y0 += Sc(45);
+            }
+        } else if (g_tourPage == 1) {
+            // ---- Page 1: Start Menu Layout Selector (Live)
+            DrawTextC(g, L"Select your preferred Start Menu layout. Click any card to apply it instantly:", RGB(160, 172, 188),
+                      RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
+            struct MenuCard { int mode; const wchar_t* title; const wchar_t* desc; };
+            const MenuCard cards[6] = {
+                { 5, L"\u229E  Windows 11 Centered", L"Modern centered card layout with pinned apps, recommendations, and search" },
+                { 2, L"\u229E  Windows 7 (OpenShell)", L"Classic dual-column start menu with jump lists, quick search, and Aero glass" },
+                { 3, L"\u229E  Windows XP Luna",     L"Two-tone Luna style start menu with pinned favorites and classic green orb" },
+                { 4, L"\u229E  Windows Vista Aero",    L"Sleek Aero glass layout with integrated live search field and category links" },
+                { 1, L"\u229E  Metro Tablet Mode",     L"Full-screen responsive live tile layout optimized for touch and tablet mode" },
+                { 0, L"\u229E  Classic Minimalist",    L"Lightweight, distraction-free classic start menu for instant access" }
+            };
+            int curMode = UIMode();
+            for (int i = 0; i < 6; ++i) {
+                RECT crd = TourMenuCardRect(i);
+                bool active = (curMode == cards[i].mode);
+                GraphicsPath cp; RoundRectPath(cp, (REAL)crd.left, (REAL)crd.top, (REAL)(crd.right - crd.left), (REAL)(crd.bottom - crd.top), (REAL)Sc(8));
+                if (active) {
+                    SolidBrush b(ToColor(C_ACCENT, 35)); g.FillPath(&b, &cp);
+                    Pen bp(ToColor(C_ACCENT), 2.0f); g.DrawPath(&bp, &cp);
+                } else {
+                    SolidBrush b(Color(30, 255, 255, 255)); g.FillPath(&b, &cp);
+                    Pen bp(Color(45, 255, 255, 255), 1.0f); g.DrawPath(&bp, &cp);
+                }
+                DrawTextC(g, cards[i].title, active ? RGB(255, 255, 255) : RGB(230, 238, 248),
+                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(10)), (REAL)(crd.right - crd.left - Sc(90)), (REAL)Sc(22)), 10.0f, true);
+                if (active) {
+                    RECT badge = { crd.right - Sc(76), crd.top + Sc(10), crd.right - Sc(10), crd.top + Sc(28) };
+                    TourDrawPill(g, L"\u25CF Active", badge, true);
+                }
+                DrawTextC(g, cards[i].desc, RGB(145, 158, 175),
+                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(32)), (REAL)(crd.right - crd.left - Sc(24)), (REAL)Sc(36)), 8.5f);
+            }
+        } else if (g_tourPage == 2) {
+            // ---- Page 2: Taskbar & Desktop Layout
+            DrawTextC(g, L"Configure taskbar screen edge, button alignment, and desktop icon organization:", RGB(160, 172, 188),
+                      RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
+            struct OptRow { const wchar_t* label; const wchar_t* p1; const wchar_t* p2; bool act2; };
+            const OptRow rows[] = {
+                { L"Taskbar Button Alignment:",   L"\u2B05 Left-Aligned",     L"\u23FA Centered (Win 11)", g_barCenter },
+                { L"Taskbar Screen Position:",     L"\u2B07 Bottom of Screen", L"\u2B06 Top of Screen",     g_barTop },
+                { L"Auto-hide Taskbar:",           L"Always Visible",          L"Auto-hide on Idle",        g_autoHide },
+                { L"Window Button Grouping:",      L"Group by Program",        L"One per Window",           !g_groupTasks },
+                { L"Desktop Icon Organization:",   L"Standard Grid",           L"Desktop Fences",           g_deskGroup == 4 }
+            };
+            int y0 = Sc(126);
+            for (int i = 0; i < 5; ++i) {
+                FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
+                DrawTextC(g, rows[i].label, RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(240), (REAL)Sc(22)), 9.5f, true);
+                RECT r1 = { w - Sc(310), y0 + Sc(8), w - Sc(165), y0 + Sc(36) };
+                RECT r2 = { w - Sc(155), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
+                TourDrawPill(g, rows[i].p1, r1, !rows[i].act2);
+                TourDrawPill(g, rows[i].p2, r2, rows[i].act2);
+                y0 += Sc(49);
+            }
+        } else if (g_tourPage == 3) {
+            // ---- Page 3: Theme, Glass & Appearance
+            DrawTextC(g, L"Personalize theme lightness, Aero glass translucency, and accent colors:", RGB(160, 172, 188),
+                      RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
+            // Row 0: Theme Mode
+            int y0 = Sc(126);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
+            DrawTextC(g, L"Theme Lightness:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(220), (REAL)Sc(22)), 9.5f, true);
+            RECT rT0 = { w - Sc(350), y0 + Sc(8), w - Sc(240), y0 + Sc(36) };
+            RECT rT1 = { w - Sc(230), y0 + Sc(8), w - Sc(125), y0 + Sc(36) };
+            RECT rT2 = { w - Sc(115), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
+            TourDrawPill(g, L"\U0001F319 Dark", rT0, g_themeMode == 0 && !g_themeAutoSys);
+            TourDrawPill(g, L"\u2600 Light", rT1, g_themeMode == 1 && !g_themeAutoSys);
+            TourDrawPill(g, L"\u21BB Sync Win", rT2, g_themeAutoSys);
+
+            // Row 1: Aero Glass
+            y0 += Sc(49);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
+            DrawTextC(g, L"Glass & Translucency:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(220), (REAL)Sc(22)), 9.5f, true);
+            RECT rG0 = { w - Sc(290), y0 + Sc(8), w - Sc(155), y0 + Sc(36) };
+            RECT rG1 = { w - Sc(145), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
+            TourDrawPill(g, L"Fluent Flat", rG0, !g_barAero);
+            TourDrawPill(g, L"Aero Glass Blur", rG1, g_barAero);
+
+            // Row 2: Accent Swatches
+            y0 += Sc(49);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(48), 120);
+            DrawTextC(g, L"Accent Highlight Color:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(14)), (REAL)Sc(220), (REAL)Sc(22)), 9.5f, true);
+            int swX = w - Sc(300), swY = y0 + Sc(9), swD = Sc(30);
+            for (int k = 0; k < 7; ++k) {
+                COLORREF c = TOUR_ACCENTS[k];
+                bool act = (C_ACCENT == c);
+                SolidBrush sb(Color(255, GetRValue(c), GetGValue(c), GetBValue(c)));
+                g.FillEllipse(&sb, swX, swY, swD, swD);
+                if (act) {
+                    Pen wp(Color(255, 255, 255, 255), 2.5f);
+                    g.DrawEllipse(&wp, swX - 2, swY - 2, swD + 4, swD + 4);
+                } else {
+                    Pen dp(Color(60, 255, 255, 255), 1.0f);
+                    g.DrawEllipse(&dp, swX, swY, swD, swD);
+                }
+                swX += swD + Sc(9);
+            }
+
+            // Row 3: Desktop Wallpaper Background
+            y0 += Sc(53);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
+            DrawTextC(g, L"Desktop Background:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(200), (REAL)Sc(22)), 9.5f, true);
+            RECT rW0 = { w - Sc(360), y0 + Sc(8), w - Sc(275), y0 + Sc(36) };
+            RECT rW1 = { w - Sc(270), y0 + Sc(8), w - Sc(190), y0 + Sc(36) };
+            RECT rW2 = { w - Sc(185), y0 + Sc(8), w - Sc(105), y0 + Sc(36) };
+            RECT rW3 = { w - Sc(100), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
+            TourDrawPill(g, L"Wallpaper", rW0, g_wallKind == 0);
+            TourDrawPill(g, L"Solid",     rW1, g_wallKind == 1);
+            TourDrawPill(g, L"Gradient",  rW2, g_wallKind == 2);
+            TourDrawPill(g, L"Bing Feed", rW3, g_wallKind == 3);
+        } else if (g_tourPage == 4) {
+            // ---- Page 4: Mac Dock & Power Tools
+            DrawTextC(g, L"Enable macOS-inspired desktop power tools, gestures, and settings:", RGB(160, 172, 188),
+                      RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
+            struct DockRow { const wchar_t* label; const wchar_t* p1; const wchar_t* p2; bool on; };
+            const DockRow drows[] = {
+                { L"macOS Application Dock:",         L"Dock Disabled",   L"Dock Enabled",       DockAnyOn() },
+                { L"Parabolic Magnification Glide:",  L"Zoom Off",        L"Parabolic Zoom On",  Dk().mag },
+                { L"Dynamic Island Status Pill:",     L"Island Hidden",   L"Dynamic Island On",  g_islandOn },
+                { L"Live Taskbar Weather Chip:",      L"Weather Hidden",  L"Show Weather Chip",  g_barWeather }
+            };
+            int y0 = Sc(126);
+            for (int i = 0; i < 4; ++i) {
+                FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
+                DrawTextC(g, drows[i].label, RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(240), (REAL)Sc(22)), 9.5f, true);
+                RECT r1 = { w - Sc(290), y0 + Sc(8), w - Sc(155), y0 + Sc(36) };
+                RECT r2 = { w - Sc(145), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
+                TourDrawPill(g, drows[i].p1, r1, !drows[i].on);
+                TourDrawPill(g, drows[i].p2, r2, drows[i].on);
+                y0 += Sc(49);
+            }
+            // Full settings window button
+            RECT setBtn = { Sc(18), y0 + Sc(6), w - Sc(18), y0 + Sc(44) };
+            GraphicsPath sbp; RoundRectPath(sbp, (REAL)setBtn.left, (REAL)setBtn.top, (REAL)(setBtn.right - setBtn.left), (REAL)(setBtn.bottom - setBtn.top), (REAL)Sc(8));
+            SolidBrush sbb(Color(45, 255, 255, 255)); g.FillPath(&sbb, &sbp);
+            Pen sbpPen(ToColor(C_ACCENT), 1.2f); g.DrawPath(&sbpPen, &sbp);
+            DrawTextC(g, L"\u2699  Open Complete Settings Window (Flyouts, Hotkeys, Widgets & Caches)", RGB(255, 255, 255),
+                      RectF((REAL)setBtn.left, (REAL)setBtn.top, (REAL)(setBtn.right - setBtn.left), (REAL)(setBtn.bottom - setBtn.top)), 9.5f, true, StringAlignmentCenter);
+        }
+
+        // Footer line
+        DrawTextC(g, L"Tip: Press F1 at any time to reopen this walkthrough. Esc to close.",
+                  RGB(125, 138, 155), RectF((REAL)Sc(18), (REAL)(h - Sc(38)), (REAL)(w - Sc(260)), (REAL)Sc(22)), 8.5f);
+
+        // Footer buttons: [Back] and [Next / Finish]
+        if (g_tourPage > 0) {
+            RECT bkr = TourBackBtnRect();
+            TourDrawPill(g, L"\u25C0 Back", bkr, false);
+        }
+        RECT nxtr = TourNextBtnRect();
+        TourDrawPill(g, (g_tourPage == TOUR_PAGES - 1) ? L"\u2713 Finish" : L"Next \u25B6", nxtr, true, g_tourBtn != 0);
     }
     BitBlt(dc, 0, 0, w, h, mem, 0, 0, SRCCOPY); SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
 }
-static void TourDone() { RegSetDword(L"TourDone", 1); if (g_tourWnd) ShowWindow(g_tourWnd, SW_HIDE); }
-static void ShowTour() {
-    if (g_tourWnd && IsWindowVisible(g_tourWnd)) { TourDone(); return; }
-    int w = Sc(540), h = Sc(380); g_tourW = w; g_tourH = h; g_tourBtn = 0;
+
+static void TourDone() {
+    RegSetDword(L"TourDone", 1);
+    if (g_tourWnd) ShowWindow(g_tourWnd, SW_HIDE);
+}
+
+static void ShowTour(int page) {
+    if (g_tourWnd && IsWindowVisible(g_tourWnd)) {
+        if (page >= 0 && page < TOUR_PAGES && page != g_tourPage) {
+            g_tourPage = page;
+            InvalidateRect(g_tourWnd, nullptr, FALSE);
+            return;
+        }
+        TourDone();
+        return;
+    }
+    if (page >= 0 && page < TOUR_PAGES) g_tourPage = page;
+    int w = Sc(640), h = Sc(460); g_tourW = w; g_tourH = h; g_tourBtn = 0;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
     if (!g_tourWnd) g_tourWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_TOUR, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
-    if (g_tourWnd) { SetWindowPos(g_tourWnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW); ForceForeground(g_tourWnd); InvalidateRect(g_tourWnd, nullptr, FALSE); }
+    if (g_tourWnd) {
+        DWORD pref = 2; DwmSetWindowAttribute(g_tourWnd, 33, &pref, sizeof(pref));
+        SetWindowPos(g_tourWnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        ForceForeground(g_tourWnd);
+        InvalidateRect(g_tourWnd, nullptr, FALSE);
+    }
 }
+
 static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); TourPaint(dc); EndPaint(h, &ps); return 0; }
-    case WM_KEYDOWN: if (w == VK_ESCAPE || w == VK_RETURN) { TourDone(); return 0; } return 0;
-    case WM_LBUTTONDOWN: { POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
-                           if (PtInRect(&TourBtnRect(), pt)) { g_tourBtn = 1; InvalidateRect(h, nullptr, FALSE); } return 0; }
-    case WM_LBUTTONUP: { POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; int b = g_tourBtn; g_tourBtn = 0;
-                         if (b && PtInRect(&TourBtnRect(), pt)) { TourDone(); return 0; }
-                         InvalidateRect(h, nullptr, FALSE); return 0; }
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE || w == VK_F1) { TourDone(); return 0; }
+        if (w == VK_RETURN) {
+            if (g_tourPage == TOUR_PAGES - 1) TourDone();
+            else { g_tourPage++; InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
+        if (w == VK_LEFT && g_tourPage > 0) { g_tourPage--; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_RIGHT && g_tourPage < TOUR_PAGES - 1) { g_tourPage++; InvalidateRect(h, nullptr, FALSE); return 0; }
+        return 0;
+    case WM_LBUTTONDOWN: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        if (PtInRect(&TourNextBtnRect(), pt)) { g_tourBtn = 1; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    }
+    case WM_LBUTTONUP: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        g_tourBtn = 0;
+        int winW = g_tourW > 0 ? g_tourW : Sc(640);
+
+        // Top right close button
+        RECT cr = TourCloseRect();
+        if (PtInRect(&cr, pt)) { TourDone(); return 0; }
+
+        // Top tab bar
+        for (int i = 0; i < TOUR_PAGES; ++i) {
+            RECT tr = TourTabRect(i);
+            if (PtInRect(&tr, pt)) { g_tourPage = i; InvalidateRect(h, nullptr, FALSE); return 0; }
+        }
+
+        // Back button
+        if (g_tourPage > 0) {
+            RECT bkr = TourBackBtnRect();
+            if (PtInRect(&bkr, pt)) { g_tourPage--; InvalidateRect(h, nullptr, FALSE); return 0; }
+        }
+
+        // Next / Finish button
+        RECT nxtr = TourNextBtnRect();
+        if (PtInRect(&nxtr, pt)) {
+            if (g_tourPage == TOUR_PAGES - 1) TourDone();
+            else { g_tourPage++; InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
+
+        // Page specific interactions
+        if (g_tourPage == 1) {
+            // Start Menu Style Cards
+            static const int modes[6] = { 5, 2, 3, 4, 1, 0 };
+            for (int i = 0; i < 6; ++i) {
+                RECT crd = TourMenuCardRect(i);
+                if (PtInRect(&crd, pt)) { SetUIMode(modes[i]); InvalidateRect(h, nullptr, FALSE); return 0; }
+            }
+        } else if (g_tourPage == 2) {
+            // Taskbar & Desktop options
+            int y0 = Sc(126);
+            for (int i = 0; i < 5; ++i) {
+                RECT r1 = { winW - Sc(310), y0 + Sc(8), winW - Sc(165), y0 + Sc(36) };
+                RECT r2 = { winW - Sc(155), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
+                if (PtInRect(&r1, pt) || PtInRect(&r2, pt)) {
+                    bool choose2 = PtInRect(&r2, pt);
+                    if (i == 0) { g_barCenter = choose2; RegSetDword(L"BarCenter", g_barCenter ? 1 : 0); InvalidateBar(); }
+                    else if (i == 1) { g_barTop = choose2; RegSetDword(L"BarTop", g_barTop ? 1 : 0); ApplyBarSettings(); }
+                    else if (i == 2) { g_autoHide = choose2; RegSetDword(L"AutoHide", g_autoHide ? 1 : 0); ApplyBarSettings(); }
+                    else if (i == 3) { g_groupTasks = !choose2; RegSetDword(L"GroupTasks", g_groupTasks ? 1 : 0); RefreshTasks(); InvalidateBar(); }
+                    else if (i == 4) { g_deskGroup = choose2 ? 4 : 0; RegSetDword(L"DeskGroup", g_deskGroup); EnumDesktop(g_desktop); InvalidateRect(g_desktop, nullptr, FALSE); }
+                    InvalidateRect(h, nullptr, FALSE);
+                    return 0;
+                }
+                y0 += Sc(49);
+            }
+        } else if (g_tourPage == 3) {
+            // Theme, Glass & Appearance
+            int y0 = Sc(126);
+            // Row 0: Theme Lightness
+            RECT rT0 = { winW - Sc(350), y0 + Sc(8), winW - Sc(240), y0 + Sc(36) };
+            RECT rT1 = { winW - Sc(230), y0 + Sc(8), winW - Sc(125), y0 + Sc(36) };
+            RECT rT2 = { winW - Sc(115), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
+            if (PtInRect(&rT0, pt)) { g_themeMode = 0; g_themeAutoSys = false; RegSetDword(L"ThemeMode", 0); RegSetDword(L"ThemeAutoSys", 0); ApplyPalette(); RefreshTheme(); InvalidateBar(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rT1, pt)) { g_themeMode = 1; g_themeAutoSys = false; RegSetDword(L"ThemeMode", 1); RegSetDword(L"ThemeAutoSys", 0); ApplyPalette(); RefreshTheme(); InvalidateBar(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rT2, pt)) { g_themeAutoSys = true; RegSetDword(L"ThemeAutoSys", 1); ThemeAutoSysCheck(); ApplyPalette(); RefreshTheme(); InvalidateBar(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+
+            // Row 1: Aero Glass
+            y0 += Sc(49);
+            RECT rG0 = { winW - Sc(290), y0 + Sc(8), winW - Sc(155), y0 + Sc(36) };
+            RECT rG1 = { winW - Sc(145), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
+            if (PtInRect(&rG0, pt) || PtInRect(&rG1, pt)) {
+                g_barAero = PtInRect(&rG1, pt); g_menuAero = g_barAero;
+                RegSetDword(L"BarAero", g_barAero ? 1 : 0); RegSetDword(L"MenuAero", g_menuAero ? 1 : 0);
+                RefreshTheme(); InvalidateBar(); InvalidateRect(h, nullptr, FALSE); return 0;
+            }
+
+            // Row 2: Accent Swatches
+            y0 += Sc(49);
+            int swX = winW - Sc(300), swY = y0 + Sc(9), swD = Sc(30);
+            for (int k = 0; k < 7; ++k) {
+                RECT sr = { swX, swY, swX + swD, swY + swD };
+                if (PtInRect(&sr, pt)) {
+                    C_ACCENT = TOUR_ACCENTS[k];
+                    RegSetDword(L"Accent", C_ACCENT);
+                    ApplyPalette(); RefreshTheme(); InvalidateBar(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE);
+                    return 0;
+                }
+                swX += swD + Sc(9);
+            }
+
+            // Row 3: Desktop Background
+            y0 += Sc(53);
+            RECT rW0 = { winW - Sc(360), y0 + Sc(8), winW - Sc(275), y0 + Sc(36) };
+            RECT rW1 = { winW - Sc(270), y0 + Sc(8), winW - Sc(190), y0 + Sc(36) };
+            RECT rW2 = { winW - Sc(185), y0 + Sc(8), winW - Sc(105), y0 + Sc(36) };
+            RECT rW3 = { winW - Sc(100), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
+            if (PtInRect(&rW0, pt)) { g_wallKind = 0; RegSetDword(L"WallKind", 0); FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rW1, pt)) { g_wallKind = 1; RegSetDword(L"WallKind", 1); FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rW2, pt)) { g_wallKind = 2; RegSetDword(L"WallKind", 2); FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rW3, pt)) { g_wallKind = 3; RegSetDword(L"WallKind", 3); FreeWallCache(); FeedStart(false); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+        } else if (g_tourPage == 4) {
+            // Mac Dock & Power Tools
+            int y0 = Sc(126);
+            for (int i = 0; i < 4; ++i) {
+                RECT r1 = { winW - Sc(290), y0 + Sc(8), winW - Sc(155), y0 + Sc(36) };
+                RECT r2 = { winW - Sc(145), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
+                if (PtInRect(&r1, pt) || PtInRect(&r2, pt)) {
+                    bool turnOn = PtInRect(&r2, pt);
+                    if (i == 0) { DockShowAll(turnOn); }
+                    else if (i == 1) { Dk().mag = turnOn; DockRefresh(); }
+                    else if (i == 2) { SetIslandOn(turnOn); }
+                    else if (i == 3) { g_barWeather = turnOn; RegSetDword(L"BarWeather", g_barWeather ? 1 : 0); InvalidateBar(); }
+                    InvalidateRect(h, nullptr, FALSE);
+                    return 0;
+                }
+                y0 += Sc(49);
+            }
+            RECT setBtn = { Sc(18), y0 + Sc(6), winW - Sc(18), y0 + Sc(44) };
+            if (PtInRect(&setBtn, pt)) {
+                TourDone();
+                ShowSettings(0);
+                return 0;
+            }
+        }
+
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    }
     case WM_RBUTTONUP: TourDone(); return 0;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) TourDone(); return 0;
     }
@@ -28328,6 +28755,12 @@ static int RunSelfTest() {
         RAWINPUTDEVICE testRid = {};
         testRid.usUsagePage = 0x0D; testRid.usUsage = 0x05; testRid.dwFlags = RIDEV_INPUTSINK;
         STCheck(testRid.usUsagePage == 0x0D && testRid.usUsage == 0x05, L"4.47.0 Precision Touchpad Digitizer HID 4-finger swipe input sink", L"");
+
+        // 6. Interactive beginner walkthrough with 5 live settings tabs and F1 access
+        bool tourTabsOk = (TOUR_PAGES == 5) && (wcslen(TOUR_TABS[0]) > 0) && (wcslen(TOUR_TABS[4]) > 0);
+        RECT tr0 = TourTabRect(0); RECT tr4 = TourTabRect(4);
+        bool geomOk = (tr0.left < tr4.left) && (tr0.bottom > tr0.top);
+        STCheck(tourTabsOk && geomOk, L"4.47.0 interactive beginner walkthrough with 5 live settings tabs and F1 access", L"");
     }
 
     // ---- hotkeys

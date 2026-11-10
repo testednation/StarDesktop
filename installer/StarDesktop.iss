@@ -57,7 +57,7 @@ PrivilegesRequiredOverridesAllowed=dialog
 ; 4.17.0: upgrade in place over a version that is still running. When StarDesktop is the shell it holds
 ; {app}\StarDesktop.exe open, which would otherwise make the file copy fail. The Restart Manager closes
 ; what it has to, the files are swapped, and RestartApplications brings the shell back automatically.
-CloseApplications=yes
+CloseApplications=force
 RestartApplications=yes
 #if Have64
 ArchitecturesAllowed=x64compatible
@@ -100,13 +100,58 @@ const
 function FindWindow(lpClassName, lpWindowName: String): THandle;
   external 'FindWindowW@user32.dll stdcall';
 
+function PostMessage(hWnd: THandle; Msg: Cardinal; wParam, lParam: Longint): Boolean;
+  external 'PostMessageW@user32.dll stdcall';
+
+var
+  ShellWasRunning: Boolean;
+
 { True when a StarDesktop shell is already running. Its desktop window always carries the unique class
-  name "StarDesktopDesktop", so we can see it without a process walk. The Restart Manager restarts the
-  shell it closed during the file swap, so the post-install "Start now" entry must not fire a second
-  copy on top of that. }
+  name "StarDesktopDesktop", so we can see it without a process walk. }
 function StarDesktopRunning: Boolean;
 begin
-  Result := FindWindow('StarDesktopDesktop', '') <> 0;
+  Result := (FindWindow('StarDesktopDesktop', '') <> 0) or
+            (FindWindow('StarDesktopTaskbar', '') <> 0);
+end;
+
+function InitializeSetup(): Boolean;
+begin
+  Result := True;
+  ShellWasRunning := StarDesktopRunning;
+end;
+
+{ Auto-close running shell instances before copying files so upgrade-on-top never hits locked files. }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  hDesk, hBar: THandle;
+  ResCode: Integer;
+begin
+  Result := '';
+  if StarDesktopRunning then
+  begin
+    ShellWasRunning := True;
+    // Send WM_CLOSE ($0010) cleanly to shell windows first
+    hDesk := FindWindow('StarDesktopDesktop', '');
+    if hDesk <> 0 then PostMessage(hDesk, $0010, 0, 0);
+    hBar := FindWindow('StarDesktopTaskbar', '');
+    if hBar <> 0 then PostMessage(hBar, $0010, 0, 0);
+    Sleep(200);
+
+    // Force close any remaining instances or watchdog processes
+    Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
+    Sleep(300);
+  end;
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  ResCode: Integer;
+begin
+  // If the shell was closed during the upgrade, restart it automatically now that the new files are in place.
+  if (CurStep = ssPostInstall) and ShellWasRunning then
+  begin
+    Exec(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResCode);
+  end;
 end;
 
 { If StarDesktop is registered as the Windows shell, the machine would show a black screen after it is removed: put Explorer back first. }
@@ -125,9 +170,15 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  ResCode: Integer;
 begin
   if CurUninstallStep = usUninstall then
+  begin
     RestoreExplorerShell;
+    Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
+    Sleep(200);
+  end;
   if CurUninstallStep = usPostUninstall then
   begin
     if not UninstallSilent then
