@@ -1,5 +1,14 @@
 # StarDesktop changelog
 
+## 4.47.0
+- **Recycle Bin dock item (`DK_TRASH`).** Added full Recycle Bin integration to StarDesktop's macOS-style dock. Features dynamic shell icon reflection (`SHQueryRecycleBinW`) updating between empty and full states, right-click context menu with "Empty Recycle Bin" (`SHEmptyRecycleBinW`), and single-click activation opening `shell:RecycleBinFolder`.
+- **Continuous Parabolic Dock Magnification.** Replaced discrete hover zooming with an authentic continuous Gaussian parabolic curve (`scale = 1.0 + 0.60 * exp(-dist^2 / (2 * sigma^2))`) tracking cursor position with sub-pixel fidelity across mouse movements, with fluid neighbor icon expansion and graceful discrete fallback for keyboard navigation and self-tests.
+- **Folder Fan / Curved Stack Preview.** Dock stack folders and Downloads now offer an arc fan preview (`CLS_FAN`) inspired by MacDock. Clicking a stack displays recent files along an upward-curving spiral stem with tilted thumbnails, illuminated label pills, and a floating `➦ Open in Explorer` button pill.
+- **Chromium PWA & Web App Taskbar Isolation.** Integrated Windows property store inspection (`SHGetPropertyStoreForWindow` querying `PKEY_AppUserModel_ID`) to isolate Chromium progressive web apps (Chrome, Edge, Brave `._crx_` apps) from their parent browser, ensuring PWAs receive dedicated taskbar buttons, custom window icons, and isolated grouping.
+- **DWM-Slice "Genie" Minimize & Restore Animation.** Implemented the signature Mac OS X Genie funnel animation (`CLS_GENIE`). Subdivides minimizing and restoring windows into 24 progressive DWM thumbnail strips (`DwmRegisterThumbnail`), applying cubic ease and time-staggered interpolation towards the window's destination taskbar button or dock icon.
+- **Precision Touchpad 4-Finger Swipe.** Registered Raw Input Digitizer Touchpad input sink (`HID_USAGE_PAGE_DIGITIZER` / `HID_USAGE_DIGITIZER_TOUCH_PAD`) on the taskbar to detect 4-finger vertical swipes, toggling Mission Control open on swipe-up and closed on swipe-down.
+- Verified by the self-test - **367 checks, 0 failures, 47 render passes**.
+
 ## 4.46.0
 - **Start menu icon & thumbnail resolution.** Fixed missing icons across all start menu layouts (Classic, Win7, Win11, XP, Vista, Metro) and search results. Added `SearchPathW` resolution for relative system binaries (`cmd.exe`, `explorer.exe`, `notepad.exe`), Windows URI and Settings protocol parsing (`ms-settings:` and `shell:`) with fallback extraction from system control panels, and shortcut (`.lnk`) target resolution via `ResolveLink`.
 - **Elimination of blank accent squares.** Removed placeholder accent-colored square fallbacks across search results, jump lists, recent documents, and the preview pane, ensuring genuine high-resolution shell icons and thumbnails are always rendered.

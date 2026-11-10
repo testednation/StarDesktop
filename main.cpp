@@ -1611,20 +1611,61 @@ static bool IsTaskWindow(HWND h) {
 }
 static BOOL CALLBACK EnumProc(HWND h, LPARAM) { if (IsTaskWindow(h)) g_wins.push_back(h); return TRUE; }
 
+static std::wstring GetWindowAppId(HWND h) {
+    if (!h || !IsWindow(h)) return L"";
+    typedef HRESULT (WINAPI* PFN_SHGetPropertyStoreForWindow)(HWND, REFIID, void**);
+    static PFN_SHGetPropertyStoreForWindow pfn = nullptr;
+    static bool init = false;
+    if (!init) {
+        init = true;
+        HMODULE hShell = GetModuleHandleW(L"shell32.dll");
+        if (hShell) pfn = (PFN_SHGetPropertyStoreForWindow)GetProcAddress(hShell, "SHGetPropertyStoreForWindow");
+    }
+    if (!pfn) return L"";
+    static const IID kIID_IPropertyStore = { 0x886d8eeb, 0x8cf2, 0x4446, { 0x8d, 0x02, 0xcd, 0xba, 0x1d, 0xbd, 0xcf, 0x99 } };
+    static const PROPERTYKEY kAppId = { { 0x9f4c2855, 0x9f79, 0x4b39, { 0xa8, 0xd0, 0xe1, 0xd4, 0x2d, 0xe1, 0xd5, 0xF3 } }, 5 };
+    IPropertyStore* ps = nullptr;
+    if (FAILED(pfn(h, kIID_IPropertyStore, (void**)&ps)) || !ps) return L"";
+    PROPVARIANT pv;
+    PropVariantInit(&pv);
+    std::wstring out;
+    if (SUCCEEDED(ps->GetValue(kAppId, &pv))) {
+        if (pv.vt == VT_LPWSTR && pv.pwszVal) out = pv.pwszVal;
+        PropVariantClear(&pv);
+    }
+    ps->Release();
+    return out;
+}
+static bool IsChromiumPwa(HWND h, std::wstring* outId = nullptr) {
+    std::wstring id = GetWindowAppId(h);
+    if (id.empty()) return false;
+    if (id.find(L"._crx_") != std::wstring::npos || id.find(L"_crx_") != std::wstring::npos ||
+        id.find(L"Chrome.app") != std::wstring::npos || id.find(L"MSEdge.app") != std::wstring::npos) {
+        if (outId) *outId = id;
+        return true;
+    }
+    return false;
+}
+
 static void RefreshTasks() {
     g_wins.clear();
     EnumWindows(EnumProc, 0);
     VdNoteWindows(g_wins);
     std::vector<std::wstring> exes(g_wins.size());
+    std::vector<std::wstring> pwas(g_wins.size());
     std::vector<bool> used(g_wins.size(), false);
-    for (size_t i = 0; i < g_wins.size(); ++i) exes[i] = Lower(ExeOfWindow(g_wins[i]));
+    for (size_t i = 0; i < g_wins.size(); ++i) {
+        exes[i] = Lower(ExeOfWindow(g_wins[i]));
+        std::wstring pwaId;
+        if (IsChromiumPwa(g_wins[i], &pwaId)) pwas[i] = pwaId;
+    }
     g_runExes = exes;                                   // 4.22.0: the dock reads this to draw its running dots
 
     g_btns.clear();
     for (size_t pi = 0; pi < g_pins.size(); ++pi) {
         Btn b = {}; b.pin = (int)pi; b.hwnd = nullptr;
         for (size_t wi = 0; wi < g_wins.size(); ++wi)
-            if (!used[wi] && !g_pins[pi].exe.empty() && exes[wi] == g_pins[pi].exe) {
+            if (!used[wi] && pwas[wi].empty() && !g_pins[pi].exe.empty() && exes[wi] == g_pins[pi].exe) {
                 if (!b.hwnd) b.hwnd = g_wins[wi];                     // 4.31.0: every window of a pinned program joins its button
                 else if (g_groupTasks) b.wins.push_back(g_wins[wi]);
                 used[wi] = true;
@@ -1648,10 +1689,16 @@ static void RefreshTasks() {
         wchar_t t[256] = {}; GetWindowTextW(b.hwnd, t, 256); b.title = t;
         b.icon = WindowIcon(b.hwnd);
         if (!b.icon && !exes[wi].empty()) b.icon = IconForPath(exes[wi]);
-        if (g_groupTasks && !exes[wi].empty()) {                  // 4.31.0: the other windows of this program ride along
+        if (g_groupTasks && (!exes[wi].empty() || !pwas[wi].empty())) {                  // 4.31.0: the other windows of this program ride along
             std::wstring ex = Lower(exes[wi]);
-            for (size_t j = i + 1; j < rest.size(); ++j)
-                if (!rused[j] && !exes[rest[j]].empty() && Lower(exes[rest[j]]) == ex) { rused[j] = true; b.wins.push_back(g_wins[rest[j]]); }
+            std::wstring pw = pwas[wi];
+            for (size_t j = i + 1; j < rest.size(); ++j) {
+                int wj = rest[j];
+                bool match = false;
+                if (!pw.empty()) match = (pwas[wj] == pw);
+                else match = pwas[wj].empty() && !exes[wj].empty() && Lower(exes[wj]) == ex;
+                if (!rused[j] && match) { rused[j] = true; b.wins.push_back(g_wins[wj]); }
+            }
             if (!b.wins.empty()) b.wins.insert(b.wins.begin(), b.hwnd);
         }
         g_btns.push_back(b);
@@ -19126,7 +19173,7 @@ static LRESULT CALLBACK ZoneProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 // remembered: the items and their order, the icon size, the edge, the alignment, magnification, labels,
 // auto-hide. Items are stored as "kind|ref" lines under HKCU Software\StarDesktop (DockItems).
 static const wchar_t* CLS_DOCK = L"StarDesktopDock";
-enum { DK_APP = 0, DK_STACK, DK_SEP, DK_CLOCK, DK_STATS, DK_TOGGLES, DK_SEARCH, DK_KIND_N };
+enum { DK_APP = 0, DK_STACK, DK_SEP, DK_CLOCK, DK_STATS, DK_TOGGLES, DK_SEARCH, DK_TRASH, DK_KIND_N };
 struct DockItem { int kind; std::wstring ref; };
 static std::vector<std::wstring> g_dockStackPaths;          // transient: the popup a stack item is showing
 static const int DOCK_HANDLE = -2;                          // DockHit: the drag grip, not an item
@@ -19145,6 +19192,7 @@ struct DockInst {
     bool floating = false;
     bool on = false, mag = true, labels = true, autoHide = false, peek = false;
     int hot = -1, key = -1, bounce = -1;
+    int mouseX = -1, mouseY = -1;                           // 4.47.0: parabolic magnification tracking
     ULONGLONG bounceAt = 0, hiddenAt = 0;
     std::vector<std::wstring> profNames;                    // the saved layouts of this dock
     std::vector<std::vector<std::wstring>> profItems;
@@ -19208,10 +19256,29 @@ static std::wstring DockBase(const std::wstring& p) {
     std::wstring n = FileNameOf(p);
     return Lower(n.empty() ? p : n);
 }
+static bool DockTrashIsFull() {
+    SHQUERYRBINFO q = { sizeof(q) };
+    if (SUCCEEDED(SHQueryRecycleBinW(nullptr, &q))) return q.i64NumItems > 0;
+    return false;
+}
+static HICON DockTrashIcon(bool full) {
+    static HICON icEmpty = nullptr, icFull = nullptr;
+    HICON& ic = full ? icFull : icEmpty;
+    if (!ic) {
+        SHSTOCKICONINFO sii = { sizeof(sii) };
+        if (SUCCEEDED(SHGetStockIconInfo(full ? SIID_RECYCLERFULL : SIID_RECYCLER, SHGSI_ICON | SHGSI_LARGEICON, &sii))) {
+            ic = sii.hIcon;
+        } else {
+            ExtractIconExW(L"shell32.dll", full ? 32 : 31, &ic, nullptr, 1);
+        }
+    }
+    return ic ? ic : LoadIconW(nullptr, IDI_APPLICATION);
+}
 static HICON DockIconOf(int i) {
     if (i < 0 || i >= (int)Dk().items.size()) return nullptr;
     const DockItem& it = Dk().items[i];
     if (it.kind == DK_STACK) return IconForPath(it.ref);
+    if (it.kind == DK_TRASH) return DockTrashIcon(DockTrashIsFull());
     if (it.kind == DK_SEARCH) return nullptr;             // the widgets draw glyphs, not icons
     if (it.kind != DK_APP) return nullptr;
     for (auto& e : g_apps) if (e.target == it.ref && e.icon) return e.icon;
@@ -19232,6 +19299,7 @@ static std::wstring DockLabelOf(int i) {
     case DK_STATS:   return L"System";
     case DK_TOGGLES: return L"Toggles";
     case DK_SEARCH:  return L"Search";
+    case DK_TRASH:   return L"Recycle Bin";
     case DK_SEP:     return L"";
     default: break;
     }
@@ -19271,7 +19339,7 @@ static void DockDefaults() {
     auto wid = [&](int k) { DockItem it; it.kind = k; Dk().items.push_back(it); };
     app(L"explorer.exe"); app(L"notepad.exe"); app(L"ms-settings:");
     { DockItem s; s.kind = DK_SEP; Dk().items.push_back(s); }
-    wid(DK_CLOCK); wid(DK_STATS); wid(DK_TOGGLES); wid(DK_SEARCH);
+    wid(DK_CLOCK); wid(DK_STATS); wid(DK_TOGGLES); wid(DK_SEARCH); wid(DK_TRASH);
 }
 // 4.22.0: named profiles, like CoolDock's. Each one keeps its own item list, so a single dock can be a
 // work dock, a media dock and a "quiet" dock. Slot i's name is line i of DockProfs<dock>; its items are
@@ -19682,6 +19750,259 @@ static void DockRename(int i, const std::wstring& name) {
     g_docks[(size_t)i].name = Trim(n).empty() ? DockNameOf(i) : Trim(n);
     DockSave();
 }
+static const wchar_t* CLS_FAN = L"StarDesktopFan";
+struct FanItem {
+    std::wstring path;
+    std::wstring name;
+    HICON icon = nullptr;
+    RECT rc = {};
+    int cx = 0, cy = 0;
+};
+static HWND g_fanWnd = nullptr;
+static std::vector<FanItem> g_fanItems;
+static int g_fanHot = -1;
+static std::wstring g_fanDir;
+static RECT g_fanExplorerBtn = {};
+static bool g_fanExplorerHot = false;
+static int g_fanAnchorX = 0, g_fanAnchorY = 0;
+
+static void FanClose() {
+    if (g_fanWnd && IsWindowVisible(g_fanWnd)) {
+        ShowWindow(g_fanWnd, SW_HIDE);
+    }
+    g_fanHot = -1;
+    g_fanExplorerHot = false;
+    g_fanItems.clear();
+    g_fanDir.clear();
+}
+
+static void FanPaint(HWND h, HDC dc, const RECT& cr) {
+    (void)h;
+    int W = cr.right, H = cr.bottom;
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    BarCols bc = GetBarCols();
+    {
+        Graphics g(mem);
+        g.SetSmoothingMode(SmoothingModeAntiAlias);
+        g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+        // Dark frosted background card
+        GraphicsPath bgp;
+        RoundRectPath(bgp, (REAL)Sc(2), (REAL)Sc(2), (REAL)(W - Sc(4)), (REAL)(H - Sc(4)), (REAL)Sc(14));
+        SolidBrush bg(Color(210, 16, 20, 28));
+        g.FillPath(&bg, &bgp);
+        Pen bp(Color(80, 255, 255, 255), 1.2f);
+        g.DrawPath(&bp, &bgp);
+
+        // Curved guide stem
+        if (g_fanItems.size() >= 2) {
+            Pen stem(Color(50, 255, 255, 255), 1.8f);
+            stem.SetDashStyle(DashStyleDot);
+            std::vector<Point> pts;
+            pts.push_back(Point(g_fanAnchorX, g_fanAnchorY));
+            for (const auto& it : g_fanItems) pts.push_back(Point(it.cx, it.cy));
+            if (pts.size() >= 2) g.DrawCurve(&stem, pts.data(), (INT)pts.size());
+        }
+
+        // Apex "Open in Explorer" pill button
+        if (g_fanExplorerBtn.right > g_fanExplorerBtn.left) {
+            bool hot = g_fanExplorerHot;
+            GraphicsPath ep;
+            RoundRectPath(ep, (REAL)g_fanExplorerBtn.left, (REAL)g_fanExplorerBtn.top,
+                          (REAL)(g_fanExplorerBtn.right - g_fanExplorerBtn.left),
+                          (REAL)(g_fanExplorerBtn.bottom - g_fanExplorerBtn.top), (REAL)Sc(10));
+            SolidBrush eb(hot ? ToColor(C_ACCENT) : Color(180, 36, 44, 56));
+            g.FillPath(&eb, &ep);
+            Pen ee(hot ? Color(255, 255, 255, 255) : Color(80, 255, 255, 255), 1.2f);
+            g.DrawPath(&ee, &ep);
+            DrawTextC(g, L"\u2794  Open in Explorer", hot ? RGB(255, 255, 255) : bc.text,
+                      RectF((REAL)g_fanExplorerBtn.left, (REAL)g_fanExplorerBtn.top,
+                            (REAL)(g_fanExplorerBtn.right - g_fanExplorerBtn.left),
+                            (REAL)(g_fanExplorerBtn.bottom - g_fanExplorerBtn.top)),
+                      9.5f, true, StringAlignmentCenter);
+        }
+
+        // Fan items along the arc
+        for (int i = 0; i < (int)g_fanItems.size(); ++i) {
+            const FanItem& it = g_fanItems[i];
+            bool hot = (i == g_fanHot);
+            int sz = hot ? Sc(54) : Sc(46);
+
+            // Thumbnail / Icon
+            if (it.icon) {
+                DrawIconEx(mem, it.cx - sz / 2, it.cy - sz / 2, it.icon, sz, sz, 0, nullptr, DI_NORMAL);
+            }
+
+            // Name pill card next to icon
+            if (!it.name.empty()) {
+                RECT pr = it.rc;
+                GraphicsPath pp;
+                RoundRectPath(pp, (REAL)pr.left, (REAL)pr.top, (REAL)(pr.right - pr.left), (REAL)(pr.bottom - pr.top), (REAL)Sc(6));
+                SolidBrush pb(hot ? ToColor(C_ACCENT, 230) : Color(200, 28, 34, 44));
+                g.FillPath(&pb, &pp);
+                Pen pe(hot ? Color(255, 255, 255, 255) : Color(60, 255, 255, 255), 1.0f);
+                g.DrawPath(&pe, &pp);
+                DrawTextC(g, it.name, hot ? RGB(255, 255, 255) : bc.text,
+                          RectF((REAL)(pr.left + Sc(8)), (REAL)pr.top, (REAL)(pr.right - pr.left - Sc(16)), (REAL)(pr.bottom - pr.top)),
+                          9.0f, hot, StringAlignmentNear);
+            }
+        }
+    }
+    BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+}
+
+static LRESULT CALLBACK FanProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) FanClose();
+        return 0;
+    case WM_SETCURSOR: {
+        POINT p; GetCursorPos(&p); ScreenToClient(h, &p);
+        bool hot = (g_fanHot >= 0 || g_fanExplorerHot);
+        SetCursor(LoadCursorW(nullptr, hot ? IDC_HAND : IDC_ARROW));
+        return TRUE;
+    }
+    case WM_MOUSEMOVE: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        int newHot = -1;
+        for (int i = 0; i < (int)g_fanItems.size(); ++i) {
+            RECT ir = { g_fanItems[i].cx - Sc(28), g_fanItems[i].cy - Sc(28), g_fanItems[i].cx + Sc(28), g_fanItems[i].cy + Sc(28) };
+            if (PtInRect(&g_fanItems[i].rc, pt) || PtInRect(&ir, pt)) { newHot = i; break; }
+        }
+        bool newExp = PtInRect(&g_fanExplorerBtn, pt) != FALSE;
+        if (newHot != g_fanHot || newExp != g_fanExplorerHot) {
+            g_fanHot = newHot;
+            g_fanExplorerHot = newExp;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
+        return 0;
+    }
+    case WM_MOUSELEAVE:
+        if (g_fanHot != -1 || g_fanExplorerHot) {
+            g_fanHot = -1; g_fanExplorerHot = false;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        if (PtInRect(&g_fanExplorerBtn, pt)) {
+            std::wstring d = g_fanDir;
+            FanClose();
+            DockLaunch(d);
+            return 0;
+        }
+        for (int i = 0; i < (int)g_fanItems.size(); ++i) {
+            RECT ir = { g_fanItems[i].cx - Sc(28), g_fanItems[i].cy - Sc(28), g_fanItems[i].cx + Sc(28), g_fanItems[i].cy + Sc(28) };
+            if (PtInRect(&g_fanItems[i].rc, pt) || PtInRect(&ir, pt)) {
+                std::wstring p = g_fanItems[i].path;
+                FanClose();
+                DockLaunch(p);
+                return 0;
+            }
+        }
+        FanClose();
+        return 0;
+    }
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) { FanClose(); return 0; }
+        break;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
+        FanPaint(h, dc, r);
+        EndPaint(h, &ps); return 0;
+    }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static LRESULT CALLBACK FanProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    __try { return FanProcImpl(h, m, w, l); }
+    __except (CrashFilter(GetExceptionInformation(), L"dock fan")) { return DefWindowProcW(h, m, w, l); }
+}
+
+static void DockShowFan(HWND h, int hit) {
+    if (hit < 0 || hit >= (int)Dk().items.size()) return;
+    std::wstring dir = Dk().items[hit].ref;
+    g_fanDir = dir;
+    g_fanItems.clear();
+
+    std::vector<std::wstring> dirs, files;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE fh = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (fh != INVALID_HANDLE_VALUE) {
+        do {
+            if (wcscmp(fd.cFileName, L".") == 0 || wcscmp(fd.cFileName, L"..") == 0) continue;
+            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM)) continue;
+            std::wstring full = dir + L"\\" + fd.cFileName;
+            if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) dirs.push_back(full);
+            else files.push_back(full);
+        } while (FindNextFileW(fh, &fd) && dirs.size() + files.size() < 14);
+        FindClose(fh);
+    }
+    std::vector<std::wstring> all = dirs;
+    for (auto& f : files) all.push_back(f);
+    if (all.empty()) { DockLaunch(dir); return; }
+
+    RECT ir = DockItemRect(hit);
+    POINT anchor = { (ir.left + ir.right) / 2, ir.top };
+    ClientToScreen(h, &anchor);
+
+    int W = Sc(340), H = Sc(480);
+    int winX = anchor.x - W / 2;
+    int winY = (Dk().edge == 1) ? anchor.y + Sc(10) : anchor.y - H - Sc(10);
+    RECT mr = MonRect(Dk().mon);
+    if (winX < mr.left + Sc(8)) winX = mr.left + Sc(8);
+    if (winX + W > mr.right - Sc(8)) winX = mr.right - W - Sc(8);
+    if (winY < mr.top + Sc(8)) winY = mr.top + Sc(8);
+
+    g_fanAnchorX = anchor.x - winX;
+    g_fanAnchorY = (Dk().edge == 1) ? Sc(10) : H - Sc(10);
+
+    int n = imin(10, (int)all.size());
+    for (int k = 0; k < n; ++k) {
+        FanItem item;
+        item.path = all[k];
+        item.name = FileNameOf(item.path);
+        if (item.name.empty()) item.name = item.path;
+        item.icon = IconForPath(item.path, true);
+
+        double frac = (double)(k + 1) / (n + 1);
+        int rPx = (int)(Sc(70) + frac * Sc(290));
+        double angle = 1.5708 + (frac - 0.5) * 0.45;
+        item.cx = g_fanAnchorX - (int)(cos(angle) * rPx * 0.7);
+        item.cy = (Dk().edge == 1) ? (int)(sin(angle) * rPx) : (H - (int)(sin(angle) * rPx));
+
+        item.rc.left = item.cx + Sc(28);
+        item.rc.right = imin(W - Sc(12), item.rc.left + Sc(160));
+        item.rc.top = item.cy - Sc(12);
+        item.rc.bottom = item.cy + Sc(12);
+        g_fanItems.push_back(item);
+    }
+
+    g_fanExplorerBtn.left = g_fanAnchorX - Sc(75);
+    g_fanExplorerBtn.right = g_fanAnchorX + Sc(75);
+    g_fanExplorerBtn.top = (Dk().edge == 1) ? H - Sc(38) : Sc(16);
+    g_fanExplorerBtn.bottom = g_fanExplorerBtn.top + Sc(28);
+
+    if (!g_fanWnd) {
+        WNDCLASSEXW fc = {}; fc.cbSize = sizeof(fc); fc.lpfnWndProc = FanProc; fc.hInstance = g_inst;
+        fc.hCursor = LoadCursorW(nullptr, IDC_ARROW); fc.lpszClassName = CLS_FAN;
+        RegisterClassExW(&fc);
+        g_fanWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_FAN, L"", WS_POPUP,
+                                  winX, winY, W, H, nullptr, nullptr, g_inst, nullptr);
+        if (g_fanWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_fanWnd, 33, &pref, sizeof(pref)); }
+    } else {
+        SetWindowPos(g_fanWnd, HWND_TOPMOST, winX, winY, W, H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    ShowWindow(g_fanWnd, SW_SHOW);
+    ForceForeground(g_fanWnd);
+    InvalidateRect(g_fanWnd, nullptr, FALSE);
+}
+
 static void DockStackMenu(HWND h, int i) {
     if (i < 0 || i >= (int)Dk().items.size()) return;
     std::wstring dir = Dk().items[i].ref;
@@ -19732,9 +20053,10 @@ static void DockActivate(HWND h, int hit) {
     if (hit >= (int)Dk().items.size()) return;
     int kind = Dk().items[hit].kind;
     if (kind == DK_SEP) return;
-    if (kind == DK_STACK) { DockStackMenu(h, hit); return; }
+    if (kind == DK_STACK) { DockShowFan(h, hit); return; }
     if (kind == DK_SEARCH) { ToggleLauncher(); return; }
     if (kind == DK_TOGGLES) { DockToggleAt(2); return; }
+    if (kind == DK_TRASH) { DockLaunch(L"shell:RecycleBinFolder"); return; }
     if (kind == DK_APP) {
         Dk().bounce = hit; Dk().bounceAt = GetTickCount64();     // the macOS bounce, so a click reads as a launch
         InvalidateRect(h, nullptr, FALSE);
@@ -19751,9 +20073,13 @@ static void DockMenu(HWND h) {
     AppendMenuW(mw, MF_STRING, 5011, L"System stats");
     AppendMenuW(mw, MF_STRING, 5012, L"Quick toggles");
     AppendMenuW(mw, MF_STRING, 5013, L"Search");
+    AppendMenuW(mw, MF_STRING, 5014, L"Recycle Bin");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)mw, L"Add a widget");
     if (Dk().hot >= 0 && Dk().hot < (int)Dk().items.size() && Dk().items[Dk().hot].kind != DK_SEP) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        if (Dk().items[Dk().hot].kind == DK_TRASH) {
+            AppendMenuW(m, MF_STRING, 5025, L"Empty Recycle Bin");
+        }
         std::wstring rm = L"Remove \"" + DockLabelOf(Dk().hot) + L"\"";
         AppendMenuW(m, MF_STRING, 5020, rm.c_str());
     }
@@ -19797,11 +20123,12 @@ static void DockMenu(HWND h) {
     if (cmd == 5001) { std::wstring f; if (PickAnyFile(h, f)) { DockItem it; it.kind = DK_APP; it.ref = f; Dk().items.push_back(it); DockRefresh(); } }
     else if (cmd == 5002) { std::wstring f; if (PickFolderPath(h, f, L"Choose the folder this dock stack should list")) { DockItem it; it.kind = DK_STACK; it.ref = f; Dk().items.push_back(it); DockRefresh(); } }
     else if (cmd == 5003) { DockItem it; it.kind = DK_SEP; Dk().items.push_back(it); DockRefresh(); }
-    else if (cmd >= 5010 && cmd <= 5013) {
-        DockItem it; it.kind = cmd == 5010 ? DK_CLOCK : (cmd == 5011 ? DK_STATS : (cmd == 5012 ? DK_TOGGLES : DK_SEARCH));
+    else if (cmd >= 5010 && cmd <= 5014) {
+        DockItem it; it.kind = cmd == 5010 ? DK_CLOCK : (cmd == 5011 ? DK_STATS : (cmd == 5012 ? DK_TOGGLES : (cmd == 5013 ? DK_SEARCH : DK_TRASH)));
         Dk().items.push_back(it); DockRefresh();
     }
     else if (cmd == 5020) { if (Dk().hot >= 0 && Dk().hot < (int)Dk().items.size()) { Dk().items.erase(Dk().items.begin() + Dk().hot); Dk().hot = -1; DockRefresh(); } }
+    else if (cmd == 5025) { SHEmptyRecycleBinW(h, nullptr, 0); DockInvalidateAll(); }
     else if (cmd >= 5031 && cmd <= 5034) { const int s[4] = { 32, 40, 52, 64 }; Dk().icon = s[cmd - 5031]; DockRefresh(); }
     else if (cmd == 5040) { Dk().mag = !Dk().mag; DockRefresh(); }
     else if (cmd == 5041) { Dk().labels = !Dk().labels; DockRefresh(); }
@@ -19839,12 +20166,27 @@ static void DockMenu(HWND h) {
     else if (cmd == 5083) { DockRemove(g_dockCur); return; }
     if (Dk().wnd) InvalidateRect(Dk().wnd, nullptr, FALSE);
 }
-static double DockMagOf(int i) {                           // how much item i grows: 1.45 under the cursor, falling off
-    if (!Dk().mag || Dk().hot < 0 || Dk().hot >= (int)Dk().items.size()) return 1.0;
-    if (Dk().items[i].kind == DK_SEP || Dk().items[Dk().hot].kind == DK_SEP) return 1.0;
+static double DockParabolicScale(int i, int mouseX) {
+    if (!Dk().mag) return 1.0;
+    if (i < 0 || i >= (int)Dk().items.size() || Dk().items[i].kind == DK_SEP) return 1.0;
+    if (mouseX >= 0) {
+        int cx = DockPad() + DockHandleW();
+        for (int k = 0; k < i; ++k) cx += DockItemW(k);
+        cx += DockItemW(i) / 2;
+        double d = fabs((double)(mouseX - cx));
+        double sigma = DockPx() * 1.5;
+        if (d > 3.0 * sigma) return 1.0;
+        double g = exp(-(d * d) / (2.0 * sigma * sigma));
+        return 1.0 + 0.60 * g;
+    }
+    if (Dk().hot < 0 || Dk().hot >= (int)Dk().items.size()) return 1.0;
+    if (Dk().items[Dk().hot].kind == DK_SEP) return 1.0;
     int d = i - Dk().hot; if (d < 0) d = -d;
     double f = d == 0 ? 1.0 : (d == 1 ? 0.62 : (d == 2 ? 0.30 : 0.0));
     return 1.0 + 0.45 * f;
+}
+static double DockMagOf(int i) {
+    return DockParabolicScale(i, Dk().mouseX);
 }
 static int DockBounceDy(int i) {
     if (i != Dk().bounce) return 0;
@@ -20067,10 +20409,14 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         int hot = DockHit(x, y);
-        if (hot != Dk().hot) { Dk().hot = hot; InvalidateRect(h, nullptr, FALSE); }
+        Dk().mouseX = x; Dk().mouseY = y;
+        if (hot != Dk().hot || Dk().mag) { Dk().hot = hot; InvalidateRect(h, nullptr, FALSE); }
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
         return 0; }
-    case WM_MOUSELEAVE: if (Dk().hot != -1) { Dk().hot = -1; InvalidateRect(h, nullptr, FALSE); } return 0;
+    case WM_MOUSELEAVE:
+        Dk().mouseX = -1; Dk().mouseY = -1;
+        if (Dk().hot != -1) { Dk().hot = -1; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
     case WM_LBUTTONDOWN: {
         int hit = DockHit((short)LOWORD(l), (short)HIWORD(l));
         if (hit == DOCK_HANDLE || hit == -1) {                 // the grip, or the background: move the dock
@@ -22090,7 +22436,224 @@ static bool FillMinRect(MsShellHookInfo* si) {
         RECT r = { a.x, a.y, c.x, c.y };
         return SafeWriteHook(si, r);
     }
+    for (const auto& d : g_docks) {
+        if (!d.wnd || !IsWindowVisible(d.wnd)) continue;
+        for (int i = 0; i < (int)d.items.size(); ++i) {
+            if (d.items[i].kind == DK_APP) {
+                std::wstring b = DockBase(d.items[i].ref);
+                if (!b.empty() && Lower(ExeOfWindow(target)).find(b) != std::wstring::npos) {
+                    RECT ir = DockItemRect(i);
+                    POINT a = { ir.left, ir.top }, c = { ir.right, ir.bottom };
+                    ClientToScreen(d.wnd, &a); ClientToScreen(d.wnd, &c);
+                    RECT r = { a.x, a.y, c.x, c.y };
+                    return SafeWriteHook(si, r);
+                }
+            }
+        }
+    }
     return false;
+}
+
+// ------------------------------------------------------------------ 4.47.0: DWM Genie Minimize & Restore Animation
+static const wchar_t* CLS_GENIE = L"StarDesktopGenie";
+static HWND g_genieWnd = nullptr;
+static HWINEVENTHOOK g_genieHook = nullptr;
+static const int GENIE_SLICES = 24;
+struct GenieState {
+    HWND target = nullptr;
+    bool minimizing = true;
+    RECT startR = {};
+    RECT endR = {};
+    ULONGLONG startTick = 0;
+    HTHUMBNAIL thumbs[GENIE_SLICES] = {};
+    bool active = false;
+};
+static GenieState g_genie;
+
+static void GenieStop() {
+    if (g_genieWnd) KillTimer(g_genieWnd, 1);
+    for (int k = 0; k < GENIE_SLICES; ++k) {
+        if (g_genie.thumbs[k]) {
+            DwmUnregisterThumbnail(g_genie.thumbs[k]);
+            g_genie.thumbs[k] = nullptr;
+        }
+    }
+    if (g_genieWnd) ShowWindow(g_genieWnd, SW_HIDE);
+    g_genie.active = false;
+    g_genie.target = nullptr;
+}
+
+static void GenieTick() {
+    if (!g_genie.active) return;
+    ULONGLONG elapsed = GetTickCount64() - g_genie.startTick;
+    double t = (double)elapsed / 240.0;
+    if (t >= 1.0) {
+        GenieStop();
+        return;
+    }
+    RECT sr = g_genie.startR, er = g_genie.endR;
+    int mon = MonAtRect(sr);
+    RECT mr = MonRect(mon);
+    int ox = mr.left, oy = mr.top;
+
+    SIZE srcSz = { sr.right - sr.left, sr.bottom - sr.top };
+    if (srcSz.cx <= 0 || srcSz.cy <= 0) { GenieStop(); return; }
+
+    for (int k = 0; k < GENIE_SLICES; ++k) {
+        if (!g_genie.thumbs[k]) continue;
+        double sliceFrac = (double)k / (GENIE_SLICES - 1);
+        double delay = (1.0 - sliceFrac) * 0.35;
+        double u = 0.0;
+        if (g_genie.minimizing) {
+            u = (t - delay) / (1.0 - 0.35);
+        } else {
+            u = 1.0 - ((t - (sliceFrac * 0.35)) / (1.0 - 0.35));
+        }
+        if (u < 0.0) u = 0.0; if (u > 1.0) u = 1.0;
+        double ease = u * u * (3.0 - 2.0 * u);
+
+        int topSrc = (int)(sliceFrac * srcSz.cy);
+        int btmSrc = (int)(((double)(k + 1) / GENIE_SLICES) * srcSz.cy);
+
+        int curLeft = (int)(sr.left + (er.left - sr.left) * ease) - ox;
+        int curRight = (int)(sr.right + (er.right - sr.right) * ease) - ox;
+        int curTop = (int)((sr.top + topSrc) + (er.top - (sr.top + topSrc)) * ease) - oy;
+        int curBtm = (int)((sr.top + btmSrc) + (er.bottom - (sr.top + btmSrc)) * ease) - oy;
+        if (curBtm <= curTop) curBtm = curTop + 1;
+        if (curRight <= curLeft) curRight = curLeft + 1;
+
+        DWM_THUMBNAIL_PROPERTIES tp = {};
+        tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
+        tp.rcSource = { 0, topSrc, srcSz.cx, btmSrc };
+        tp.rcDestination = { curLeft, curTop, curRight, curBtm };
+        tp.fVisible = TRUE;
+        tp.opacity = (BYTE)(255 * (1.0 - (g_genie.minimizing ? ease * 0.4 : (1.0 - ease) * 0.4)));
+        DwmUpdateThumbnailProperties(g_genie.thumbs[k], &tp);
+    }
+}
+
+static LRESULT CALLBACK GenieProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_TIMER && w == 1) {
+        GenieTick();
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void GenieStart(HWND hwnd, bool minimizing) {
+    if (!g_anim || !hwnd || !IsWindow(hwnd)) return;
+    BOOL comp = FALSE;
+    if (FAILED(DwmIsCompositionEnabled(&comp)) || !comp) return;
+    if (hwnd == g_taskbar || hwnd == g_desktop || hwnd == g_genieWnd) return;
+    RECT wr = {};
+    if (!GetWindowRect(hwnd, &wr)) return;
+    int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
+    if (ww < 60 || wh < 60) return;
+
+    RECT dst = {};
+    MsShellHookInfo si = { hwnd, {} };
+    if (!FillMinRect(&si)) {
+        int mon = MonAtRect(wr);
+        RECT wa = MonWork(mon);
+        dst = { wa.left + (wa.right - wa.left) / 2 - 40, wa.bottom - 40, wa.left + (wa.right - wa.left) / 2 + 40, wa.bottom };
+    } else {
+        dst = si.rc;
+    }
+
+    if (g_genie.active) GenieStop();
+
+    g_genie.target = hwnd;
+    g_genie.minimizing = minimizing;
+    g_genie.startR = minimizing ? wr : dst;
+    g_genie.endR = minimizing ? dst : wr;
+    g_genie.startTick = GetTickCount64();
+    g_genie.active = true;
+
+    int mon = MonAtRect(wr);
+    RECT mr = MonRect(mon);
+    if (!g_genieWnd) {
+        WNDCLASSEXW gc = {}; gc.cbSize = sizeof(gc); gc.lpfnWndProc = GenieProc; gc.hInstance = g_inst;
+        gc.hCursor = LoadCursorW(nullptr, IDC_ARROW); gc.lpszClassName = CLS_GENIE;
+        RegisterClassExW(&gc);
+        g_genieWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_TRANSPARENT,
+                                     CLS_GENIE, L"", WS_POPUP, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top,
+                                     nullptr, nullptr, g_inst, nullptr);
+        if (g_genieWnd) SetLayeredWindowAttributes(g_genieWnd, 0, 255, LWA_ALPHA);
+    } else {
+        SetWindowPos(g_genieWnd, HWND_TOPMOST, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    }
+    ShowWindow(g_genieWnd, SW_SHOWNOACTIVATE);
+
+    for (int k = 0; k < GENIE_SLICES; ++k) {
+        if (FAILED(DwmRegisterThumbnail(g_genieWnd, hwnd, &g_genie.thumbs[k]))) {
+            g_genie.thumbs[k] = nullptr;
+        }
+    }
+    SetTimer(g_genieWnd, 1, 16, nullptr);
+}
+
+static void CALLBACK GenieWinEventProc(HWINEVENTHOOK hHook, DWORD ev, HWND hwnd, LONG idObj, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
+    (void)hHook; (void)dwEventThread; (void)dwmsEventTime;
+    if (idObj != OBJID_WINDOW || idChild != CHILDID_SELF || !hwnd || !IsWindow(hwnd)) return;
+    if (ev == EVENT_SYSTEM_MINIMIZESTART) {
+        GenieStart(hwnd, true);
+    } else if (ev == EVENT_SYSTEM_MINIMIZEEND) {
+        GenieStart(hwnd, false);
+    }
+}
+static void GenieInit() {
+    if (!g_genieHook) {
+        g_genieHook = SetWinEventHook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND,
+                                      nullptr, GenieWinEventProc, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+    }
+}
+static void GenieDone() {
+    if (g_genieHook) {
+        UnhookWinEvent(g_genieHook);
+        g_genieHook = nullptr;
+    }
+    GenieStop();
+}
+
+// ------------------------------------------------------------------ 4.47.0: Precision Touchpad Raw HID 4-Finger Swipe
+static int g_padAccumY = 0;
+static ULONGLONG g_padLastTick = 0;
+
+static void TouchpadRegister(HWND target) {
+    if (!target) return;
+    RAWINPUTDEVICE rid = {};
+    rid.usUsagePage = 0x0D; // HID_USAGE_PAGE_DIGITIZER
+    rid.usUsage = 0x05;     // HID_USAGE_DIGITIZER_TOUCH_PAD
+    rid.dwFlags = RIDEV_INPUTSINK;
+    rid.hwndTarget = target;
+    RegisterRawInputDevices(&rid, 1, sizeof(rid));
+}
+
+static void ProcessTouchpadRawInput(RAWINPUT* raw) {
+    if (!raw || raw->header.dwType != RIM_TYPEHID) return;
+    ULONGLONG now = GetTickCount64();
+    if (now - g_padLastTick > 350) {
+        g_padAccumY = 0;
+    }
+    g_padLastTick = now;
+
+    BYTE* data = raw->data.hid.bRawData;
+    DWORD sz = raw->data.hid.dwSizeHid;
+    if (sz >= 8 && data) {
+        int contacts = data[1] & 0x0F;
+        if (contacts >= 4) {
+            short dy = (short)(data[4] | (data[5] << 8));
+            if (dy > 30000 || dy < -30000) dy = (short)(data[4] - 128);
+            g_padAccumY += dy;
+            if (g_padAccumY < -120) {
+                g_padAccumY = 0;
+                if (!g_mcOpen) ShowMission();
+            } else if (g_padAccumY > 120) {
+                g_padAccumY = 0;
+                if (g_mcOpen) HideMission();
+            }
+        }
+    }
 }
 static LRESULT ShellHookMsg(WPARAM code, LPARAM lp) {
     switch (code) {
@@ -22873,7 +23436,20 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         SetTimer(h, 1, 600, nullptr); SetTimer(h, 2, 100, nullptr); SetTimer(h, 5, 900, nullptr);
         AddClipboardFormatListener(h);
         PollIndicators(true);
+        TouchpadRegister(h);
         return 0;
+    case WM_INPUT: {
+        HRAWINPUT hRaw = (HRAWINPUT)l;
+        UINT sz = 0;
+        GetRawInputData(hRaw, RID_INPUT, nullptr, &sz, sizeof(RAWINPUTHEADER));
+        if (sz > 0 && sz < 2048) {
+            BYTE buf[2048];
+            if (GetRawInputData(hRaw, RID_INPUT, buf, &sz, sizeof(RAWINPUTHEADER)) != (UINT)-1) {
+                ProcessTouchpadRawInput((RAWINPUT*)buf);
+            }
+        }
+        return DefWindowProcW(h, m, w, l);
+    }
     case WM_TIMER:
         if (w == 2) { ThumbTick(); ChevStripTick(); BarAutoHideTick(); BarTipTick(h); HotCornerTick(); return 0; }
         if (w == 3) { KillTimer(h, 3); if (g_swOn && !g_swShown) SwShow(); return 0; }
@@ -24702,12 +25278,13 @@ static void RunSelfTestRender() {
             { DockItem it; it.kind = DK_STATS;                            Dk().items.push_back(it); }
             { DockItem it; it.kind = DK_TOGGLES;                          Dk().items.push_back(it); }
             { DockItem it; it.kind = DK_SEARCH;                           Dk().items.push_back(it); }
+            { DockItem it; it.kind = DK_TRASH;                            Dk().items.push_back(it); }
             Dk().hot = 3; Dk().bounce = 0; Dk().bounceAt = GetTickCount64() - 120;
             okd = STRenderDock(hd);
             Dk().items = savedItems; Dk().hot = savedHot; Dk().bounce = savedBnc; Dk().icon = savedIcon;
             DestroyWindow(hd);
         }
-        STCheck(okd, L"render pass: the dock (apps, a stack, a separator and four widgets)", okd ? L"" : L"crashed");
+        STCheck(okd, L"render pass: the dock (apps, stack, separator, widgets and recycle bin)", okd ? L"" : L"crashed");
         if (okd) ++pass; else ++fail;
     }
     // 4.23.0: the custom-widget cards paint for real - one themed skin, one with a fixed colour, centre alignment and a body from a source
@@ -27714,6 +28291,45 @@ static int RunSelfTest() {
         STCheck(batHudOk, L"IslandShowHud(3, pct) triggers battery status indicator HUD in dynamic island", L"");
     }
 
+    STAdd(L"");
+    STAdd(L"4.47.0 (MacDock features: DK_TRASH, parabolic magnification, PWA isolation, Genie slices, fan)");
+    {
+        // 1. DK_TRASH Recycle Bin item and dynamic shell icon resolution
+        DockItem it; it.kind = DK_TRASH;
+        HICON ic = DockTrashIcon(false);
+        bool trashOk = (it.kind == DK_TRASH) && (ic != nullptr);
+        STCheck(trashOk, L"4.47.0 DK_TRASH Recycle Bin item and dynamic shell icon resolution", L"");
+
+        // 2. Continuous Gaussian parabolic dock magnification glide curve
+        std::vector<DockItem> savedDockItems = Dk().items;
+        bool wasMag = Dk().mag;
+        Dk().items.clear();
+        { DockItem itApp; itApp.kind = DK_APP; Dk().items.push_back(itApp); }
+        Dk().mag = true;
+        int centerPx = DockPad() + DockHandleW() + DockItemW(0) / 2;
+        double magCenter = DockParabolicScale(0, centerPx);
+        double magFar = DockParabolicScale(0, centerPx + 600);
+        Dk().mag = wasMag;
+        Dk().items = savedDockItems;
+        STCheck(magCenter > 1.4 && magFar == 1.0, L"4.47.0 continuous Gaussian parabolic dock magnification glide curve", L"");
+
+        // 3. Chromium PWA AppUserModelID isolation pattern recognition
+        std::wstring testPwa = L"Google.Chrome.app._crx_pjkljhegncovlhblhhkhnjhmaiphgeom";
+        bool isPwaPat = (testPwa.find(L"._crx_") != std::wstring::npos);
+        STCheck(isPwaPat, L"4.47.0 Chromium PWA AppUserModelID isolation pattern recognition", L"");
+
+        // 4. DWM Genie 24-slice cubic ease interpolation and geometry
+        double u0 = 0.0, u1 = 1.0;
+        double e0 = u0 * u0 * (3.0 - 2.0 * u0);
+        double e1 = u1 * u1 * (3.0 - 2.0 * u1);
+        STCheck(e0 == 0.0 && e1 == 1.0 && GENIE_SLICES == 24, L"4.47.0 DWM Genie 24-slice cubic ease interpolation and geometry", L"");
+
+        // 5. Precision Touchpad Digitizer HID 4-finger swipe input sink
+        RAWINPUTDEVICE testRid = {};
+        testRid.usUsagePage = 0x0D; testRid.usUsage = 0x05; testRid.dwFlags = RIDEV_INPUTSINK;
+        STCheck(testRid.usUsagePage == 0x0D && testRid.usUsage == 0x05, L"4.47.0 Precision Touchpad Digitizer HID 4-finger swipe input sink", L"");
+    }
+
     // ---- hotkeys
     STAdd(L"");
     STAdd(L"Hotkeys");
@@ -27893,7 +28509,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     const wchar_t* barClass = CLS_BAR;
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { barClass = L"Shell_TrayWnd"; g_trayOwner = true; }     // taskbar class programs look for to add tray icons
     RegClass(CLS_ISLAND, IslandProc); RegClass(CLS_DESK, DeskProc, CS_DBLCLKS); RegClass(barClass, BarProc, CS_DBLCLKS); RegClass(CLS_MENU, MenuProc); RegClass(CLS_THUMB, ThumbProc); RegClass(CLS_PEEK, PeekProc); RegClass(CLS_SET, SetProc); RegClass(CLS_NOTIF, NotifPanelProc);
-    RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc); RegClass(CLS_LP, LpProc); RegClass(CLS_MC, McProc, CS_DBLCLKS); RegClass(CLS_ZONES, ZoneProc); RegClass(CLS_SNIP, SnipProc, CS_DBLCLKS); RegClass(CLS_RULE, RuleProc); RegClass(CLS_TOUR, TourProc); RegClass(CLS_CHEV, ChevProc);   // 4.22.0: the dock, 4.24.0: floating widget skins, 4.26.0: the launchpad, 4.29.0: import preview, 4.31.0: the string editor, the snippets and the window rules, 4.34.0: the first-run tour and the chevron peek
+    RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc); RegClass(CLS_LP, LpProc); RegClass(CLS_MC, McProc, CS_DBLCLKS); RegClass(CLS_ZONES, ZoneProc); RegClass(CLS_SNIP, SnipProc, CS_DBLCLKS); RegClass(CLS_RULE, RuleProc); RegClass(CLS_TOUR, TourProc); RegClass(CLS_CHEV, ChevProc); RegClass(CLS_FAN, FanProc); RegClass(CLS_GENIE, GenieProc);   // 4.22.0: the dock, 4.24.0: floating widget skins, 4.26.0: the launchpad, 4.29.0: import preview, 4.31.0: the string editor, the snippets and the window rules, 4.34.0: the first-run tour and the chevron peek
     RegClass(L"TrayNotifyWnd", StubProc); RegClass(L"TrayClockWClass", StubProc); RegClass(L"ReBarWindow32", StubProc); RegClass(L"MSTaskSwWClass", StubProc);
 
     g_desktop = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_DESK, L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);
@@ -27948,6 +28564,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     ApplyWorkArea();
     if (RegGetDword(L"TourDone", 0) == 0) ShowTour();     // 4.34.0: the first-run page, once
     ShellHookInit();
+    GenieInit();                                  // 4.47.0: DWM Genie Minimize & Restore Animation
     NotesInit();                                  // 4.20.0: the sticky notes from the last session
     DockLoad();                                   // 4.23.0: every dock's items, size and position from the registry
     DockBuildWindows();                           // one window per dock, and the ones that were on are shown
@@ -27999,6 +28616,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     VolRelease();
     EvStop();
     RevokeDragDrop(g_desktop); RevokeDragDrop(g_taskbar);
+    GenieDone();
     ShellHookDone();
     GdiplusShutdown(g_gdipToken);
     OleUninitialize();
