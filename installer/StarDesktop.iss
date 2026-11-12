@@ -92,6 +92,14 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{a
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "Start {#AppName} now (it opens as a shell next to, or instead of, Explorer - see the README)"; Flags: nowait postinstall skipifsilent unchecked; Check: not StarDesktopRunning
 
+[InstallDelete]
+; 4.48.0: an upgrade over an older install removes the previous version's executables left in {app}
+; (build.bat names its output StarDesktop-v<version>.exe, and a copy sometimes ended up here). They are
+; closed by PrepareToInstall first, and a shell registration that named one is repointed at {#AppExe}
+; in CurStepChanged, so nothing dangles after the files are gone.
+Type: files; Name: "{app}\StarDesktop-v*.exe"
+Type: files; Name: "{app}\StarDesktop32-v*.exe"
+
 [Code]
 const
   WinlogonKey = 'Software\Microsoft\Windows NT\CurrentVersion\Winlogon';
@@ -120,37 +128,57 @@ begin
   ShellWasRunning := StarDesktopRunning;
 end;
 
-{ Auto-close running shell instances before copying files so upgrade-on-top never hits locked files. }
+{ Auto-close every running StarDesktop (shell and watchdog, from any folder) before copying files so
+  upgrade-on-top never hits locked files. The desktop and taskbar windows get a clean WM_CLOSE first;
+  the watchdog may respawn the shell between the kill and the copy, so we keep killing and re-checking
+  until no instance is left - only then does the file copy start. }
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   hDesk, hBar: THandle;
   ResCode: Integer;
+  Wait: Integer;
 begin
   Result := '';
-  if StarDesktopRunning then
+  ShellWasRunning := ShellWasRunning or StarDesktopRunning;
+  hDesk := FindWindow('StarDesktopDesktop', '');
+  if hDesk <> 0 then PostMessage(hDesk, $0010, 0, 0);
+  hBar := FindWindow('StarDesktopTaskbar', '');
+  if hBar <> 0 then PostMessage(hBar, $0010, 0, 0);
+  Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
+  Sleep(250);
+  for Wait := 1 to 20 do
   begin
-    ShellWasRunning := True;
-    // Send WM_CLOSE ($0010) cleanly to shell windows first
-    hDesk := FindWindow('StarDesktopDesktop', '');
-    if hDesk <> 0 then PostMessage(hDesk, $0010, 0, 0);
-    hBar := FindWindow('StarDesktopTaskbar', '');
-    if hBar <> 0 then PostMessage(hBar, $0010, 0, 0);
-    Sleep(200);
-
-    // Force close any remaining instances or watchdog processes
+    Exec('cmd.exe', '/c tasklist /FO CSV 2>nul | find /i "StarDesktop.exe" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
+    if ResCode <> 0 then Break;                        // matches StarDesktop.exe and StarDesktop32.exe: nothing left
     Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
     Sleep(300);
   end;
+  Sleep(200);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   ResCode: Integer;
+  v: String;
+  app: String;
+  root: Integer;
 begin
-  // If the shell was closed during the upgrade, restart it automatically now that the new files are in place.
-  if (CurStep = ssPostInstall) and ShellWasRunning then
+  if CurStep = ssPostInstall then
   begin
-    Exec(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResCode);
+    // 4.48.0: an old registration may name a versioned exe inside {app} that this upgrade just removed
+    // (StarDesktop-v4.47.0.exe and friends are cleaned out below) - point it at the installed exe instead,
+    // so the next sign-in cannot land on a file that is no longer there.
+    app := ExpandConstant('{app}');
+    if RegQueryStringValue(HKCU, WinlogonKey, 'Shell', v) then
+      if (Pos(LowerCase(app), LowerCase(v)) > 0) and ((Pos('stardesktop-v', LowerCase(v)) > 0) or (Pos('stardesktop32-v', LowerCase(v)) > 0)) then
+        RegWriteStringValue(HKCU, WinlogonKey, 'Shell', app + '\{#AppExe}');
+    if IsWin64 then root := HKLM64 else root := HKLM;
+    if RegQueryStringValue(root, WinlogonKey, 'Shell', v) then
+      if (Pos(LowerCase(app), LowerCase(v)) > 0) and ((Pos('stardesktop-v', LowerCase(v)) > 0) or (Pos('stardesktop32-v', LowerCase(v)) > 0)) then
+        RegWriteStringValue(root, WinlogonKey, 'Shell', app + '\{#AppExe}');
+    // If the shell was closed during the upgrade, restart it automatically now that the new files are in place.
+    if ShellWasRunning then
+      Exec(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResCode);
   end;
 end;
 

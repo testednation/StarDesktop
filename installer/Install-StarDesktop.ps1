@@ -62,7 +62,11 @@ try {
         }
         # 2. stop the program, remove shortcuts, the uninstall entry and the files
         Get-Process -Name 'StarDesktop', 'StarDesktop32' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-        Start-Sleep -Milliseconds 800
+        for ($i = 0; $i -lt 20; ++$i) {                      # wait until every instance is really gone (the watchdog may respawn)
+            if (-not (Get-Process -Name 'StarDesktop', 'StarDesktop32' -ErrorAction SilentlyContinue)) { break }
+            Get-Process -Name 'StarDesktop', 'StarDesktop32' -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Milliseconds 400
+        }
         Remove-Item -LiteralPath $lnkStart, $lnkDesk -Force -ErrorAction SilentlyContinue
         Remove-Item -LiteralPath $uninstKey -Recurse -Force -ErrorAction SilentlyContinue
         Add-Type -AssemblyName System.Windows.Forms
@@ -89,8 +93,29 @@ try {
     else { throw 'StarDesktop.exe was not found. Run build.bat (or build32.bat) first.' }
     if (-not $is64 -and $src -eq $src64) { throw 'This is 32-bit Windows: build the 32-bit version with build32.bat.' }
 
-    Get-Process -Name 'StarDesktop', 'StarDesktop32' -ErrorAction SilentlyContinue | ForEach-Object {
-        throw 'StarDesktop is running. Exit it first (right-click the taskbar > Exit StarDesktop), then run the installer again.'
+    # close every running instance automatically (shell + watchdog, any folder): a clean WM_CLOSE to the
+    # shell windows first, then force, then wait until all of them are really gone - the watchdog may
+    # respawn the shell between kills, so the loop keeps killing until tasklist comes up empty.
+    $wasRunning = [bool](Get-Process -Name 'StarDesktop', 'StarDesktop32' -ErrorAction SilentlyContinue)
+    if ($wasRunning) {
+        Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class SdWin {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern IntPtr FindWindow(string cls, string title);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+}
+'@
+        foreach ($cls in @('StarDesktopDesktop', 'StarDesktopTaskbar')) {
+            $h = [SdWin]::FindWindow($cls, $null)
+            if ($h -ne [IntPtr]::Zero) { [SdWin]::PostMessage($h, 0x0010, [IntPtr]::Zero, [IntPtr]::Zero) | Out-Null }
+        }
+    }
+    for ($i = 0; $i -lt 20; ++$i) {
+        $left = Get-Process -Name 'StarDesktop', 'StarDesktop32' -ErrorAction SilentlyContinue
+        if (-not $left) { break }
+        $left | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Milliseconds 400
     }
 
     New-Item -ItemType Directory -Path $Dir -Force | Out-Null
@@ -102,6 +127,26 @@ try {
     }
     Copy-Item -LiteralPath (Join-Path $root 'assets\StarDesktop.ico') -Destination $Dir -Force
     Copy-Item -LiteralPath $PSCommandPath -Destination (Join-Path $Dir 'Install-StarDesktop.ps1') -Force
+    # 4.48.0: an upgrade removes the previous version's executables left in the folder (build.bat names its
+    # output StarDesktop-v<version>.exe), and a shell registration that named one is pointed at the new exe
+    Get-ChildItem -Path $Dir -Filter 'StarDesktop*-v*.exe' -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+    $appL = $Dir.ToLower()
+    $repair = {
+        $v = $_.GetValue('Shell')
+        if ($v) {
+            $lv = $v.ToString().ToLower()
+            if ($lv.Contains($appL) -and ($lv.Contains('stardesktop-v') -or $lv.Contains('stardesktop32-v'))) {
+                $_.SetValue('Shell', $exe)
+                Write-Host 'The shell registration named an old versioned exe; it now points at the installed one.'
+            }
+        }
+    }
+    $hkcuW = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey($winlogon, $true)
+    if ($hkcuW) { $hkcuW | ForEach-Object $repair; $hkcuW.Close() }
+    $view = if ([Environment]::Is64BitOperatingSystem) { [Microsoft.Win32.RegistryView]::Registry64 } else { [Microsoft.Win32.RegistryView]::Registry32 }
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, $view)
+    $kL = $base.OpenSubKey($winlogon, $true)
+    if ($kL) { $kL | ForEach-Object $repair; $kL.Close() }
     $ico = Join-Path $Dir 'StarDesktop.ico'
 
     New-Shortcut $lnkStart $exe $ico
@@ -120,6 +165,10 @@ try {
 
     Write-Host "StarDesktop $ver was installed to $Dir"
     Write-Host 'Start it from the Start menu. To use it as your shell, see the README (section 7).'
+    if ($wasRunning) {
+        Start-Process -FilePath $exe
+        Write-Host 'StarDesktop was running before the install; it has been started again with the new version.'
+    }
 }
 catch {
     Write-Host ('Failed: ' + $_.Exception.Message) -ForegroundColor Red
