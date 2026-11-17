@@ -941,7 +941,10 @@ static void PlaceBar() {
     int y = BarY();
     if (g_autoHide && g_barHidden) y = g_barTop ? -(TASKBAR_H - 2) : g_scrH - 2;     // leave a 2px strip to catch the pointer
     SetWindowPos(g_taskbar, HWND_TOPMOST, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE);
-    if (g_barBlur) SetWindowPos(g_barBlur, g_taskbar, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE);  // just behind the layered bar
+    if (g_barBlur) {
+        if (g_autoHide && g_barHidden) ShowWindow(g_barBlur, SW_HIDE);
+        else { SetWindowPos(g_barBlur, g_taskbar, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE); BarBlurSync(); }
+    }
     InvalidateRect(g_taskbar, nullptr, FALSE);
 }
 // popup menu that opens away from the taskbar, whichever edge it is on
@@ -1184,14 +1187,14 @@ static void ToggleBarTransparency() { SetBarOpacity(g_barOpacity >= 100 ? g_barS
 static void SetBarScheme(int s) {
     g_barScheme = (s < 0 || s > 9) ? 0 : s; RegSetDword(L"BarScheme", (DWORD)g_barScheme);
     g_barThemeOn = true; RegSetDword(L"BarThemeOn", 1);          // choosing a colour switches the taskbar colours on
-    InvalidateBar(); if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
+    BarBlurSync(); InvalidateBar(); if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
     if (g_menuMode == 1) MenuLookChanged();
 }
 static void NextBarScheme(int dir) { SetBarScheme((g_barScheme + dir + 9) % 9); }      // cycles theme default .. accent
 static void SetBarThemeOn(bool on) {
     if (on && g_barScheme == 0) { g_barScheme = 8; RegSetDword(L"BarScheme", 8); }          // nothing chosen yet: start with the accent colour so the switch shows something
     g_barThemeOn = on; RegSetDword(L"BarThemeOn", on ? 1 : 0);
-    InvalidateBar(); if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
+    BarBlurSync(); InvalidateBar(); if (g_lookWnd) InvalidateRect(g_lookWnd, nullptr, FALSE);
     if (g_menuMode == 1) MenuLookChanged();
 }
 
@@ -23868,7 +23871,7 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (PtInRect(&rG0, pt) || PtInRect(&rG1, pt)) {
                 g_barAero = PtInRect(&rG1, pt); g_menuAero = g_barAero;
                 RegSetDword(L"BarAero", g_barAero ? 1 : 0); RegSetDword(L"MenuAero", g_menuAero ? 1 : 0);
-                RefreshTheme(); InvalidateBar(); InvalidateRect(h, nullptr, FALSE); return 0;
+                BarBlurSync(); RefreshTheme(); InvalidateBar(); InvalidateRect(h, nullptr, FALSE); return 0;
             }
 
             // Row 2: Accent Swatches
@@ -27619,6 +27622,7 @@ static void RunSelfTestRender() {
             int tints = aero ? 5 : 1;
             for (int tint = 0; tint < tints; ++tint) {
                 g_barAero = g_menuAero = (aero != 0);
+                BarBlurSync();
                 g_metro = (metro != 0);
                 g_aeroTint = tint;
                 g_barH = g_metro ? 56 : 40;
@@ -27636,7 +27640,7 @@ static void RunSelfTestRender() {
             }
         }
     }
-    g_widgetsOn = false; g_metro = false; g_barAero = g_menuAero = false; g_aeroTint = 0;
+    g_widgetsOn = false; g_metro = false; g_barAero = g_menuAero = false; g_aeroTint = 0; BarBlurSync();
     STInfo(L"render passes", std::to_wstring(pass) + L" ok, " + std::to_wstring(fail) + L" failed");
     // 4.19.0: the Windows 7 / OpenShell menu paints for real, in both left-column states and with and without Aero
     for (int wp = 0; wp <= 1; ++wp) {
@@ -28167,7 +28171,7 @@ static void RunSelfTestRender() {
         int sk = g_barSkin, vd = g_vdCount, bh = g_barH;
         bool ctr = g_barCenter, aero = g_barAero;
         std::vector<Btn> svBtns = g_btns;
-        g_barAero = false; g_vdCount = 1; g_barH = 56;
+        g_barAero = false; BarBlurSync(); g_vdCount = 1; g_barH = 56;
         g_btns.clear();
         for (int i = 0; i < 2; ++i) { Btn b = {}; b.pin = -1; b.title = L"Window"; g_btns.push_back(b); }
         MoveWindow(hbar, 0, 0, 1280, 56, FALSE);
@@ -28196,7 +28200,14 @@ static void RunSelfTestRender() {
                 Bitmap barBmp(g_barDibW, g_barDibH, g_barDibW * 4, PixelFormat32bppPARGB, (BYTE*)g_barBits);
                 SavePng(&barBmp, shotp);
             } }
-        g_barSkin = sk; g_barCenter = ctr; g_barAero = aero; g_vdCount = vd; g_barH = bh;
+        // 4.52.0: exercise the Acrylic blur-on alpha path in BarRender (blurOn = true)
+        { int savedOp = g_barOpacity; g_barAero = true; g_barOpacity = 70; BarBlurSync();
+          g_barSkin = 0; g_barCenter = false;
+          ok = STRenderBar(hbar);
+          STCheck(ok, L"render pass: the Acrylic blur-behind taskbar (opacity 70, Aero on)", ok ? L"" : L"render fault");
+          if (ok) ++pass; else ++fail;
+          g_barOpacity = savedOp; }
+        g_barSkin = sk; g_barCenter = ctr; g_barAero = aero; BarBlurSync(); g_vdCount = vd; g_barH = bh;
         g_btns = svBtns; g_startRect = {};
     }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
@@ -30317,7 +30328,7 @@ static int RunSelfTest() {
         bool luna = g_barScheme == 9 && g_barCustom == RGB(0x24,0x5E,0xD6) && g_themeMode == 1;
         ApplyThemePack(5);                                                   // Windows 11 - Dark (4.42.0 moved the packs: 3 is Vista now)
         bool w11 = g_themeMode == 0 && g_barAero;
-        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa; SetUIMode(ou); RefreshTheme();
+        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa; BarBlurSync(); SetUIMode(ou); RefreshTheme();
         STCheck(luna && w11, L"a theme pack applies its bundled scheme, custom colour, light/dark and aero", L"");
     }
     {
@@ -30441,7 +30452,7 @@ static int RunSelfTest() {
         bool luna = g_barSkin == 1 && !g_barCenter;
         ApplyThemePack(4);                                                   // Windows 11 - Light (4.42.0: 3 is the Vista pack now)
         bool w11 = g_barSkin == 4 && g_barCenter;
-        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa;
+        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa; BarBlurSync();
         g_barSkin = osk; g_barCenter = octr; SetUIMode(ou); RefreshTheme();
         RegSetDword(L"BarSkin", (DWORD)osk); RegSetDword(L"BarCenter", octr ? 1 : 0);
         STCheck(luna && w11, L"the packs apply the faithful look: Luna the gradient, Windows 11 the centred bar", L"");
@@ -30601,7 +30612,7 @@ static int RunSelfTest() {
         bool xpPack = UIMode() == 3 && g_barSkin == 1;
         ApplyThemePack(3);
         bool vPack = UIMode() == 4 && g_barSkin == 5 && g_barAero;
-        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa;
+        g_barScheme = ob; g_themeMode = om; g_barCustom = oc; g_menuCustom = mc; g_barAero = oa; BarBlurSync();
         g_barSkin = osk; g_barCenter = octr; SetUIMode(ou); RefreshTheme();
         RegSetDword(L"BarSkin", (DWORD)osk); RegSetDword(L"BarCenter", octr ? 1 : 0);
         STCheck(xpPack && vPack, L"the packs apply the full looks: XP its menu and Luna bar, Vista its menu and dark skin", L"");
