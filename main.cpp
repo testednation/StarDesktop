@@ -112,6 +112,7 @@ static const COLORREF C_BLUE    = RGB(0x00,0x7A,0xCC);
 static COLORREF C_TEXT    = RGB(0xE0,0xE0,0xE0);
 static COLORREF C_MUTED   = RGB(0x85,0x85,0x85);
 
+static bool g_metroDesk = false;       // 4.53.0: Win8-style app tile grid on the desktop
 static bool g_metro    = false;        // Metro tablet mode: bigger targets everywhere
 static bool g_win7     = false;        // 4.19.0: Windows 7 / OpenShell-style two-column start menu (menu-only layout; the rest of the shell stays classic-sized)
 static bool g_xp       = false;        // 4.42.0: the Windows XP two-column start menu (Luna blues, green All Programs pill, no idle search field)
@@ -6789,6 +6790,8 @@ enum {
     T_D_CRASH, T_D_CRASH_H, T_D_HANG, T_D_SAFE, T_D_SAFE_H, T_D_OVERLAYS, T_D_OVERLAYS_H,
     T_D_RESTART, T_D_RESTART_H, T_D_UPDATE, T_D_UPDATE_H,
     T_D_ISLAND, T_D_ISLAND_H,
+    T_D_FLIP3D, T_D_FLIP3D_H,
+    T_D_METROTILES, T_D_METROTILES_H,
     T_O_DARK, T_O_LIGHT, T_O_FOLLOW, T_O_EXPLORER, T_O_CUSTOM, T_O_VD_OFF, T_O_TOP, T_O_BOTTOM,
     T_O_ENGLISH, T_O_CHINESE,
     T_K_RESET, T_K_PRESS,
@@ -6857,9 +6860,13 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_RESTART       */ { L"Restart StarDesktop now", L"\u7acb\u5373\u91cd\u542f StarDesktop" },
     /* T_D_RESTART_H     */ { L"Ctrl+Alt+R", L"Ctrl+Alt+R" },
     /* T_D_UPDATE        */ { L"Check for updates at startup", L"\u542f\u52a8\u65f6\u68c0\u67e5\u66f4\u65b0" },
-    /* T_D_UPDATE_H      */ { L"opt-in, needs an update source", L"\u9700\u8981\u81ea\u613f\u5f00\u542f\u5e76\u8bbe\u7f6e\u66f4\u65b0\u6e90" },
+    /* T_D_UPDATE_H      */ { L"checks gitflic.ru on startup", L"\u542f\u52a8\u65f6\u68c0\u67e5 gitflic.ru" },
     /* T_D_ISLAND        */ { L"Dynamic island (media pill)", L"\u7075\u52a8\u5c9b (\u5a92\u4f53\u80f6\u56ca)" },
     /* T_D_ISLAND_H      */ { L"floating now-playing pill at top of screen", L"\u5c4f\u5e55\u9876\u90e8\u6d6e\u52a8\u64ad\u653e\u80f6\u56ca" },
+    /* T_D_FLIP3D        */ { L"3D Flip Alt+Tab (Vista-style cascade)", L"3D \u7ffb\u8f6c Alt+Tab\uff08Vista \u98ce\u683c\u53e0\u5c42\uff09" },
+    /* T_D_FLIP3D_H      */ { L"stacked window cards instead of a grid", L"\u7a97\u53e3\u5361\u7247\u5806\u53e0\u800c\u975e\u7f51\u683c" },
+    /* T_D_METROTILES    */ { L"Metro tiles on desktop", L"\u684c\u9762 Metro \u78c1\u8d34" },
+    /* T_D_METROTILES_H  */ { L"Win8-style app tile grid on the desktop", L"Win8 \u98ce\u683c\u684c\u9762\u78c1\u8d34\u7f51\u683c" },
     /* T_O_DARK          */ { L"Dark", L"\u6df1\u8272" },
     /* T_O_LIGHT         */ { L"Light", L"\u6d45\u8272" },
     /* T_O_FOLLOW        */ { L"Follow Windows", L"\u8ddf\u968f Windows" },
@@ -13058,10 +13065,36 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
         HGDIOBJ old = SelectObject(mem, bmp);
         if (!g_wallCache || (int)g_wallCache->GetWidth() != r.right || (int)g_wallCache->GetHeight() != r.bottom) BuildWallCache(r.right, r.bottom);
-        {   // pass 1: wallpaper + selection boxes
+        {   // pass 1: wallpaper + selection boxes + metro tiles
             Graphics g(mem);
             g.DrawImage(g_wallCache, (INT)0, (INT)0, (INT)r.right, (INT)r.bottom);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
+            if (g_metroDesk && !g_apps.empty()) {
+                // 4.53.0: Win8-style tile grid on the right half of the desktop
+                int tileS = imin(120, imax(80, (r.right / 2 - 60) / 4));
+                int gap = 6, pad = 30;
+                int cols = imax(1, (r.right / 2 - 2 * pad + gap) / (tileS + gap));
+                int ox = r.right - pad - cols * (tileS + gap) + gap;
+                int oy = pad + (g_barTop ? TASKBAR_H : 0);
+                int maxRows = imax(1, (r.bottom - oy - pad - (g_barTop ? 0 : TASKBAR_H) + gap) / (tileS + gap));
+                int cap = imin((int)g_apps.size(), cols * maxRows);
+                for (int i = 0; i < cap; ++i) {
+                    int col = i % cols, row = i / cols;
+                    int tx = ox + col * (tileS + gap), ty = oy + row * (tileS + gap);
+                    COLORREF tc = MetroTileColor(i);
+                    { SolidBrush b(ToColor(tc)); g.FillRectangle(&b, tx, ty, tileS, tileS); }
+                    if (g_apps[i].icon) {
+                        int ic = imin(tileS - 32, 48);
+                        DrawIconEx(mem, tx + (tileS - ic) / 2, ty + (tileS - ic) / 2 - 8, g_apps[i].icon, ic, ic, 0, nullptr, DI_NORMAL);
+                    }
+                }
+                // tile labels (pass over GDI icons)
+                for (int i = 0; i < cap; ++i) {
+                    int col = i % cols, row = i / cols;
+                    int tx = ox + col * (tileS + gap), ty = oy + row * (tileS + gap);
+                    DrawTextC(g, g_apps[i].label, RGB(255, 255, 255), RectF((REAL)(tx + 4), (REAL)(ty + tileS - 22), (REAL)(tileS - 8), 18.f), 8.f, false, StringAlignmentNear);
+                }
+            }
             if (g_deskGroup == 4) for (auto& fe : g_fences) {   // 4.33.0: fence bodies - a translucent box with a grip in the corner
                 if (fe.page != g_deskPage || fe.rolled) continue;
                 int fw = fe.rc.right - fe.rc.left, fh = fe.rc.bottom - fe.rc.top;
@@ -13330,6 +13363,26 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0; }
     case WM_LBUTTONDBLCLK: {
+        // 4.53.0: Metro tile click
+        if (g_metroDesk && !g_apps.empty()) {
+            RECT cr; GetClientRect(h, &cr);
+            int tileS = imin(120, imax(80, (cr.right / 2 - 60) / 4));
+            int gap = 6, pad = 30;
+            int cols = imax(1, (cr.right / 2 - 2 * pad + gap) / (tileS + gap));
+            int ox = cr.right - pad - cols * (tileS + gap) + gap;
+            int oy = pad + (g_barTop ? TASKBAR_H : 0);
+            int maxRows = imax(1, (cr.bottom - oy - pad - (g_barTop ? 0 : TASKBAR_H) + gap) / (tileS + gap));
+            int cap = imin((int)g_apps.size(), cols * maxRows);
+            int mx = (short)LOWORD(l), my = (short)HIWORD(l);
+            for (int i = 0; i < cap; ++i) {
+                int col = i % cols, row = i / cols;
+                int tx = ox + col * (tileS + gap), ty = oy + row * (tileS + gap);
+                if (mx >= tx && mx < tx + tileS && my >= ty && my < ty + tileS) {
+                    ShellExecuteW(nullptr, L"open", g_apps[i].target.c_str(), g_apps[i].args.c_str(), nullptr, SW_SHOWNORMAL);
+                    return 0;
+                }
+            }
+        }
         int hi = HdrAt((short)LOWORD(l), (short)HIWORD(l));
         if (hi >= 0) {
             if (hi < (int)g_hdrs.size() && g_hdrs[hi].mode == 4) return 0;     // 4.33.0: a fence bar rolls on a single click
@@ -14322,6 +14375,7 @@ struct SwItem { HWND hwnd; std::wstring title, exe; HICON icon; HTHUMBNAIL thumb
 static std::vector<SwItem> g_sw;
 static std::vector<SwItem> g_swAll;                     // 4.51.0: unfiltered windows list for search filter
 static std::wstring g_swFilter;                         // 4.51.0: dynamic search query
+static bool g_swFlip3D = false;                       // 4.53.0: Vista-style 3D flip cascade instead of the flat grid
 static bool g_swOn = false, g_swShown = false;
 static int g_swSel = 0, g_swHot = -1, g_swCols = 1;
 static int g_swPW = 0, g_swPH = 0;
@@ -14355,6 +14409,29 @@ static void SwLayout() {
     SwStyleApply();                                       // 4.31.0: the style of the current UI mode
     const SwStyle& st = g_swStyle;
     int n = (int)g_sw.size();
+    if (g_swFlip3D) {
+        // 4.53.0: Vista-style 3D flip cascade — cards stacked diagonally, selected one in front
+        int cardW = imin(g_scrW * 55 / 100, 640), cardH = cardW * 9 / 16;
+        int cap = imin(n, 12);
+        while ((int)g_sw.size() > cap) { if (g_sw.back().thumb) DwmUnregisterThumbnail(g_sw.back().thumb); g_sw.pop_back(); }
+        n = (int)g_sw.size();
+        g_swPW = g_scrW * 80 / 100; g_swPH = g_scrH * 80 / 100;
+        g_swCols = n;
+        int stepX = n > 1 ? imin(60, (g_swPW - cardW - 40) / imax(1, n - 1)) : 0;
+        int stepY = n > 1 ? imin(30, (g_swPH - cardH - 80) / imax(1, n - 1)) : 0;
+        int baseX = 20, baseY = 20;
+        for (int i = 0; i < n; ++i) {
+            int depth = i;  // back-to-front: 0 = furthest back
+            if (i == g_swSel) depth = n - 1;  // selected goes to front
+            else if (i > g_swSel) depth = i - 1;
+            g_sw[i].rc.left = baseX + depth * stepX;
+            g_sw[i].rc.top = baseY + depth * stepY;
+            g_sw[i].rc.right = g_sw[i].rc.left + cardW;
+            g_sw[i].rc.bottom = g_sw[i].rc.top + cardH;
+        }
+        if (g_swSel >= n) g_swSel = imax(0, n - 1);
+        return;
+    }
     int maxCols = imax(1, (g_scrW - 2 * st.pad - 80 + st.gap) / (st.tw + st.gap));
     if (maxCols > 7) maxCols = 7;
     int maxRows = imax(1, (g_scrH - 2 * st.pad - st.foot - 140 + st.gap) / (st.th + st.gap));
@@ -14419,23 +14496,43 @@ static void SwBuild() {
 }
 
 static void SwApplyThumbs() {
-    for (auto& s : g_sw) {
-        if (s.thumb) { DwmUnregisterThumbnail(s.thumb); s.thumb = nullptr; }
+    // In flip 3D mode, draw cards back-to-front: z-order the DWM thumbnails so front cards cover back ones.
+    // We set up all thumbnails, then DWM composites them in registration order.
+    // To get correct z-ordering we register in display order (back to front).
+    std::vector<int> order;
+    int n = (int)g_sw.size();
+    if (g_swFlip3D && n > 0) {
+        for (int i = 0; i < n; ++i) if (i != g_swSel) order.push_back(i);
+        order.push_back(g_swSel);  // selected = front
+    } else { for (int i = 0; i < n; ++i) order.push_back(i); }
+
+    for (auto& s : g_sw) { if (s.thumb) { DwmUnregisterThumbnail(s.thumb); s.thumb = nullptr; } }
+
+    for (int idx : order) {
+        SwItem& s = g_sw[idx];
         if (s.minimized || !IsWindow(s.hwnd)) continue;
         HTHUMBNAIL th = nullptr;
         if (FAILED(DwmRegisterThumbnail(g_swWnd, s.hwnd, &th)) || !th) continue;
         SIZE src = { 0, 0 };
         DwmQueryThumbnailSourceSize(th, &src);
         if (src.cx < 2 || src.cy < 2) { DwmUnregisterThumbnail(th); continue; }
-        double sc = (double)g_swStyle.thumbW / src.cx, s2 = (double)g_swStyle.thumbH / src.cy;
-        if (s2 < sc) sc = s2;
-        if (sc > 1.0) sc = 1.0;
-        int dw = imax(1, (int)(src.cx * sc)), dh = imax(1, (int)(src.cy * sc));
-        int ox = s.rc.left + 8 + (g_swStyle.thumbW - dw) / 2, oy = s.rc.top + 8 + (g_swStyle.thumbH - dh) / 2;
+        int areaW, areaH, ox, oy;
+        if (g_swFlip3D) {
+            int cw = s.rc.right - s.rc.left - 8, ch = s.rc.bottom - s.rc.top - 8;
+            double sc = (double)cw / src.cx, s2 = (double)ch / src.cy;
+            if (s2 < sc) sc = s2; if (sc > 1.0) sc = 1.0;
+            areaW = imax(1, (int)(src.cx * sc)); areaH = imax(1, (int)(src.cy * sc));
+            ox = s.rc.left + 4 + (cw - areaW) / 2; oy = s.rc.top + 4 + (ch - areaH) / 2;
+        } else {
+            double sc = (double)g_swStyle.thumbW / src.cx, s2 = (double)g_swStyle.thumbH / src.cy;
+            if (s2 < sc) sc = s2; if (sc > 1.0) sc = 1.0;
+            areaW = imax(1, (int)(src.cx * sc)); areaH = imax(1, (int)(src.cy * sc));
+            ox = s.rc.left + 8 + (g_swStyle.thumbW - areaW) / 2; oy = s.rc.top + 8 + (g_swStyle.thumbH - areaH) / 2;
+        }
         DWM_THUMBNAIL_PROPERTIES tp = {};
         tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
-        tp.rcDestination.left = ox; tp.rcDestination.top = oy; tp.rcDestination.right = ox + dw; tp.rcDestination.bottom = oy + dh;
-        tp.fVisible = TRUE; tp.opacity = 255;
+        tp.rcDestination.left = ox; tp.rcDestination.top = oy; tp.rcDestination.right = ox + areaW; tp.rcDestination.bottom = oy + areaH;
+        tp.fVisible = TRUE; tp.opacity = (idx == g_swSel || !g_swFlip3D) ? 255 : 200;
         DwmUpdateThumbnailProperties(th, &tp);
         s.thumb = th;
     }
@@ -14484,6 +14581,7 @@ static void SwStep(int dir, bool sticky) {
     if (!n) return;
     g_swSel = ((g_swSel + dir) % n + n) % n;
     if (!g_swShown) { KillTimer(g_taskbar, 3); SwShow(); }
+    else if (g_swFlip3D) { SwLayout(); SwApplyThumbs(); InvalidateRect(g_swWnd, nullptr, FALSE); }
     else InvalidateRect(g_swWnd, nullptr, FALSE);
 }
 
@@ -14514,19 +14612,32 @@ static void SwNav(UINT vk, LPARAM isChar = 0) {
     int n = (int)g_sw.size();
     if (!g_swOn || !n) return;
     int s = g_swSel;
-    if (vk == VK_LEFT) s = (s + n - 1) % n;
-    else if (vk == VK_RIGHT) s = (s + 1) % n;
-    else if (vk == VK_UP) { if (s - g_swCols >= 0) s -= g_swCols; }
-    else if (vk == VK_DOWN) { if (s + g_swCols < n) s += g_swCols; }
-    else if (vk == VK_DELETE) { SwCloseWindowAt(s); return; }
+    if (g_swFlip3D) {
+        if (vk == VK_LEFT || vk == VK_UP) s = (s + n - 1) % n;
+        else if (vk == VK_RIGHT || vk == VK_DOWN) s = (s + 1) % n;
+        else if (vk == VK_DELETE) { SwCloseWindowAt(s); return; }
+    } else {
+        if (vk == VK_LEFT) s = (s + n - 1) % n;
+        else if (vk == VK_RIGHT) s = (s + 1) % n;
+        else if (vk == VK_UP) { if (s - g_swCols >= 0) s -= g_swCols; }
+        else if (vk == VK_DOWN) { if (s + g_swCols < n) s += g_swCols; }
+        else if (vk == VK_DELETE) { SwCloseWindowAt(s); return; }
+    }
     g_swSel = s;
     if (!g_swShown) { KillTimer(g_taskbar, 3); SwShow(); }
+    else if (g_swFlip3D) { SwLayout(); SwApplyThumbs(); InvalidateRect(g_swWnd, nullptr, FALSE); }
     else InvalidateRect(g_swWnd, nullptr, FALSE);
 }
 
 static int SwHit(int x, int y) {
     POINT p = { x, y };
-    for (size_t i = 0; i < g_sw.size(); ++i) if (PtInRect(&g_sw[i].rc, p)) return (int)i;
+    if (g_swFlip3D) {
+        // front card (selected) first, then back-to-front
+        if (g_swSel >= 0 && g_swSel < (int)g_sw.size() && PtInRect(&g_sw[g_swSel].rc, p)) return g_swSel;
+        for (int i = (int)g_sw.size() - 1; i >= 0; --i) if (i != g_swSel && PtInRect(&g_sw[i].rc, p)) return i;
+    } else {
+        for (size_t i = 0; i < g_sw.size(); ++i) if (PtInRect(&g_sw[i].rc, p)) return (int)i;
+    }
     return -1;
 }
 
@@ -14539,6 +14650,37 @@ static LRESULT CALLBACK SwitchProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
         HGDIOBJ old = SelectObject(mem, bmp);
         const SwStyle& st = g_swStyle;   // 4.31.0: the metrics of the current shell style
+        if (g_swFlip3D) {
+            // 4.53.0: Vista-style 3D flip — dark translucent backdrop, card frames drawn back-to-front
+            Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias);
+            { SolidBrush bg(Color(200, 10, 10, 14)); g.FillRectangle(&bg, 0, 0, r.right, r.bottom); }
+            // draw cards back-to-front: non-selected first, then selected
+            std::vector<int> drawOrder;
+            for (int i = 0; i < (int)g_sw.size(); ++i) if (i != g_swSel) drawOrder.push_back(i);
+            drawOrder.push_back(g_swSel);
+            for (int idx : drawOrder) {
+                const SwItem& s = g_sw[idx]; bool sel = idx == g_swSel;
+                int cw = s.rc.right - s.rc.left, ch = s.rc.bottom - s.rc.top;
+                // card shadow
+                { SolidBrush sh(Color(sel ? 100 : 60, 0, 0, 0)); g.FillRectangle(&sh, s.rc.left + 6, s.rc.top + 6, cw, ch); }
+                // card body
+                { SolidBrush cb(ToColor(sel ? C_BG : C_PANEL, sel ? 255 : 220)); g.FillRectangle(&cb, s.rc.left, s.rc.top, cw, ch); }
+                if (sel) { Pen p(ToColor(C_ACCENT), 3.f); g.DrawRectangle(&p, s.rc.left, s.rc.top, cw - 1, ch - 1); }
+                else { Pen p(Color(100, 128, 128, 128), 1.f); g.DrawRectangle(&p, s.rc.left, s.rc.top, cw - 1, ch - 1); }
+                // title bar
+                { SolidBrush tb(Color(sel ? 180 : 120, GetRValue(C_ACCENT), GetGValue(C_ACCENT), GetBValue(C_ACCENT)));
+                  g.FillRectangle(&tb, s.rc.left + 1, s.rc.top + 1, cw - 2, 28); }
+                if (s.icon) DrawIconEx(mem, s.rc.left + 6, s.rc.top + 5, s.icon, 20, 20, 0, nullptr, DI_NORMAL);
+                DrawTextC(g, s.title.empty() ? s.exe : s.title, RGB(255, 255, 255), RectF((REAL)(s.rc.left + 30), (REAL)(s.rc.top + 5), (REAL)(cw - 40), 20.f), 10.f, true);
+            }
+            // footer: selected window name
+            if (g_swSel >= 0 && g_swSel < (int)g_sw.size()) {
+                const SwItem& s = g_sw[g_swSel];
+                DrawTextC(g, s.title.empty() ? s.exe : s.title, RGB(255, 255, 255), RectF(20.f, (REAL)(r.bottom - 40), (REAL)(r.right - 40), 30.f), 13.f, true, StringAlignmentCenter);
+                wchar_t sub[128]; swprintf_s(sub, L"%s   -   %d of %d", s.exe.c_str(), g_swSel + 1, (int)g_sw.size());
+                DrawTextC(g, sub, C_MUTED, RectF(20.f, (REAL)(r.bottom - 20), (REAL)(r.right - 40), 18.f), 9.f, false, StringAlignmentCenter);
+            }
+        } else {
         {   // pass 1: panel, tiles, close buttons
             Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias);
             FillRectC(g, C_PANEL, 0, 0, r.right, r.bottom);
@@ -14597,6 +14739,7 @@ static LRESULT CALLBACK SwitchProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawTextC(g, q, C_ACCENT, RectF((REAL)(r.right / 2 - 105), 8.f, 210.f, 20.f), 9.f, true, StringAlignmentCenter);
             }
         }
+        } // end else (non-flip3D)
         BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
         EndPaint(h, &ps); return 0; }
@@ -16719,7 +16862,7 @@ static std::vector<StHit> g_stRes;                            // the search resu
 static const int ST_TAB_IDS[5] = { T_TAB_GENERAL, T_TAB_TASKBAR, T_TAB_DESKTOP, T_TAB_KEYS, T_TAB_ABOUT };
 // row types: 0 toggle, 1 button, 3 choice (cycle), 4 stepper (cycle); label / hint are string-table ids (-1 = none)
 struct SetRow { int label; int hint; int type; int nOpts; };
-static const SetRow ST_ROWS[3][12] = {
+static const SetRow ST_ROWS[3][14] = {
     {   // General
         { T_G_THEME,      T_G_THEME_H,      3, 3 },
         { T_G_ACCENT,     T_G_ACCENT_H,     0, 0 },
@@ -16754,10 +16897,12 @@ static const SetRow ST_ROWS[3][12] = {
         { T_D_THUMBCACHE, T_D_THUMBCACHE_H, 1, 0 },
         { T_D_CACHEBOTH,  T_D_CACHEBOTH_H,  1, 0 },
         { T_D_ISLAND,     T_D_ISLAND_H,     0, 0 },   // 4.43.0: dynamic island toggle
+        { T_D_FLIP3D,    T_D_FLIP3D_H,    0, 0 },   // 4.53.0: 3D flip Alt+Tab
+        { T_D_METROTILES, T_D_METROTILES_H, 0, 0 },   // 4.53.0: Metro tiles on desktop
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
-static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 12; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
+static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 14; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
 static int ST_NRows(int tab) { if (tab <= 2) return ST_RowCount(tab); if (tab == 3) return HK_N + 1; return 3; }   // Keys: one row per shortcut, then "Reset all"
 static int ST_MaxScroll(int tab) {                    // every tab scrolls now, the list is longer than a short panel
     if (!g_setQuery.empty()) return imax(0, (int)g_stRes.size() * ST_ROWH - (StH() - ST_TOP));
@@ -16863,6 +17008,8 @@ static int ST_Value(int tab, int row) {
         if (row == 3) return g_overlaysOff ? 0 : 1;
         if (row == 5) return g_updateCheck ? 1 : 0;      // row 4 is the "Restart now" button (type 1)
         if (row == 9) return g_islandOn ? 1 : 0;         // 4.43.0: dynamic island
+        if (row == 10) return g_swFlip3D ? 1 : 0;        // 4.53.0: 3D flip Alt+Tab
+        if (row == 11) return g_metroDesk ? 1 : 0;        // 4.53.0: Metro tiles on desktop
     }
     return 0;
 }
@@ -16889,6 +17036,8 @@ static void ST_ApplyToggle(int tab, int row) {
         case 3: g_overlaysOff = !g_overlaysOff; RegSetDword(L"Overlays", g_overlaysOff ? 0 : 1); break;                                             // applies at the next start
         case 5: g_updateCheck = !g_updateCheck; RegSetDword(L"UpdateCheck", g_updateCheck ? 1 : 0); if (g_updateCheck) UpdateCheckStart(); break;
         case 9: SetIslandOn(!g_islandOn); break;                                                      // 4.43.0
+        case 10: g_swFlip3D = !g_swFlip3D; RegSetDword(L"AltTabFlip3D", g_swFlip3D ? 1 : 0); break;  // 4.53.0
+        case 11: g_metroDesk = !g_metroDesk; RegSetDword(L"MetroDesk", g_metroDesk ? 1 : 0); if (g_desktop) { FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); } break;  // 4.53.0
         }
     }
 }
@@ -31153,6 +31302,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_menuOpacity = (int)RegGetDword(L"MenuOpacity", 100); if (g_menuOpacity < MENU_OP_MIN || g_menuOpacity > 100) g_menuOpacity = 100;
     g_menuCustom = (COLORREF)(RegGetDword(L"MenuCustom", (DWORD)RGB(0x18,0x20,0x28)) & 0xFFFFFF);
     g_barAero = RegGetDword(L"BarAero", 0) != 0;
+    g_swFlip3D = RegGetDword(L"AltTabFlip3D", 0) != 0;   // 4.53.0: Vista-style 3D flip Alt+Tab
+    g_metroDesk = RegGetDword(L"MetroDesk", 0) != 0;   // 4.53.0: Win8-style metro tiles on desktop
     g_menuAero = RegGetDword(L"MenuAero", 0) != 0;
     g_aeroTint = (int)RegGetDword(L"AeroTint", 0); if (g_aeroTint < 0 || g_aeroTint >= 5) g_aeroTint = 0;
     g_barSkin = (int)RegGetDword(L"BarSkin", 0); if (g_barSkin < 0 || g_barSkin > SkinCount()) g_barSkin = 0;   // 4.39.0
@@ -31227,7 +31378,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     LoadWidgets();                         // desktop widget panel settings (clock / system stats / dock)
     CwLoad();                              // 4.23.0: the user's own widget skins, one .ini per card
     LoadStartIcon();                       // start button icon: Windows logo / picture
-    g_updateCheck = RegGetDword(L"UpdateCheck", 0) != 0; g_updateUrl = RegGetStr(L"UpdateUrl");   // opt-in update check
+    g_updateCheck = RegGetDword(L"UpdateCheck", 1) != 0; g_updateUrl = RegGetStr(L"UpdateUrl");   // update check (on by default since 4.53)
+    if (g_updateUrl.empty()) g_updateUrl = L"https://gitflic.ru/project/starware/stardesktop/blob/raw?file=latest.txt";
     g_menuUserW = (int)RegGetDword(L"MenuSizeW", 0); g_menuUserH = (int)RegGetDword(L"MenuSizeH", 0);   // 4.17.0: start-menu size (0 = auto)
     g_qsUserW = (int)RegGetDword(L"QsW", 0); g_qsUserH = (int)RegGetDword(L"QsH", 0);                  // 4.20.0: quick-settings flyout size (0 = default)
     g_ncUserW = (int)RegGetDword(L"NcW", 0); g_ncUserH = (int)RegGetDword(L"NcH", 0);                  // 4.20.0: notification-center size
