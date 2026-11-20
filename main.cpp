@@ -259,7 +259,7 @@ static void DockAnchored();                               // 4.22.0: re-anchor a
 static void DockRehomeAll();                              // 4.24.0: the screens changed - re-place every dock
 static void DockPlace(bool show);
 static void DockFocus();
-static void ShowSettings(int tab = 0);                         // tab 3 = Keys (the ":hotkey" command opens it there)
+static void ShowSettings(int tab = 0, bool keepOpen = false);   // tab 3 = Keys (the ":hotkey" command opens it there)
 static bool NotifSuppressed();                                 // true while do-not-disturb or a fullscreen app is up
 static void LangToggle();                                      // switch the UI language (defined with the string table)
 // update check (opt-in): the state lives here so the launcher can report it, the code is with the taskbar menu
@@ -6813,8 +6813,9 @@ enum {
     T_MC_SEARCH, T_MC_MINE, T_MC_COUNT_F, T_MC_ONLY_F,                                 // 4.28.0: its search and screen filter
     T_ZN_NAME, T_ZN_HINT, T_ZN_EMPTY, T_ZN_ADD, T_ZN_EDIT, T_ZN_APPLY, T_ZN_COUNT,     // 4.27.0: custom zones
     T_D_ICONCACHE, T_D_ICONCACHE_H, T_D_THUMBCACHE, T_D_THUMBCACHE_H, T_D_CACHEBOTH, T_D_CACHEBOTH_H,   // 4.36.0: the cache section
+    T_G_FM_PICK,
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
-    T_N = T_HK_BASE + 41
+    T_N = T_HK_BASE + 40
 };
 struct TrStr { const wchar_t* en; const wchar_t* zh; };
 static const TrStr TR_TABLE[T_N] = {
@@ -6951,6 +6952,7 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_THUMBCACHE_H  */ { L"the shell rebuilds previews as you browse", L"\u6d4f\u89c8\u65f6\u91cd\u5efa\u9884\u89c8\u56fe" },
     /* T_D_CACHEBOTH     */ { L"Clear both caches now", L"\u7acb\u5373\u6e05\u9664\u4e24\u4e2a\u7f13\u5b58" },
     /* T_D_CACHEBOTH_H   */ { L"Ctrl+Alt+I does the same", L"Ctrl+Alt+I \u6548\u679c\u76f8\u540c" },
+    /* T_G_FM_PICK      */ { L"Choose custom file manager...", L"\u9009\u62e9\u81ea\u5b9a\u4e49\u6587\u4ef6\u7ba1\u7406\u5668..." },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -7065,6 +7067,7 @@ enum {
     HK_RULES,                                                         // 4.31.0: Win+Shift+R - per-program window rules
     HK_N
 };
+static_assert(T_N - T_HK_BASE == HK_N, "Each hotkey needs a translated label");
 static const int HK_SHIFT = 1, HK_CTRL = 2;
 static const DWORD HK_UNSET = 0xFFFFFFFFu;
 struct HKDef { const wchar_t* key; UINT vk; int mods; };     // the name shown is Tr(T_HK_BASE + index)
@@ -7826,6 +7829,20 @@ static bool PickFile(HWND owner, const wchar_t* filter, std::wstring& out) {
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_EXPLORER | OFN_NOCHANGEDIR;
     if (!GetOpenFileNameW(&ofn)) return false;
     out = buf; return true;
+}
+
+static void ChooseCustomFileManager(HWND owner) {
+    std::wstring path;
+    if (!PickFile(owner, L"Programs (*.exe)\0*.exe\0", path)) return;
+    DWORD binaryType = 0;
+    if (_wcsicmp(PathFindExtensionW(path.c_str()), L".exe") != 0 || !GetBinaryTypeW(path.c_str(), &binaryType)) {
+        MessageBoxW(owner, L"Choose a Windows executable (.exe).", L"Custom file manager", MB_OK | MB_ICONWARNING);
+        return;
+    }
+    g_fmPath = path;
+    g_fmMode = 0;
+    RegSetStr(L"FileManager", path);
+    RegSetDword(L"FileManagerMode", 0);
 }
 
 
@@ -13403,7 +13420,10 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         bool ctrl = GetKeyState(VK_CONTROL) < 0;
         if (w == VK_F1) { ShowTour(); return 0; }
         else if (w == VK_F5) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
-        else if (w == VK_F2) StartRename(h, g_sel);
+        else if (w == VK_F2 && !ctrl) {
+            if (GetKeyState(VK_SHIFT) < 0) StartRename(h, g_sel);
+            else if (!(l & (1L << 30))) ShowSettings(0, true);
+        }
         else if (w == VK_DELETE) InvokeSelectionVerb(h, "delete");          // the shell's own delete: Recycle Bin, confirmation, progress, delete handlers
         else if (w == VK_RETURN) OpenIcon(h, g_sel);
         else if (w == VK_SPACE && !ctrl) QuickLookDesktop();                // Quick Look at the selected icon
@@ -16457,8 +16477,7 @@ static void BarContextMenu(HWND h, int mon = 0) {
     }
     else if (c == 11) { g_fmMode = 1; RegSetDword(L"FileManagerMode", 1); }
     else if (c == 12) {
-        std::wstring f;
-        if (PickFile(h, L"Programs\0*.exe\0All files\0*.*\0", f)) { g_fmPath = f; g_fmMode = 0; RegSetStr(L"FileManager", f); RegSetDword(L"FileManagerMode", 0); }
+        ChooseCustomFileManager(h);
     }
     else if (c >= 70 && c <= 74) SecMenuCommand(c);
     else if (c == 13) LaunchFileManager(L"");
@@ -16854,9 +16873,18 @@ static const wchar_t* CLS_SET = L"StarDesktopSettings";
 static HWND g_setWnd = nullptr;
 // 4.20.0: wider canvas, resizable and remembered. 0 = default. 4.45.0: enlarged canvas with edge resizing.
 static int g_setUserW = 0, g_setUserH = 0;
-static const int ST_DEF_W = 820, ST_DEF_H = 600, ST_MIN_W = 560, ST_MAX_W = 1200, ST_MIN_H = 420, ST_MAX_H = 900;
-static int StW()      { return imin(ST_MAX_W, imax(ST_MIN_W, g_setUserW > 0 ? g_setUserW : ST_DEF_W)); }
-static int StH()      { return imin(ST_MAX_H, imax(ST_MIN_H, g_setUserH > 0 ? g_setUserH : ST_DEF_H)); }
+static int g_setClientW = 0, g_setClientH = 0;
+static const int ST_DEF_W = 820, ST_DEF_H = 600, ST_MIN_W = 560, ST_MAX_W = 8192, ST_MIN_H = 420, ST_MAX_H = 8192;
+static const DWORD ST_STYLE = WS_OVERLAPPEDWINDOW;
+static const DWORD ST_EXSTYLE = WS_EX_TOOLWINDOW;
+static int StW() { return g_setClientW > 0 ? g_setClientW : imin(ST_MAX_W, imax(ST_MIN_W, g_setUserW > 0 ? g_setUserW : ST_DEF_W)); }
+static int StH() { return g_setClientH > 0 ? g_setClientH : imin(ST_MAX_H, imax(ST_MIN_H, g_setUserH > 0 ? g_setUserH : ST_DEF_H)); }
+static int ST_ChoiceWidth(int width) { return imax(150, imin(320, (width - ST_MIN_W) / 3 + 150)); }
+static RECT ST_OuterRect(int width, int height) {
+    RECT r = { 0, 0, width, height };
+    AdjustWindowRectEx(&r, ST_STYLE, FALSE, ST_EXSTYLE);
+    return r;
+}
 static const int ST_TABW = 150, ST_ROWH = 36, ST_TOP = 64;
 static int g_setTab = 0, g_setHot = -1;
 static int g_setScroll = 0;                                   // first visible row (the list is longer than the panel on small heights)
@@ -16884,6 +16912,8 @@ static const SetRow ST_ROWS[3][14] = {
         { T_G_MENUSIZE,   T_G_MENUSIZE_H,   4, 4 },
         { T_RECENT,       T_RECENT_H,       4, 5 },   // 4.31.0: the Recent strip: hidden / 3 / 6 / 9 / 12
         { T_G_UIMODE,     T_G_UIMODE_H,     4, 3 },   // 4.19.0: classic / Metro / Windows 7
+        { T_G_FM_PICK,    T_G_FM_H,         1, 0 },
+        { -1,             -1,               0, 0 },
     },
     {   // Taskbar
         { T_T_SIZE,       T_T_SIZE_H,       4, 6 },
@@ -17084,7 +17114,10 @@ static void ST_Run(int tab, int row) {
         g_hkCapture = row;
         return;
     }
-    if (tab == 0 && row == 8) { ShowTranslate(); return; }    // 4.31.0: the string editor
+    if (tab < 0 || tab >= 3 || row < 0 || row >= ST_RowCount(tab)) return;
+    const SetRow& setting = ST_ROWS[tab][row];
+    if (setting.label == T_TRANSLATE) { ShowTranslate(); return; }
+    if (setting.label == T_G_FM_PICK) { ChooseCustomFileManager(g_setWnd); return; }
     if (tab == 2 && row >= 6 && row <= 8) {                   // 4.36.0: the cache section - icons, thumbnails, both
         static const int kinds[3] = { 1, 2, 3 };
         g_cacheFlushedRow = row;
@@ -17096,7 +17129,7 @@ static void ST_Run(int tab, int row) {
         }
         return;
     }
-    int type = ST_ROWS[tab][row].type;
+    int type = setting.type;
     if (type == 1) { HideSettings(); RequestRestart(); }
     else if (type == 0) ST_ApplyToggle(tab, row);
     else ST_ApplyCycle(tab, row);
@@ -17134,16 +17167,23 @@ static int ST_Hit(int x, int y) {
     }
     return -1;
 }
-static void ShowSettings(int tab) {
+static void ShowSettings(int tab, bool keepOpen) {
     if (!g_setWnd) return;
-    if (IsWindowVisible(g_setWnd) && tab <= 0) { HideSettings(); return; }
-    if (!IsWindowVisible(g_setWnd) && GetTickCount64() - g_setHiddenAt < 250) return;
+    if (IsWindowVisible(g_setWnd) && !IsIconic(g_setWnd) && tab <= 0 && !keepOpen) { HideSettings(); return; }
+    if (!keepOpen && !IsWindowVisible(g_setWnd) && GetTickCount64() - g_setHiddenAt < 250) return;
     if (tab > 0) { g_setTab = tab; g_setScroll = 0; g_hkCapture = -1; }
-    g_fg.on = false;
     HideMenu();
-    int x = imax(8, (g_scrW - StW()) / 2), y = imax(8, (g_scrH - StH()) / 2);
-    SetWindowPos(g_setWnd, HWND_TOPMOST, x, y, StW(), StH(), SWP_NOACTIVATE);
-    AnimShow(g_setWnd, 0, 150);
+    if (!g_setClientW) {
+        MONITORINFO mi = { sizeof(mi) };
+        RECT work = { 0, 0, g_scrW, g_scrH };
+        if (GetMonitorInfoW(MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY), &mi)) work = mi.rcWork;
+        RECT frame = ST_OuterRect(StW(), StH());
+        int width = imin(frame.right - frame.left, work.right - work.left);
+        int height = imin(frame.bottom - frame.top, work.bottom - work.top);
+        SetWindowPos(g_setWnd, nullptr, work.left + (work.right - work.left - width) / 2,
+                     work.top + (work.bottom - work.top - height) / 2, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    ShowWindow(g_setWnd, IsIconic(g_setWnd) ? SW_RESTORE : SW_SHOW);
     ForceForeground(g_setWnd);
     InvalidateRect(g_setWnd, nullptr, FALSE);
 }
@@ -17152,15 +17192,19 @@ static void ST_DrawToggle(Graphics& g, int x, int y, int w, int h, bool on, bool
     { SolidBrush b(ToColor(on ? C_ACCENT : C_BORDER)); g.FillRectangle(&b, x, y + (h - 16) / 2, 34, 16); }
     { SolidBrush b(ToColor(on ? RGB(0x20, 0x20, 0x20) : C_MUTED)); g.FillEllipse(&b, on ? x + 18 : x + 4, y + (h - 12) / 2 - 2 + 0, 12, 12); }
 }
-static void ST_DrawChoice(Graphics& g, int x, int y, int w, int h, const wchar_t* text, bool hot, bool dim) {
+static void ST_DrawChoice(Graphics& g, int y, int h, const wchar_t* text, bool hot) {
     if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, y - 4, StW() - ST_TABW - 4, h + 6);
-    int bx = StW() - 14 - 150, bw = 150;
-    { SolidBrush b(ToColor(dim ? C_CONTROL : C_CONTROL)); g.FillRectangle(&b, bx, y + (h - 22) / 2, bw, 22); }
+    int bw = ST_ChoiceWidth(StW()), bx = StW() - 14 - bw;
+    { SolidBrush b(ToColor(C_CONTROL)); g.FillRectangle(&b, bx, y + (h - 22) / 2, bw, 22); }
     { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, bx, y + (h - 22) / 2, bw - 1, 21); }
     DrawTextC(g, L"\uE76B", C_MUTED, RectF((REAL)bx + 4, (REAL)(y + (h - 22) / 2), 18, 22), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
     DrawTextC(g, text, C_TEXT, RectF((REAL)(bx + 22), (REAL)(y + (h - 22) / 2), (REAL)(bw - 40), 22), 9.f, false, StringAlignmentCenter);
     DrawTextC(g, L"\uE76C", C_MUTED, RectF((REAL)bx + bw - 20, (REAL)(y + (h - 22) / 2), 18, 22), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
-    (void)x; (void)w;
+}
+static std::wstring ST_ButtonText(int label) {
+    std::wstring text = Tr(label);
+    if (label == T_G_FM_PICK && !g_fmPath.empty()) text += L"  (" + FileNameOf(g_fmPath) + L")";
+    return text;
 }
 static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -17173,9 +17217,35 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         return 0;
-    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
-    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_fg.on) { if (g_hkCapture >= 0) { g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); } HideSettings(); } return 0;
-    case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, StW(), StH(), false, false); return TRUE; }
+    case WM_CLOSE: HideSettings(); return 0;
+    case WM_GETMINMAXINFO: {
+        auto* limits = reinterpret_cast<MINMAXINFO*>(l);
+        RECT minSize = ST_OuterRect(ST_MIN_W, ST_MIN_H);
+        limits->ptMinTrackSize = { minSize.right - minSize.left, minSize.bottom - minSize.top };
+        return 0;
+    }
+    case WM_SIZE:
+        if (h == g_setWnd && w != SIZE_MINIMIZED) {
+            g_setClientW = LOWORD(l);
+            g_setClientH = HIWORD(l);
+            g_setScroll = imin(g_setScroll, ST_MaxScroll(g_setTab));
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_EXITSIZEMOVE:
+        if (h == g_setWnd && !IsZoomed(h) && !IsIconic(h)) {
+            g_setUserW = StW();
+            g_setUserH = StH();
+            RegSetDword(L"StW", g_setUserW);
+            RegSetDword(L"StH", g_setUserH);
+        }
+        return 0;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE && g_hkCapture >= 0) {
+            g_hkCapture = -1;
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        break;
     case WM_KEYDOWN: {
         if (g_hkCapture >= 0) { g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); return 0; }     // Esc while binding: cancel (the hook swallows it too)
         if (g_setSearchFocus || !g_setQuery.empty()) {                        // 4.20.0: typing edits the search
@@ -17205,16 +17275,6 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_MOUSEMOVE: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
-        if (g_fg.on) {                                                                 // 4.20.0: dragging the corner grip
-            int nw = StW(), nh = StH();
-            GripDragTick(nw, nh, ST_MIN_W, ST_MIN_H, ST_MAX_W, ST_MAX_H);
-            if (nw != StW() || nh != StH()) {
-                g_setUserW = nw; g_setUserH = nh;                       // a x/y recenter keeps the window on screen
-                SetWindowPos(h, HWND_TOPMOST, imax(8, (g_scrW - nw) / 2), imax(8, (g_scrH - nh) / 2), nw, nh, SWP_NOACTIVATE);
-                InvalidateRect(h, nullptr, FALSE);
-            }
-            return 0;
-        }
         int hot = ST_Hit(x, y);
         if (hot != g_setHot) { g_setHot = hot; InvalidateRect(h, nullptr, FALSE); }
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
@@ -17225,22 +17285,8 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         int hit = ST_Hit((short)LOWORD(l), (short)HIWORD(l));
         if (hit >= 0 && hit < HK_N) { HKClear(hit); g_hkCapture = -1; InvalidateRect(h, nullptr, FALSE); }
         return 0; }
-    case WM_LBUTTONDOWN: {
-        int x = (short)LOWORD(l), y = (short)HIWORD(l), gm = 0;
-        if (FlyGripAt(x, y, StW(), StH(), gm, false, false)) {                                        // 4.45.0: the settings window is resizable from edges and corner
-            GripDragBegin(x, y, StW(), StH(), gm, true, false, false); SetCapture(h);
-            SetCursor(LoadCursorW(nullptr, gm == 0 ? IDC_SIZEWE : gm == 1 ? IDC_SIZENS : IDC_SIZENWSE));
-            return 0;
-        }
-        return 0; }
     case WM_LBUTTONUP: {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
-        if (g_fg.on) {                                                              // 4.20.0: grip drag finished
-            GripDragEnd(); ReleaseCapture();
-            RegSetDword(L"StW", (DWORD)g_setUserW); RegSetDword(L"StH", (DWORD)g_setUserH);
-            if (g_setScroll > ST_MaxScroll(g_setTab)) g_setScroll = ST_MaxScroll(g_setTab);
-            InvalidateRect(h, nullptr, FALSE); return 0;
-        }
         int hit = ST_Hit(x, y);
         if (hit == 96) { g_setQuery.clear(); ST_BuildSearch(); g_setScroll = 0; g_setSearchFocus = true; InvalidateRect(h, nullptr, FALSE); return 0; }
         if (hit == 95) { g_setSearchFocus = true; InvalidateRect(h, nullptr, FALSE); return 0; }
@@ -17252,9 +17298,6 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (hit >= 10000) { int idx = hit - 10000; if (idx >= 0 && idx < (int)g_stRes.size()) { const StHit& s = g_stRes[idx]; ST_Run(s.tab, s.row); } InvalidateRect(h, nullptr, FALSE); return 0; }
         if (hit >= 0) { ST_Run(g_setTab, hit); InvalidateRect(h, nullptr, FALSE); }
         return 0; }
-    case WM_CAPTURECHANGED:
-        if (g_fg.on) { GripDragEnd(); RegSetDword(L"StW", (DWORD)g_setUserW); RegSetDword(L"StH", (DWORD)g_setUserH); return 0; }
-        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
         HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
@@ -17313,7 +17356,7 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                         continue;
                     }
                     const SetRow& srw = ST_ROWS[s.tab][s.row];
-                    int cxl = (srw.type == 0) ? W - 60 - 10 : (srw.type == 1 ? W - 14 : W - 160 - 10);   // the control's left edge, so a long label cannot run under it
+                    int cxl = srw.type == 0 ? W - 70 : W - 20 - ST_ChoiceWidth(W);
                     if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry - 4, W - ST_TABW - 4, ST_ROWH - 2);
                     if (srw.type == 1) {
                         bool flushed = (s.tab == 2 && s.row >= 6 && s.row <= 8 && g_cacheFlushedRow == s.row && GetTickCount64() - g_cacheFlushedAt < 3000);
@@ -17324,7 +17367,7 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                             FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
                         }
                         { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
-                        std::wstring text = Tr(srw.label);
+                        std::wstring text = ST_ButtonText(srw.label);
                         if (flushed) text += L"  \u2713 Cleared";
                         DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
                         continue;
@@ -17334,7 +17377,7 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (srw.hint >= 0) DrawTextC(g, Tr(srw.hint), C_MUTED, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 17), (REAL)lw, 14.f), 8.f);
                     int v = ST_Value(s.tab, s.row);
                     if (srw.type == 0) ST_DrawToggle(g, W - 60, ry + 6, 34, 22, v != 0, hot);
-                    else ST_DrawChoice(g, W - 160, ry + 6, 150, 22, ST_OptText(s.tab, s.row, v), hot, srw.type == 3);
+                    else ST_DrawChoice(g, ry + 6, 22, ST_OptText(s.tab, s.row, v), hot);
                 }
                 g.ResetClip();
                 if (n == 0) DrawTextC(g, Tr(T_S_NOMATCH), C_MUTED, RectF((REAL)(ST_TABW + 14), (REAL)ST_TOP, (REAL)(StW() - ST_TABW - 28), 30.f), 10.f, false, StringAlignmentNear);
@@ -17384,18 +17427,18 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                             FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
                         }
                         { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
-                        std::wstring text = Tr(sr.label);
+                        std::wstring text = ST_ButtonText(sr.label);
                         if (flushed) text += L"  \u2713 Cleared";
                         DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
                         continue;
                     }
-                    int cxl = (sr.type == 0) ? W - 70 : W - 170;          // the control's left edge: a long label stops before it
+                    int cxl = (sr.type == 0) ? W - 70 : W - 20 - ST_ChoiceWidth(W);          // the control's left edge: a long label stops before it
                     int lw = imax(120, cxl - (ST_TABW + 14));
                     DrawTextC(g, Tr(sr.label), C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)ry, (REAL)lw, (REAL)(ST_ROWH - 8)), 10.f);
                     if (sr.hint >= 0) DrawTextC(g, Tr(sr.hint), C_MUTED, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 17), (REAL)lw, 14.f), 8.f);
                     int v = ST_Value(g_setTab, i);
                     if (sr.type == 0) ST_DrawToggle(g, W - 60, ry + 6, 34, 22, v != 0, hot);
-                    else ST_DrawChoice(g, W - 160, ry + 6, 150, 22, ST_OptText(g_setTab, i, v), hot, sr.type == 3);
+                    else ST_DrawChoice(g, ry + 6, 22, ST_OptText(g_setTab, i, v), hot);
                 }
                 if (ST_MaxScroll(g_setTab) > 0) g.ResetClip();
                 ST_Scrollbar(g);
@@ -17417,7 +17460,6 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     DrawTextC(g, Tr(btns[i]), C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 5), (REAL)(StW() - ST_TABW - 26), 22.f), 9.5f, false, StringAlignmentCenter);
                 }
             }
-            DrawGrip(mem, r.right - GRIP, r.bottom - GRIP, GRIP, C_MUTED);
         }
         BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
@@ -23630,14 +23672,15 @@ static LRESULT CALLBACK SnipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 static const wchar_t* CLS_TOUR = L"StarDesktopTour";
 static HWND g_tourWnd = nullptr;
 static int g_tourW = 0, g_tourH = 0, g_tourBtn = 0;
-static int g_tourPage = 0;
+static int g_tourPage = 0, g_tourTask = -1;  // -1 leaves Enter on the page's Next button
+static const int TOUR_TASKS = 3;
 static const int TOUR_PAGES = 5;
 static const wchar_t* TOUR_TABS[5] = {
-    L"1. Essentials",
-    L"2. Start Menu",
-    L"3. Taskbar & Desktop",
-    L"4. Appearance",
-    L"5. Dock & Tools"
+    L"Get started",
+    L"Start menu",
+    L"Taskbar & desktop",
+    L"Appearance",
+    L"Dock & tools"
 };
 
 static const COLORREF TOUR_ACCENTS[7] = {
@@ -23686,6 +23729,17 @@ static RECT TourBtnRect() {   // backward compatibility for STRenderTour
     return TourNextBtnRect();
 }
 
+enum TourTask { TOUR_SETTINGS, TOUR_FILE_MANAGER, TOUR_QUICK_SETTINGS };
+static RECT TourTaskRect(int task) {
+    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    int y = Sc(124 + 51 * task);
+    return { Sc(18), y, w - Sc(18), y + Sc(44) };
+}
+static RECT TourSkipRect() {
+    int h = g_tourH > 0 ? g_tourH : Sc(460);
+    return { Sc(18), h - Sc(44), Sc(94), h - Sc(14) };
+}
+
 static RECT TourMenuCardRect(int idx) {
     int w = g_tourW > 0 ? g_tourW : Sc(640);
     int pad = Sc(16), gapX = Sc(12), gapY = Sc(8);
@@ -23727,8 +23781,8 @@ static void TourPaint(HDC dc) {
         FillRectC(g, C_ACCENT, 0, 0, w, (REAL)Sc(3));
 
         // Window header
-        DrawTextC(g, L"StarDesktop Walkthrough & Setup", RGB(240, 244, 250), RectF((REAL)Sc(18), (REAL)Sc(12), (REAL)(w - Sc(70)), (REAL)Sc(26)), 13.5f, true);
-        DrawTextC(g, L"Press F1 anytime to reopen this guide. Click any option below to change settings live.", RGB(150, 162, 178),
+        DrawTextC(g, L"Welcome to StarDesktop", RGB(240, 244, 250), RectF((REAL)Sc(18), (REAL)Sc(12), (REAL)(w - Sc(70)), (REAL)Sc(26)), 13.5f, true);
+        DrawTextC(g, L"Try a common task or use the tabs to personalize your desktop.", RGB(150, 162, 178),
                   RectF((REAL)Sc(18), (REAL)Sc(38), (REAL)(w - Sc(70)), (REAL)Sc(18)), 8.5f);
 
         // Top right close button (X)
@@ -23754,28 +23808,33 @@ static void TourPaint(HDC dc) {
 
         // Page content
         if (g_tourPage == 0) {
-            // ---- Page 0: Essentials & Top Shortcuts
-            DrawTextC(g, L"Essential shortcuts that make navigating StarDesktop fast and intuitive:", RGB(160, 172, 188),
-                      RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
-            struct ScRow { const wchar_t* key; const wchar_t* name; const wchar_t* desc; };
-            const ScRow scs[] = {
-                { L"F1",            L"Walkthrough & Setup", L"Reopen this interactive guide anytime to change settings and learn shortcuts" },
-                { L"Win",           L"Start Menu",          L"Open your programs, recent apps, and instant search (choose styles on page 2)" },
-                { L"Alt + Space",   L"Launchpad",           L"macOS-style full-screen application grid with lightning-fast unified search" },
-                { L"Win + Tab",     L"Mission Control",     L"Expose all open windows on this desktop (or swipe 4 fingers up on touchpad)" },
-                { L"Spacebar",      L"Quick Look",          L"Instant preview for pictures, documents, text files, and desktop folders" },
-                { L"Win + Z",       L"Custom Zones",        L"Snap windows into customized tiling grid layouts" }
+            DrawTextC(g, L"Click an action, or use Tab and Enter.", RGB(160, 172, 188),
+                      RectF((REAL)Sc(18), (REAL)Sc(101), (REAL)(w - Sc(36)), (REAL)Sc(20)), 9.f);
+            const wchar_t* titles[TOUR_TASKS] = { L"Open Settings", L"Choose a file manager", L"Open Quick Settings" };
+            const wchar_t* descriptions[TOUR_TASKS] = {
+                L"Press F2 on the desktop. Drag a window edge to make more room.",
+                L"Pick an app for opening folders and using the file-manager shortcut.",
+                L"Adjust Windows volume or brightness and control the current track."
             };
-            int y0 = Sc(126);
-            for (const ScRow& s : scs) {
-                FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(40), 140);
-                RECT kr = { Sc(24), y0 + Sc(6), Sc(134), y0 + Sc(34) };
-                FillRectC(g, RGB(255, 255, 255), kr.left, kr.top, kr.right - kr.left, kr.bottom - kr.top, 40);
-                DrawTextC(g, s.key, RGB(255, 255, 255), RectF((REAL)kr.left, (REAL)kr.top, (REAL)(kr.right - kr.left), (REAL)(kr.bottom - kr.top)), 9.5f, true, StringAlignmentCenter);
-                DrawTextC(g, s.name, RGB(240, 245, 252), RectF((REAL)Sc(144), (REAL)(y0 + Sc(4)), (REAL)(w - Sc(160)), (REAL)Sc(18)), 9.5f, true);
-                DrawTextC(g, s.desc, RGB(150, 162, 178), RectF((REAL)Sc(144), (REAL)(y0 + Sc(20)), (REAL)(w - Sc(160)), (REAL)Sc(16)), 8.5f);
-                y0 += Sc(45);
+            for (int i = 0; i < TOUR_TASKS; ++i) {
+                RECT rect = TourTaskRect(i);
+                bool focused = g_tourTask == i;
+                FillRectC(g, C_CONTROL, rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top, focused ? 240 : 150);
+                Pen border(ToColor(focused ? C_ACCENT : C_BORDER), focused ? 2.f : 1.f);
+                g.DrawRectangle(&border, (INT)rect.left, (INT)rect.top, (INT)(rect.right - rect.left - 1), (INT)(rect.bottom - rect.top - 1));
+                DrawTextC(g, titles[i], RGB(240, 245, 252),
+                          RectF((REAL)rect.left + Sc(12), (REAL)rect.top + Sc(3), (REAL)(rect.right - rect.left - Sc(42)), (REAL)Sc(19)), 10.f, true);
+                DrawTextC(g, descriptions[i], RGB(170, 183, 199),
+                          RectF((REAL)rect.left + Sc(12), (REAL)rect.top + Sc(23), (REAL)(rect.right - rect.left - Sc(42)), (REAL)Sc(17)), 8.5f);
+                DrawTextC(g, L"\u203A", RGB(230, 238, 247),
+                          RectF((REAL)rect.right - Sc(32), (REAL)rect.top, (REAL)Sc(28), (REAL)(rect.bottom - rect.top)), 15.f, true, StringAlignmentCenter);
             }
+            const std::wstring shortcuts = L"Start menu: Win    |    Quick Settings: " + TourBind(L"HkQuickSettings") +
+                                           L"    |    File manager: " + TourBind(L"HkFileManager");
+            DrawTextC(g, shortcuts, RGB(180, 192, 208),
+                      RectF((REAL)Sc(18), (REAL)Sc(277), (REAL)(w - Sc(36)), (REAL)Sc(20)), 8.5f);
+            DrawTextC(g, L"Want StarDesktop at sign-in? Select the default Windows shell option in Setup.",
+                      RGB(160, 172, 188), RectF((REAL)Sc(18), (REAL)Sc(300), (REAL)(w - Sc(36)), (REAL)Sc(22)), 8.5f);
         } else if (g_tourPage == 1) {
             // ---- Page 1: Start Menu Layout Selector (Live)
             DrawTextC(g, L"Select your preferred Start Menu layout. Click any card to apply it instantly:", RGB(160, 172, 188),
@@ -23918,9 +23977,9 @@ static void TourPaint(HDC dc) {
                       RectF((REAL)setBtn.left, (REAL)setBtn.top, (REAL)(setBtn.right - setBtn.left), (REAL)(setBtn.bottom - setBtn.top)), 9.5f, true, StringAlignmentCenter);
         }
 
-        // Footer line
-        DrawTextC(g, L"Tip: Press F1 at any time to reopen this walkthrough. Esc to close.",
-                  RGB(125, 138, 155), RectF((REAL)Sc(18), (REAL)(h - Sc(38)), (REAL)(w - Sc(260)), (REAL)Sc(22)), 8.5f);
+        TourDrawPill(g, L"Skip", TourSkipRect(), false);
+        DrawTextC(g, L"F1 reopens this guide.", RGB(160, 172, 188),
+                  RectF((REAL)Sc(106), (REAL)(h - Sc(38)), (REAL)(w - Sc(344)), (REAL)Sc(22)), 8.5f);
 
         // Footer buttons: [Back] and [Next / Finish]
         if (g_tourPage > 0) {
@@ -23938,6 +23997,20 @@ static void TourDone() {
     if (g_tourWnd) ShowWindow(g_tourWnd, SW_HIDE);
 }
 
+static void TourOpenTask(int task) {
+    TourDone();
+    if (task == TOUR_QUICK_SETTINGS) {
+        if (g_qsWnd && !IsWindowVisible(g_qsWnd)) ShowQuickSettings();
+        return;
+    }
+    g_setTab = 0;
+    g_setScroll = 0;
+    g_setSearchFocus = false;
+    g_setQuery = task == TOUR_FILE_MANAGER ? Tr(T_G_FM_PICK) : L"";
+    ST_BuildSearch();
+    ShowSettings(0, true);
+}
+
 static void ShowTour(int page) {
     if (g_tourWnd && IsWindowVisible(g_tourWnd)) {
         if (page >= 0 && page < TOUR_PAGES && page != g_tourPage) {
@@ -23949,12 +24022,13 @@ static void ShowTour(int page) {
         return;
     }
     if (page >= 0 && page < TOUR_PAGES) g_tourPage = page;
+    g_tourTask = -1;
     int w = Sc(640), h = Sc(460); g_tourW = w; g_tourH = h; g_tourBtn = 0;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-    if (!g_tourWnd) g_tourWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_TOUR, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
+    if (!g_tourWnd) g_tourWnd = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_TOUR, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
     if (g_tourWnd) {
         DWORD pref = 2; DwmSetWindowAttribute(g_tourWnd, 33, &pref, sizeof(pref));
-        SetWindowPos(g_tourWnd, HWND_TOPMOST, x, y, w, h, SWP_SHOWWINDOW);
+        SetWindowPos(g_tourWnd, HWND_TOP, x, y, w, h, SWP_SHOWWINDOW);
         ForceForeground(g_tourWnd);
         InvalidateRect(g_tourWnd, nullptr, FALSE);
     }
@@ -23964,13 +24038,24 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); TourPaint(dc); EndPaint(h, &ps); return 0; }
+    case WM_CLOSE: TourDone(); return 0;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE || w == VK_F1) { TourDone(); return 0; }
-        if (w == VK_RETURN) {
-            if (g_tourPage == TOUR_PAGES - 1) TourDone();
-            else { g_tourPage++; InvalidateRect(h, nullptr, FALSE); }
+        if (w == VK_F2) { TourOpenTask(TOUR_SETTINGS); return 0; }
+        if (w == VK_TAB && g_tourPage == 0) {
+            g_tourTask += GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
+            if (g_tourTask == TOUR_TASKS) g_tourTask = -1;
+            if (g_tourTask < -1) g_tourTask = TOUR_TASKS - 1;
+            InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
+        if (w == VK_RETURN || (w == VK_SPACE && g_tourPage == 0 && g_tourTask >= 0)) {
+            if (g_tourPage == 0 && g_tourTask >= 0) { TourOpenTask(g_tourTask); return 0; }
+            if (g_tourPage == TOUR_PAGES - 1) TourDone();
+            else { g_tourPage++; g_tourTask = -1; InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
+        if (w == VK_LEFT || w == VK_RIGHT) g_tourTask = -1;
         if (w == VK_LEFT && g_tourPage > 0) { g_tourPage--; InvalidateRect(h, nullptr, FALSE); return 0; }
         if (w == VK_RIGHT && g_tourPage < TOUR_PAGES - 1) { g_tourPage++; InvalidateRect(h, nullptr, FALSE); return 0; }
         return 0;
@@ -23986,12 +24071,13 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 
         // Top right close button
         RECT cr = TourCloseRect();
-        if (PtInRect(&cr, pt)) { TourDone(); return 0; }
+        RECT skip = TourSkipRect();
+        if (PtInRect(&cr, pt) || PtInRect(&skip, pt)) { TourDone(); return 0; }
 
         // Top tab bar
         for (int i = 0; i < TOUR_PAGES; ++i) {
             RECT tr = TourTabRect(i);
-            if (PtInRect(&tr, pt)) { g_tourPage = i; InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&tr, pt)) { g_tourPage = i; g_tourTask = -1; InvalidateRect(h, nullptr, FALSE); return 0; }
         }
 
         // Back button
@@ -24004,12 +24090,17 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         RECT nxtr = TourNextBtnRect();
         if (PtInRect(&nxtr, pt)) {
             if (g_tourPage == TOUR_PAGES - 1) TourDone();
-            else { g_tourPage++; InvalidateRect(h, nullptr, FALSE); }
+            else { g_tourPage++; g_tourTask = -1; InvalidateRect(h, nullptr, FALSE); }
             return 0;
         }
 
         // Page specific interactions
-        if (g_tourPage == 1) {
+        if (g_tourPage == 0) {
+            for (int i = 0; i < TOUR_TASKS; ++i) {
+                RECT task = TourTaskRect(i);
+                if (PtInRect(&task, pt)) { TourOpenTask(i); return 0; }
+            }
+        } else if (g_tourPage == 1) {
             // Start Menu Style Cards
             static const int modes[6] = { 5, 2, 3, 4, 1, 0 };
             for (int i = 0; i < 6; ++i) {
@@ -24107,8 +24198,6 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         InvalidateRect(h, nullptr, FALSE);
         return 0;
     }
-    case WM_RBUTTONUP: TourDone(); return 0;
-    case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) TourDone(); return 0;
     }
     return DefWindowProcW(h, m, w, l);
 }
@@ -28663,13 +28752,17 @@ static int RunSelfTest() {
         g_setUserW = 0; g_setUserH = 0;
         STCheck(StW() == ST_DEF_W && StH() == ST_DEF_H, L"the settings window opens at the expanded canvas",
                 std::to_wstring(StW()) + L"x" + std::to_wstring(StH()));
-        g_setUserW = 2000; g_setUserH = 2000;
+        g_setUserW = ST_MAX_W + 1; g_setUserH = ST_MAX_H + 1;
         STCheck(StW() == ST_MAX_W && StH() == ST_MAX_H, L"the settings window clamps its size",
                 std::to_wstring(StW()) + L"x" + std::to_wstring(StH()));
         g_setUserW = 10; g_setUserH = 10;
         STCheck(StW() == ST_MIN_W && StH() == ST_MIN_H, L"the settings window keeps a usable minimum",
                 std::to_wstring(StW()) + L"x" + std::to_wstring(StH()));
         g_setUserW = ssw; g_setUserH = ssh;
+        RECT minFrame = ST_OuterRect(ST_MIN_W, ST_MIN_H);
+        STCheck(ST_ChoiceWidth(ST_MIN_W) == 150 && ST_ChoiceWidth(ST_DEF_W) > 150 &&
+                minFrame.right - minFrame.left > ST_MIN_W && minFrame.bottom - minFrame.top > ST_MIN_H,
+                L"native Settings frame sizes the client and choices stretch with width", L"");
 
         std::wstring sq = g_setQuery; int stab = g_setTab;
         g_setQuery = L"dark"; g_setTab = 0; ST_BuildSearch();
@@ -28679,6 +28772,11 @@ static int RunSelfTest() {
         STCheck(everyTab, L"every search result points at a real tab and row", L"");
         g_setQuery = L"zzzz-no-such-setting"; ST_BuildSearch();
         STCheck(g_stRes.empty(), L"a query that matches nothing returns an empty list", L"");
+        g_setQuery = Tr(T_G_FM_PICK); ST_BuildSearch();
+        bool foundFileManagerPicker = false;
+        for (const auto& hit : g_stRes)
+            if (hit.tab == 0 && ST_ROWS[0][hit.row].label == T_G_FM_PICK) foundFileManagerPicker = true;
+        STCheck(foundFileManagerPicker, L"Settings search finds the custom file manager picker", L"");
         g_setQuery = sq; g_setTab = stab; ST_BuildSearch();
 
         STCheck(ST_MaxScroll(0) >= 0 && ST_MaxScroll(3) >= 0, L"every tab reports a scroll range", L"");
@@ -30986,6 +31084,10 @@ static int RunSelfTest() {
         RECT tr0 = TourTabRect(0); RECT tr4 = TourTabRect(4);
         bool geomOk = (tr0.left < tr4.left) && (tr0.bottom > tr0.top);
         STCheck(tourTabsOk && geomOk, L"4.47.0 interactive beginner walkthrough with 5 live settings tabs and F1 access", L"");
+        RECT settings = TourTaskRect(TOUR_SETTINGS), files = TourTaskRect(TOUR_FILE_MANAGER);
+        RECT media = TourTaskRect(TOUR_QUICK_SETTINGS), skip = TourSkipRect();
+        STCheck(tr0.bottom < settings.top && settings.bottom < files.top && files.bottom < media.top &&
+                media.bottom < skip.top, L"welcome tutorial has three separate actions above Skip", L"");
     }
 
     {
@@ -31477,7 +31579,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_qlWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_qlWnd, 33, &pref, sizeof(pref)); }
     g_tipWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_TIP, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     if (g_tipWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_tipWnd, 33, &pref, sizeof(pref)); }
-    g_setWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_SET, L"", WS_POPUP, 0, 0, StW(), StH(), nullptr, nullptr, hi, nullptr);
+    g_setWnd = CreateWindowExW(ST_EXSTYLE, CLS_SET, L"StarDesktop Settings", ST_STYLE, 0, 0, 0, 0, nullptr, nullptr, hi, nullptr);
     if (g_setWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_setWnd, 33, &pref, sizeof(pref)); }
     g_notifWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_NOTIF, L"", WS_POPUP, 0, 0, NC_W, NotifHeight(), nullptr, nullptr, hi, nullptr);
     if (g_notifWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_notifWnd, 33, &pref, sizeof(pref)); }

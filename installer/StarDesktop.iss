@@ -69,6 +69,7 @@ MinVersion=10.0
 
 [Tasks]
 Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
+Name: "defaultshell"; Description: "Use StarDesktop as the default Windows shell for this user at next sign-in"; Flags: unchecked
 
 [Files]
 #if Have64 && Have32
@@ -126,6 +127,16 @@ begin
             (FindWindow('StarDesktopTaskbar', '') <> 0);
 end;
 
+function IsStarDesktopShell(const Value: String): Boolean;
+var
+  Name: String;
+begin
+  Name := LowerCase(ExtractFileName(RemoveQuotes(Trim(Value))));
+  Result := (Name = 'stardesktop.exe') or (Name = 'stardesktop32.exe') or
+            ((ExtractFileExt(Name) = '.exe') and
+             ((Pos('stardesktop-v', Name) = 1) or (Pos('stardesktop32-v', Name) = 1)));
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := True;
@@ -166,6 +177,7 @@ var
   v: String;
   app: String;
   root: Integer;
+  CanRegister: Boolean;
 begin
   if CurStep = ssPostInstall then
   begin
@@ -180,6 +192,21 @@ begin
     if RegQueryStringValue(root, WinlogonKey, 'Shell', v) then
       if (Pos(LowerCase(app), LowerCase(v)) > 0) and ((Pos('stardesktop-v', LowerCase(v)) > 0) or (Pos('stardesktop32-v', LowerCase(v)) > 0)) then
         RegWriteStringValue(root, WinlogonKey, 'Shell', app + '\{#AppExe}');
+    if WizardIsTaskSelected('defaultshell') then
+    begin
+      v := '';
+      RegQueryStringValue(HKCU, WinlogonKey, 'Shell', v);
+      CanRegister := True;
+      if not IsStarDesktopShell(v) then
+        CanRegister := RegWriteStringValue(HKCU, AppKey, 'PrevShell', v);
+      if CanRegister then
+      begin
+        if not RegWriteStringValue(HKCU, WinlogonKey, 'Shell', '"' + app + '\{#AppExe}"') then
+          SuppressibleMsgBox('Setup could not register StarDesktop as the default Windows shell.', mbError, MB_OK, IDOK);
+      end
+      else
+        SuppressibleMsgBox('Setup could not save your previous shell. Your shell selection was kept.', mbError, MB_OK, IDOK);
+    end;
     // If the shell was closed during the upgrade, restart it automatically now that the new files are in place.
     if ShellWasRunning then
       Exec(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResCode);
@@ -190,14 +217,21 @@ end;
 procedure RestoreExplorerShell;
 var
   v: String;
+  previous: String;
   root: Integer;
 begin
   if RegQueryStringValue(HKCU, WinlogonKey, 'Shell', v) then
-    if Pos('stardesktop', LowerCase(v)) > 0 then
-      RegDeleteValue(HKCU, WinlogonKey, 'Shell');
+    if IsStarDesktopShell(v) then
+    begin
+      if RegQueryStringValue(HKCU, AppKey, 'PrevShell', previous) and (previous <> '') and
+         not IsStarDesktopShell(previous) then
+        RegWriteStringValue(HKCU, WinlogonKey, 'Shell', previous)
+      else
+        RegDeleteValue(HKCU, WinlogonKey, 'Shell');
+    end;
   if IsWin64 then root := HKLM64 else root := HKLM;
   if RegQueryStringValue(root, WinlogonKey, 'Shell', v) then
-    if Pos('stardesktop', LowerCase(v)) > 0 then
+    if IsStarDesktopShell(v) then
       RegWriteStringValue(root, WinlogonKey, 'Shell', 'explorer.exe');
 end;
 

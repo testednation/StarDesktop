@@ -36,10 +36,16 @@ Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To 
 
 Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
 
+Select **Use StarDesktop as the default Windows shell for this user at next sign-in** during setup if you want Windows to start StarDesktop in place of Explorer. On first launch, **Get started** in the welcome tour links directly to Settings, the file manager picker, and Quick Settings. Press **F1** on the StarDesktop desktop to reopen the guide.
+
+Press **F2** on the StarDesktop desktop to open Settings. Drag a window border to resize Settings or use its maximize button. **Shift+F2** renames the selected desktop icon.
+
+In **Settings → General**, select **Choose custom file manager** and pick its Windows executable. StarDesktop uses it for **Win+E** and folders you open from the StarDesktop desktop. Use the **File manager** setting to switch back to Windows Explorer.
+
 There are three ways, from simplest to most involved.
 
 1. Run it where it is. Build it (section 3) or take a built `StarDesktop.exe`, put it in any folder together with `Everything64.dll`, and start it. Nothing is written outside your user profile.
-2. Use the installer. `installer\StarDesktop.iss` is an Inno Setup 6 script. Build StarDesktop, install the free Inno Setup, run `build-installer.bat`, and you get `dist\StarDesktop-Setup-<version>.exe`, which installs to Program Files, adds Start menu and optional desktop shortcuts and registers an uninstaller. The uninstaller puts Explorer back as the shell if StarDesktop was registered as it.
+2. Use the installer. `installer\StarDesktop.iss` is an Inno Setup 6 script. Build StarDesktop, install Inno Setup, and run `build-installer.bat`. The resulting `dist\StarDesktop-Setup-<version>.exe` installs the app, adds Start menu and optional desktop shortcuts, and registers an uninstaller. If StarDesktop became the shell during setup, uninstalling restores the previous shell or the Windows default.
 3. Without extra tools. `installer\install.bat` copies the built files to Program Files with a Start menu shortcut and an uninstall entry. `installer\PAQUET-BUILDER.md` lists everything a Paquet Builder project needs.
 
 ## 3. Building from source
@@ -208,7 +214,7 @@ In the result list: Enter opens, Ctrl+Enter runs as administrator, Shift+Enter o
 | Space (desktop icon selected)         | Quick Look                                                           |
 | Ctrl+P (in the Win+V panel)           | pin / unpin the selected clipboard entry                             |
 | Ctrl+S (in the Win+V panel)           | save the selected clipboard entry as a snippet                       |
-| F5, F2, Del, Ctrl+A / C / X / V       | refresh, rename, delete, select all, copy, cut, paste on the desktop |
+| F2, Shift+F2, F5, Del, Ctrl+A / C / X / V | open Settings, rename, refresh, delete, select all, copy, cut, paste on the StarDesktop desktop |
 
 Every shortcut in this table except Win+1..9, Win+Ctrl+Left/Right/1..9, the Win tap, Alt+Space, Alt+Tab, Win+Tab and Ctrl+Alt+R can be changed: settings window > **Keys**, or `:hotkey`.
 
