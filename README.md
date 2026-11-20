@@ -27,6 +27,15 @@ Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To 
 
 ## 2. Installing
 
+### StarDesktop 4.53.0 release files
+
+| Filename | How to use it |
+| --- | --- |
+| `StarDesktop-Setup-4.53.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
+| `StarDesktop-Portable-4.53.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
+
+Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
+
 There are three ways, from simplest to most involved.
 
 1. Run it where it is. Build it (section 3) or take a built `StarDesktop.exe`, put it in any folder together with `Everything64.dll`, and start it. Nothing is written outside your user profile.

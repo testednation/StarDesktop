@@ -1518,7 +1518,7 @@ static int  g_islandMon = -1;                                    // 4.45.0: -1 =
 static void IslandShowHud(int type, int val);
 
 static void VolChange(int deltaPct) {
-    if (!g_epv && !VolAttach()) return;
+    if (!VolAttach()) return;
     float v = 0;
     if (FAILED(g_epv->GetMasterVolumeLevelScalar(&v))) { VolRelease(); return; }
     v += deltaPct / 100.f; if (v < 0) v = 0; if (v > 1) v = 1;
@@ -1528,7 +1528,7 @@ static void VolChange(int deltaPct) {
     if (g_islandOn) IslandShowHud(1, vp);
 }
 static void VolToggleMute() {
-    if (!g_epv && !VolAttach()) return;
+    if (!VolAttach()) return;
     BOOL m = FALSE; g_epv->GetMute(&m); g_epv->SetMute(!m, nullptr);
 }
 static int PollNet() {
@@ -1546,16 +1546,15 @@ static int PollNet() {
     }
     return kind;
 }
-static void PollIndicators(bool all) {
+static void PollIndicators(bool all, bool refreshAudio = false) {
     static int tick = 0; ++tick;
     int vp = -1; bool mute = false;
-    if (!g_epv && (tick % 5) == 1) VolAttach();
+    if (all || refreshAudio || tick % 16 == 0 || (!g_epv && tick % 5 == 1)) VolAttach();
     if (g_epv) {
         float v = 0; BOOL m = FALSE;
         if (SUCCEEDED(g_epv->GetMasterVolumeLevelScalar(&v))) { vp = (int)(v * 100 + 0.5f); g_epv->GetMute(&m); mute = m != FALSE; }
         else VolRelease();
     }
-    if (tick % 16 == 0) VolAttach();                  // follow a changed default playback device
     SYSTEM_POWER_STATUS sps = {};
     int bp = -1; bool chg = false, has = false;
     if (GetSystemPowerStatus(&sps) && !(sps.BatteryFlag & 128) && sps.BatteryFlag != 255) {
@@ -9328,27 +9327,37 @@ struct SmtcPkg {
     int posSec = 0, endSec = 0;
     std::vector<BYTE> thumbBytes;
 };
-static HANDLE g_smtcThread = nullptr;
-static bool g_smtcRunning = false;
-static bool g_smtcStop = false;
+static bool g_smtcStarted = false;
+static HWND g_qsWnd = nullptr;
+static LONG g_smtcNeeded = 0;
 static HANDLE g_smtcWakeEvent = nullptr;
 static LONG g_smtcPendingCmd = 0;
 static LONG g_smtcPendingSeek = -1;
 
+static void MediaKey(WORD vk) {
+    INPUT in[2] = {};
+    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk;
+    in[1] = in[0]; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
+    SendInput(2, in, sizeof(INPUT));
+}
+static void SmtcFallbackCommand(int cmd) {
+    static const WORD keys[] = { VK_MEDIA_PREV_TRACK, VK_MEDIA_PLAY_PAUSE, VK_MEDIA_NEXT_TRACK, VK_MEDIA_STOP };
+    MediaKey(keys[cmd - 1]);
+}
+
 static void SmtcMediaCommand(int cmd) {
     if (cmd < 1 || cmd > 4) return;
-    if (g_smtcRunning && g_smtcWakeEvent) {
+    if (g_smtcStarted && InterlockedCompareExchange(&g_smtcNeeded, 0, 0)) {
         InterlockedExchange(&g_smtcPendingCmd, cmd);
         SetEvent(g_smtcWakeEvent);
     } else {
-        static const int appCmds[4] = { 11, 14, 12, 13 };
-        SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, appCmds[cmd - 1]));
+        SmtcFallbackCommand(cmd);
     }
 }
 
 static void SmtcMediaSeek(int sec) {
     if (sec < 0) return;
-    if (g_smtcRunning && g_smtcWakeEvent) {
+    if (g_smtcStarted && InterlockedCompareExchange(&g_smtcNeeded, 0, 0)) {
         InterlockedExchange(&g_smtcPendingSeek, sec);
         SetEvent(g_smtcWakeEvent);
     }
@@ -9357,7 +9366,12 @@ static void SmtcMediaSeek(int sec) {
 static DWORD WINAPI SmtcThread(LPVOID) {
     winrt::init_apartment();
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager mgr = nullptr;
-    while (!g_smtcStop) {
+    for (;;) {
+        if (InterlockedCompareExchange(&g_smtcNeeded, 0, 0) == 0) {
+            mgr = nullptr;
+            WaitForSingleObject(g_smtcWakeEvent, INFINITE);
+            continue;
+        }
         if (!mgr) {
             try {
                 mgr = winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager::RequestAsync().get();
@@ -9370,23 +9384,19 @@ static DWORD WINAPI SmtcThread(LPVOID) {
         if (mgr) {
             try {
                 winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSession best = nullptr;
-                try {
-                    auto sessions = mgr.GetSessions();
-                    for (auto&& s : sessions) {
-                        try {
-                            auto info = s.GetPlaybackInfo();
-                            if (info && info.PlaybackStatus() == winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) {
-                                best = s;
-                                break;
-                            }
-                            if (!best) best = s;
-                        } catch (...) {}
-                    }
-                    if (!best) {
-                        try { best = mgr.GetCurrentSession(); } catch (...) {}
-                    }
-                } catch (...) {
-                    mgr = nullptr;
+                auto isPlaying = [](const auto& session) {
+                    try {
+                        auto info = session.GetPlaybackInfo();
+                        return info && info.PlaybackStatus() == winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
+                    } catch (...) { return false; }
+                };
+                try { best = mgr.GetCurrentSession(); } catch (...) {}
+                if (!best || !isPlaying(best)) {
+                    try {
+                        for (const auto& session : mgr.GetSessions()) {
+                            if (isPlaying(session)) { best = session; break; }
+                        }
+                    } catch (...) {}
                 }
 
                 if (best && cmd > 0) {
@@ -9397,10 +9407,7 @@ static DWORD WINAPI SmtcThread(LPVOID) {
                         else if (cmd == 3) { auto op = best.TrySkipNextAsync(); if (op) cmdOk = op.get(); }
                         else if (cmd == 4) { auto op = best.TryStopAsync(); if (op) cmdOk = op.get(); }
                     } catch (...) {}
-                    if (!cmdOk) {
-                        static const int appCmds[4] = { 11, 14, 12, 13 };
-                        SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, appCmds[cmd - 1]));
-                    }
+                    if (!cmdOk) SmtcFallbackCommand(cmd);
                     cmd = 0;
                 }
 
@@ -9468,38 +9475,28 @@ static DWORD WINAPI SmtcThread(LPVOID) {
             } catch (...) {}
         }
         if (cmd > 0) {
-            static const int appCmds[4] = { 11, 14, 12, 13 };
-            SendMessageW(HWND_BROADCAST, WM_APPCOMMAND, 0, MAKELPARAM(0, appCmds[cmd - 1]));
-            cmd = 0;
+            SmtcFallbackCommand(cmd);
         }
         if (!posted) {
             SmtcPkg* pkg = new SmtcPkg();
             pkg->ok = false;
             if (!g_desktop || !PostMessageW(g_desktop, WM_APP_SMTC, 0, (LPARAM)pkg)) delete pkg;
         }
-        if (g_smtcWakeEvent) {
-            WaitForSingleObject(g_smtcWakeEvent, 2000);
-        } else {
-            for (int i = 0; i < 20 && !g_smtcStop; ++i) Sleep(100);
-        }
+        WaitForSingleObject(g_smtcWakeEvent, 2000);
     }
-    winrt::uninit_apartment();
-    g_smtcRunning = false;
-    return 0;
 }
 
 static void EnsureSmtc() {
-    bool need = g_islandOn || (g_widgetsOn && g_wOn[WA_MEDIA]);
-    if (need && !g_smtcRunning) {
-        g_smtcStop = false;
-        g_smtcRunning = true;
+    LONG need = (g_islandOn || (g_widgetsOn && g_wOn[WA_MEDIA]) || (g_qsWnd && IsWindowVisible(g_qsWnd))) ? 1 : 0;
+    if (InterlockedExchange(&g_smtcNeeded, need) == need && g_smtcStarted) return;
+    if (need && !g_smtcStarted) {
         if (!g_smtcWakeEvent) g_smtcWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-        g_smtcThread = CreateThread(nullptr, 0, SmtcThread, nullptr, 0, nullptr);
-        if (g_smtcThread) CloseHandle(g_smtcThread);
-        else g_smtcRunning = false;
-    } else if (!need && g_smtcRunning) {
-        g_smtcStop = true;
-        if (g_smtcWakeEvent) SetEvent(g_smtcWakeEvent);
+        if (g_smtcWakeEvent) {
+            HANDLE thread = CreateThread(nullptr, 0, SmtcThread, nullptr, 0, nullptr);
+            if (thread) { CloseHandle(thread); g_smtcStarted = true; }
+        }
+    } else if (g_smtcStarted) {
+        SetEvent(g_smtcWakeEvent);
     }
 }
 
@@ -10244,7 +10241,7 @@ static void LoadWidgets() {
     if (g_wOn[WA_MEDIA]) SampleMedia();                      // 4.34.0: what is playing, right away
 }
 static void LayoutIcons();         // defined later; needed by ApplyWidgets
-static void ApplyWidgets() { LayoutIcons(); if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE); }
+static void ApplyWidgets() { LayoutIcons(); if (g_desktop) { EnsureSmtc(); InvalidateRect(g_desktop, nullptr, FALSE); } }
 static RECT WidgetPanelRect() {
     RECT r; int W = Sc(g_widgetW);
     if (g_widgetDock == 0) { r.left = WorkLeft() + MARGIN; r.right = r.left + W; }
@@ -13329,8 +13326,11 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_SMTC: {                                         // 4.43.0: real Windows media sessions update
         SmtcPkg* p = (SmtcPkg*)l;
         if (p) {
+            static bool hadSession = false;
             if (p->ok) {
-                if (p->title != g_mediaTitle) SetMediaThumb(p->thumbBytes);
+                if (!hadSession || p->title != g_mediaTitle || p->app != g_mediaApp) SetMediaThumb(p->thumbBytes);
+                hadSession = true;
+                g_mediaTrack.clear();
                 g_mediaTitle = p->title;
                 g_mediaArtist = p->artist;
                 g_mediaApp = p->app;
@@ -13338,11 +13338,19 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_mediaPosSec = p->posSec;
                 g_mediaEndSec = p->endSec;
                 g_mediaTick = GetTickCount64();
-            } else {
+            } else if (hadSession) {
+                hadSession = false;
                 SetMediaThumb({});
+                g_mediaTitle.clear();
+                g_mediaArtist.clear();
+                g_mediaApp.clear();
+                g_mediaPlaying = false;
+                g_mediaPosSec = g_mediaEndSec = 0;
+                g_mediaTick = 0;
             }
             delete p;
         }
+        if (g_qsWnd && IsWindowVisible(g_qsWnd)) InvalidateRect(g_qsWnd, nullptr, FALSE);
         RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
         InvalidateRect(h, &r, FALSE);
         if (g_islandWnd) IslandRender(g_islandWnd);
@@ -17677,12 +17685,11 @@ static void ToggleNightLight() {
 }
 
 static const wchar_t* CLS_QS = L"StarDesktopQuick";
-static const UINT WM_APP_BRIGHT = WM_APP + 41;       // brightness read finished (wParam = percent + 1, 0 = not available)
-static HWND g_qsWnd = nullptr;
+static const UINT WM_APP_BRIGHT = WM_APP + 41;       // wParam = percent + 1 (0 if unavailable), lParam = write revision
 static int g_qsHot = -1, g_qsDrag = 0;               // g_qsDrag: 21 volume slider, 31 brightness slider while the button is down
 static int g_qsKey = -1;                             // 4.20.0: the item the keyboard is on (a QsHit code, -1 = none)
 static ULONGLONG g_qsHiddenAt = 0;
-static bool g_brTouched = false;                       // the slider was moved since the flyout opened: an older read must not overwrite it
+static LONG g_brRevision = 0, g_brReading = 0;
 static int g_brPct = -1, g_brState = 0;              // brightness: state 0 checking, 1 available, 2 not available (no WMI brightness: desktop monitors)
 
 // ---- brightness through WMI (root\wmi: WmiMonitorBrightness / WmiMonitorBrightnessMethods). Plain pointers only, so these can be wrapped in __try.
@@ -17699,7 +17706,7 @@ static IWbemServices* WmiConnect() {
 static int WmiGetBrightness() {                      // 0..100, or -1
     int result = -1;
     IWbemServices* svc = WmiConnect(); if (!svc) return -1;
-    BSTR lang = SysAllocString(L"WQL"), q = SysAllocString(L"SELECT CurrentBrightness FROM WmiMonitorBrightness");
+    BSTR lang = SysAllocString(L"WQL"), q = SysAllocString(L"SELECT CurrentBrightness FROM WmiMonitorBrightness WHERE Active = TRUE");
     IEnumWbemClassObject* en = nullptr;
     HRESULT hr = svc->ExecQuery(lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en);
     SysFreeString(lang); SysFreeString(q);
@@ -17720,7 +17727,7 @@ static int WmiGetBrightness() {                      // 0..100, or -1
 static bool WmiSetBrightness(int pct) {
     bool ok = false;
     IWbemServices* svc = WmiConnect(); if (!svc) return false;
-    BSTR lang = SysAllocString(L"WQL"), q = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods");
+    BSTR lang = SysAllocString(L"WQL"), q = SysAllocString(L"SELECT * FROM WmiMonitorBrightnessMethods WHERE Active = TRUE");
     IEnumWbemClassObject* en = nullptr;
     HRESULT hr = svc->ExecQuery(lang, q, WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY, nullptr, &en);
     SysFreeString(lang); SysFreeString(q);
@@ -17735,9 +17742,11 @@ static bool WmiSetBrightness(int pct) {
                 SUCCEEDED(clsObj->GetMethod(meth, 0, &inDef, nullptr)) && inDef &&
                 SUCCEEDED(inDef->SpawnInstance(0, &inst)) && inst) {
                 VARIANT vt, vb; VariantInit(&vt); VariantInit(&vb);
-                vt.vt = VT_I4; vt.lVal = 1; vb.vt = VT_I4; vb.lVal = pct;
-                inst->Put(L"Timeout", 0, &vt, 0); inst->Put(L"Brightness", 0, &vb, 0);
-                ok = SUCCEEDED(svc->ExecMethod(path.bstrVal, meth, 0, nullptr, inst, nullptr, nullptr));
+                vt.vt = VT_I4; vt.lVal = 0; vb.vt = VT_UI1; vb.bVal = (BYTE)pct;
+                if (SUCCEEDED(inst->Put(L"Timeout", 0, &vt, 0)) &&
+                    SUCCEEDED(inst->Put(L"Brightness", 0, &vb, 0))) {
+                    ok = SUCCEEDED(svc->ExecMethod(path.bstrVal, meth, 0, nullptr, inst, nullptr, nullptr));
+                }
             }
             if (inst) inst->Release();
             if (inDef) inDef->Release();
@@ -17754,7 +17763,7 @@ static DWORD WINAPI BrightWriteThread(LPVOID) {      // applies the latest reque
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         LONG t = InterlockedExchange(&g_brTarget, -1);
-        if (t >= 0) { __try { WmiSetBrightness((int)t); } __except (EXCEPTION_EXECUTE_HANDLER) {} if (g_islandOn) IslandShowHud(2, (int)t); continue; }
+        if (t >= 0) { __try { WmiSetBrightness((int)t); } __except (EXCEPTION_EXECUTE_HANDLER) {} continue; }
         InterlockedExchange(&g_brBusy, 0);
         if (g_brTarget >= 0 && InterlockedCompareExchange(&g_brBusy, 1, 0) == 0) continue;
         break;
@@ -17764,20 +17773,32 @@ static DWORD WINAPI BrightWriteThread(LPVOID) {      // applies the latest reque
 }
 static void BrightApply(int pct) {
     if (pct < 0) pct = 0; if (pct > 100) pct = 100;
-    g_brPct = pct; g_brTouched = true;
+    g_brPct = pct;
+    InterlockedIncrement(&g_brRevision);
     InterlockedExchange(&g_brTarget, pct);
     if (InterlockedCompareExchange(&g_brBusy, 1, 0) == 0) {
         HANDLE th = CreateThread(nullptr, 0, BrightWriteThread, nullptr, 0, nullptr);
         if (th) CloseHandle(th); else InterlockedExchange(&g_brBusy, 0);
     }
+    if (g_islandOn) IslandShowHud(2, pct);
 }
 static DWORD WINAPI BrightReadThread(LPVOID p) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    LPARAM revision = reinterpret_cast<LPARAM>(p);
     int v = -1;
     __try { v = WmiGetBrightness(); } __except (EXCEPTION_EXECUTE_HANDLER) { v = -1; }
-    PostMessageW((HWND)p, WM_APP_BRIGHT, (WPARAM)(v < 0 ? 0 : v + 1), 0);
+    if (!PostMessageW(g_qsWnd, WM_APP_BRIGHT, (WPARAM)(v < 0 ? 0 : v + 1), revision))
+        InterlockedExchange(&g_brReading, 0);
     CoUninitialize();
     return 0;
+}
+
+static void QueueBrightnessRead() {
+    if (g_qsDrag == 31 || InterlockedCompareExchange(&g_brBusy, 0, 0) ||
+        InterlockedCompareExchange(&g_brReading, 1, 0)) return;
+    HANDLE thread = CreateThread(nullptr, 0, BrightReadThread, reinterpret_cast<LPVOID>((INT_PTR)g_brRevision), 0, nullptr);
+    if (thread) CloseHandle(thread);
+    else InterlockedExchange(&g_brReading, 0);
 }
 
 // ---- Wi-Fi through the WLAN API: connection, signal, radio state, saved profiles, connect to a saved network
@@ -17891,14 +17912,8 @@ static bool WifiSetRadio(bool on) {                  // may need the right to ch
     WlanCloseHandle(hc, nullptr);
     return r == ERROR_SUCCESS;
 }
-static void MediaKey(WORD vk) {
-    INPUT in[2] = {};
-    in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = vk;
-    in[1] = in[0]; in[1].ki.dwFlags = KEYEVENTF_KEYUP;
-    SendInput(2, in, sizeof(INPUT));
-}
 static void VolSetPct(int pct) {
-    if (!g_epv && !VolAttach()) return;
+    if (!VolAttach()) return;
     if (pct < 0) pct = 0; if (pct > 100) pct = 100;
     g_epv->SetMasterVolumeLevelScalar(pct / 100.f, nullptr);
     if (pct > 0) g_epv->SetMute(FALSE, nullptr);
@@ -18004,7 +18019,7 @@ static int QsWifiRows() { return (g_wifi.present && !g_wifi.radioOff) ? imin(5, 
 static int QsTileRows(){ return (6 + QsCols() - 1) / QsCols(); }
 static int QsVolY()   { return QS_TY + QsTileRows() * (QS_TH + QS_TGAP) + 14; }
 static int QsBrY()    { return QsVolY() + 44 + QsMixerH(); }
-static int QsMediaY() { return QsBrY() + 50; }
+static int QsMediaY() { return QsBrY() + 88; }
 static int QsWifiY()  { return QsMediaY() + 46; }
 static int QsOutH();
 static int QsPowerY() { return QsOutH() - 48; }          // bottom-anchored: the row sits on the panel edge
@@ -18085,7 +18100,7 @@ static void HideQuickSettings() {
     if (g_qsPwEdit) { DestroyWindow(g_qsPwEdit); g_qsPwEdit = nullptr; }   // 4.20.0: drop the password box with the panel
     g_qsPwMode = false; g_qsKey = -1;
     FreeAudioSessions();
-    if (g_qsWnd && IsWindowVisible(g_qsWnd)) { KillTimer(g_qsWnd, 1); ShowWindow(g_qsWnd, SW_HIDE); g_qsHiddenAt = GetTickCount64(); }
+    if (g_qsWnd && IsWindowVisible(g_qsWnd)) { KillTimer(g_qsWnd, 1); ShowWindow(g_qsWnd, SW_HIDE); g_qsHiddenAt = GetTickCount64(); EnsureSmtc(); }
 }
 static void ShowQuickSettings() {
     if (!g_qsWnd) return;
@@ -18095,16 +18110,16 @@ static void ShowQuickSettings() {
     PollIndicators(true);
     WifiRefresh();
     if (g_qsMixerOpen) RefreshAudioSessions();
-    g_qsHot = -1; g_qsDrag = 0; g_brTouched = false; g_fg.on = false; g_qsKey = -1;
+    g_qsHot = -1; g_qsDrag = 0; g_fg.on = false; g_qsKey = -1;
     if (g_qsPwEdit) { DestroyWindow(g_qsPwEdit); g_qsPwEdit = nullptr; }
     g_qsPwMode = false;
-    HANDLE th = CreateThread(nullptr, 0, BrightReadThread, (LPVOID)g_qsWnd, 0, nullptr);      // the answer arrives as WM_APP_BRIGHT
-    if (th) CloseHandle(th); else g_brState = 2;
+    QueueBrightnessRead();
     int hgt = QsWinH();
     int x = g_scrW - QsW() - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - hgt - 8;
     SetWindowPos(g_qsWnd, HWND_TOPMOST, x, y, QsW(), hgt, SWP_NOACTIVATE);
     AnimShow(g_qsWnd);
     ForceForeground(g_qsWnd);
+    EnsureSmtc();
     SetTimer(g_qsWnd, 1, 500, nullptr);
     InvalidateRect(g_qsWnd, nullptr, FALSE);
 }
@@ -18191,9 +18206,9 @@ static void QsClick(HWND h, int hit) {
         QsFit(h);
         InvalidateRect(h, nullptr, FALSE);
         break;
-    case 32: MediaKey(VK_MEDIA_PREV_TRACK); break;
-    case 33: MediaKey(VK_MEDIA_PLAY_PAUSE); break;
-    case 34: MediaKey(VK_MEDIA_NEXT_TRACK); break;
+    case 32: SmtcMediaCommand(1); break;
+    case 33: SmtcMediaCommand(2); break;
+    case 34: SmtcMediaCommand(3); break;
     case 50: HideQuickSettings(); LockWorkStation(); break;
     case 51: HideQuickSettings(); ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE); break;
     case 52: HideQuickSettings(); DoPower(1); break;
@@ -18220,9 +18235,21 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_qsDrag && !g_fg.on) HideQuickSettings(); return 0;
     case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, QsW(), QsWinH(), true, g_barTop); return TRUE; }
-    case WM_TIMER: if (w == 1) { static int tk = 0; PollIndicators(false); if (++tk % 6 == 0) { WifiRefresh(); QsFit(h); } InvalidateRect(h, nullptr, FALSE); } return 0;
+    case WM_TIMER:
+        if (w == 1) {
+            static int tk = 0;
+            PollIndicators(false, true);
+            QueueBrightnessRead();
+            if (++tk % 6 == 0) { WifiRefresh(); QsFit(h); }
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
     case WM_APP_BRIGHT:
-        if (w == 0) g_brState = 2; else { g_brState = 1; if (g_qsDrag != 31 && !g_brTouched) g_brPct = (int)w - 1; }
+        InterlockedExchange(&g_brReading, 0);
+        if (g_qsDrag != 31 && l == g_brRevision && !InterlockedCompareExchange(&g_brBusy, 0, 0)) {
+            g_brState = w ? 1 : 2;
+            g_brPct = (int)w - 1;
+        }
         InvalidateRect(h, nullptr, FALSE); return 0;
     case WM_APP_QSCONNECT: QsPwEnd(h, true); return 0;
     case WM_APP_QSCANCEL:  QsPwEnd(h, false); return 0;
@@ -18420,8 +18447,13 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 wchar_t pc[16]; swprintf_s(pc, L"%d%%", g_brPct < 0 ? 0 : g_brPct);
                 DrawTextC(g, pc, C_TEXT, RectF((REAL)(QsW() - 58), (REAL)QsBrY() + 10, 44.f, 24.f), 10.f, true, StringAlignmentFar);
             } else DrawTextC(g, g_brState == 0 ? L"Brightness: checking..." : L"Brightness is not available on this display", C_MUTED, RectF(60.f, (REAL)QsBrY() + 10, (REAL)(QsW() - 76), 24.f), 9.f);
-            // media keys
-            static const wchar_t* mg[3] = { L"\uE892", L"\uE768", L"\uE893" };
+            const wchar_t* mediaTitle = g_mediaTitle.empty() ? L"No media playing" : g_mediaTitle.c_str();
+            const std::wstring& mediaDetail = g_mediaArtist.empty() ? g_mediaApp : g_mediaArtist;
+            DrawTextC(g, mediaTitle, g_mediaTitle.empty() ? C_MUTED : C_TEXT,
+                      RectF(20.f, (REAL)QsMediaY() - 39, (REAL)(QsW() - 40), 20.f), 10.f, true);
+            if (!g_mediaTitle.empty() && !mediaDetail.empty())
+                DrawTextC(g, mediaDetail, C_MUTED, RectF(20.f, (REAL)QsMediaY() - 21, (REAL)(QsW() - 40), 17.f), 9.f);
+            const wchar_t* mg[3] = { L"\uE892", g_mediaPlaying ? L"\uE769" : L"\uE768", L"\uE893" };
             for (int i = 0; i < 3; ++i) {
                 RECT mr = QsMedia(i);
                 FillRectC(g, (g_qsHot == 32 + i || g_qsKey == 32 + i) ? C_HOVER : C_CONTROL, mr.left, mr.top, 64, 34);
@@ -30556,8 +30588,14 @@ static int RunSelfTest() {
         bool k3 = IconCacheName(L"iconcache_48.db", 3) && IconCacheName(L"thumbcache_96.db", 3);
         bool no = !IconCacheName(L"notes.db", 3);
         int rows = ST_RowCount(2);
-        bool section = rows == 10 && ST_ROWS[2][6].type == 1 && ST_ROWS[2][7].type == 1 && ST_ROWS[2][8].type == 1
-                    && wcslen(Tr(ST_ROWS[2][6].label)) > 0 && wcslen(Tr(ST_ROWS[2][7].label)) > 0;
+        int cacheRow = 0;
+        while (cacheRow < rows && ST_ROWS[2][cacheRow].label != T_D_ICONCACHE) ++cacheRow;
+        const int cacheLabels[] = { T_D_ICONCACHE, T_D_THUMBCACHE, T_D_CACHEBOTH };
+        bool section = cacheRow + 3 <= rows;
+        for (int i = 0; section && i < 3; ++i) {
+            const auto& row = ST_ROWS[2][cacheRow + i];
+            section = row.label == cacheLabels[i] && row.type == 1 && wcslen(Tr(row.label)) > 0;
+        }
         STCheck(k1 && k2 && k3 && no && section,
                 L"the settings' cache section clears the icons and the thumbnails separately",
                 std::to_wstring(rows) + L" rows on the Desktop tab");

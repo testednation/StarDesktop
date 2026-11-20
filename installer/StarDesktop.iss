@@ -2,7 +2,7 @@
 ; Expects the program built next to this folder: StarDesktop.exe (64-bit) and / or StarDesktop32.exe (32-bit).
 
 #ifndef AppVer
-  #define AppVer "4.52.0"
+  #define AppVer "4.53.0"
 #endif
 #define AppName "StarDesktop"
 #define AppExe  "StarDesktop.exe"
@@ -59,8 +59,10 @@ PrivilegesRequiredOverridesAllowed=dialog
 ; what it has to, the files are swapped, and RestartApplications brings the shell back automatically.
 CloseApplications=force
 RestartApplications=yes
-#if Have64
+#if Have64 && !Have32
 ArchitecturesAllowed=x64compatible
+#endif
+#if Have64
 ArchitecturesInstallIn64BitMode=x64compatible
 #endif
 MinVersion=10.0
@@ -82,6 +84,8 @@ Source: "..\Everything64.dll"; DestDir: "{app}"; Check: Is64BitInstallMode;     
 Source: "..\Everything32.dll"; DestDir: "{app}"; Check: not Is64BitInstallMode; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md";        DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CHANGELOG.md";     DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE";          DestDir: "{app}"; Flags: ignoreversion
+Source: "..\assets\StarDesktop-512.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\StarDesktop.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
