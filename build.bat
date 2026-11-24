@@ -39,6 +39,10 @@ rem process the image then fails to start at all (exit code 0xC0000005 before ma
 set "LFLAGS="
 :setdone
 
+rem ---- optional overrides for the WinPE build (set by build-pe.bat)
+if defined SD_OUT set "OUT=%SD_OUT%"
+if defined SD_EXTRA_CFLAGS set "CFLAGS=%CFLAGS% %SD_EXTRA_CFLAGS%"
+
 rem ---- newest MSVC toolset that has the headers
 if defined MSVC goto :havemsvc
 for /f "delims=" %%d in ('dir /b /ad /o:n "%BT%\VC\Tools\MSVC" 2^>nul') do if exist "%BT%\VC\Tools\MSVC\%%d\include\vcruntime.h" set "MSVC=%BT%\VC\Tools\MSVC\%%d"

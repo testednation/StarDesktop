@@ -88,16 +88,105 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "comdlg32.lib")
 #pragma comment(lib, "dwmapi.lib")
+#ifndef STAR_PE
 #pragma comment(lib, "comctl32.lib")
+#endif
 #pragma comment(lib, "version.lib")
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
+#ifndef STAR_PE
 #pragma comment(lib, "wlanapi.lib")
+#endif
 #pragma comment(lib, "urlmon.lib")
 #pragma comment(lib, "wininet.lib")
 #pragma comment(lib, "wintrust.lib")
 #pragma comment(lib, "wbemuuid.lib")
+
+// ------------------------------------------------------------------ STAR_PE
+// Stock WinPE ships neither wlanapi.dll (nor the WLAN service stack behind it)
+// nor comctl32.dll. Both are hard imports in the normal build, which makes the
+// loader reject the whole process before main() runs. Under STAR_PE they are
+// resolved lazily: the shell starts on any PE, Wi-Fi reports unavailable when
+// wlanapi.dll is absent, and the thumbnail-toolbar bitmap fallback is skipped
+// when comctl32.dll is absent. On a full Windows host these forward normally.
+#ifdef STAR_PE
+
+static HMODULE g_sdPeWlan   = nullptr;
+static HMODULE g_sdPeComctl = nullptr;
+
+static HMODULE SdPeLoadMod(HMODULE& slot, const wchar_t* name) {
+    if (!slot) slot = LoadLibraryW(name);
+    return slot;
+}
+
+template <typename Fn>
+static Fn SdPeGetFn(HMODULE mod, const char* name) {
+    return mod ? reinterpret_cast<Fn>(reinterpret_cast<void*>(GetProcAddress(mod, name))) : nullptr;
+}
+
+// Definitions match the extern "C" declarations in wlanapi.h exactly, so the
+// linker needs no import library and emits no static wlanapi.dll dependency.
+extern "C" DWORD WINAPI WlanOpenHandle(DWORD dwClientVersion, PVOID pReserved, PDWORD pdwNegotiatedVersion, PHANDLE phClientHandle) {
+    using Fn = DWORD (WINAPI *)(DWORD, PVOID, PDWORD, PHANDLE);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanOpenHandle");
+    return f ? f(dwClientVersion, pReserved, pdwNegotiatedVersion, phClientHandle) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanCloseHandle(HANDLE hClientHandle, PVOID pReserved) {
+    using Fn = DWORD (WINAPI *)(HANDLE, PVOID);
+    Fn f = SdPeGetFn<Fn>(g_sdPeWlan, "WlanCloseHandle");
+    return f ? f(hClientHandle, pReserved) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanEnumInterfaces(HANDLE hClientHandle, PVOID pReserved, PWLAN_INTERFACE_INFO_LIST* ppInterfaceList) {
+    using Fn = DWORD (WINAPI *)(HANDLE, PVOID, PWLAN_INTERFACE_INFO_LIST*);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanEnumInterfaces");
+    return f ? f(hClientHandle, pReserved, ppInterfaceList) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanSetInterface(HANDLE hClientHandle, CONST GUID* pInterfaceGuid, WLAN_INTF_OPCODE OpCode, DWORD dwDataSize, CONST PVOID pData, PVOID pReserved) {
+    using Fn = DWORD (WINAPI *)(HANDLE, CONST GUID*, WLAN_INTF_OPCODE, DWORD, CONST PVOID, PVOID);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanSetInterface");
+    return f ? f(hClientHandle, pInterfaceGuid, OpCode, dwDataSize, pData, pReserved) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanQueryInterface(HANDLE hClientHandle, CONST GUID* pInterfaceGuid, WLAN_INTF_OPCODE OpCode, PVOID pReserved, PDWORD pdwDataSize, PVOID* ppData, PWLAN_OPCODE_VALUE_TYPE pWlanOpcodeValueType) {
+    using Fn = DWORD (WINAPI *)(HANDLE, CONST GUID*, WLAN_INTF_OPCODE, PVOID, PDWORD, PVOID*, PWLAN_OPCODE_VALUE_TYPE);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanQueryInterface");
+    return f ? f(hClientHandle, pInterfaceGuid, OpCode, pReserved, pdwDataSize, ppData, pWlanOpcodeValueType) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanGetAvailableNetworkList(HANDLE hClientHandle, CONST GUID* pInterfaceGuid, DWORD dwFlags, PVOID pReserved, PWLAN_AVAILABLE_NETWORK_LIST* ppAvailableNetworkList) {
+    using Fn = DWORD (WINAPI *)(HANDLE, CONST GUID*, DWORD, PVOID, PWLAN_AVAILABLE_NETWORK_LIST*);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanGetAvailableNetworkList");
+    return f ? f(hClientHandle, pInterfaceGuid, dwFlags, pReserved, ppAvailableNetworkList) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanConnect(HANDLE hClientHandle, CONST GUID* pInterfaceGuid, CONST PWLAN_CONNECTION_PARAMETERS pConnectionParameters, PVOID pReserved) {
+    using Fn = DWORD (WINAPI *)(HANDLE, CONST GUID*, CONST PWLAN_CONNECTION_PARAMETERS, PVOID);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanConnect");
+    return f ? f(hClientHandle, pInterfaceGuid, pConnectionParameters, pReserved) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanSetProfile(HANDLE hClientHandle, CONST GUID* pInterfaceGuid, DWORD dwFlags, LPCWSTR strProfileXml, LPCWSTR strAllUserProfileSecurity, BOOL bOverwrite, PVOID pReserved, DWORD* pdwReasonCode) {
+    using Fn = DWORD (WINAPI *)(HANDLE, CONST GUID*, DWORD, LPCWSTR, LPCWSTR, BOOL, PVOID, DWORD*);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanSetProfile");
+    return f ? f(hClientHandle, pInterfaceGuid, dwFlags, strProfileXml, strAllUserProfileSecurity, bOverwrite, pReserved, pdwReasonCode) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" DWORD WINAPI WlanGetProfileList(HANDLE hClientHandle, CONST GUID* pInterfaceGuid, PVOID pReserved, PWLAN_PROFILE_INFO_LIST* ppProfileList) {
+    using Fn = DWORD (WINAPI *)(HANDLE, CONST GUID*, PVOID, PWLAN_PROFILE_INFO_LIST*);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanGetProfileList");
+    return f ? f(hClientHandle, pInterfaceGuid, pReserved, ppProfileList) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
+extern "C" VOID WINAPI WlanFreeMemory(PVOID pMemory) {
+    using Fn = VOID (WINAPI *)(PVOID);
+    Fn f = SdPeGetFn<Fn>(g_sdPeWlan, "WlanFreeMemory");
+    if (f) f(pMemory);
+}
+
+// comctl32 declares ImageList_Draw as dllimport, so it cannot be redefined.
+// Route the single call site through this lazy resolver instead.
+static BOOL SdPeImageListDraw(void* himl, int i, HDC hdc, int x, int y, UINT fStyle) {
+    using Fn = BOOL (WINAPI *)(void*, int, HDC, int, int, UINT);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeComctl, L"comctl32.dll"), "ImageList_Draw");
+    return f ? f(himl, i, hdc, x, y, fStyle) : FALSE;
+}
+
+#endif // STAR_PE
 
 using namespace Gdiplus;
 
@@ -14567,7 +14656,11 @@ static LRESULT CALLBACK ThumbProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (btn.hIcon) {
                         DrawIconEx(mem, ix, iy, btn.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
                     } else if (himl && (btn.dwMask & THB_BITMAP)) {
+#ifdef STAR_PE
+                        SdPeImageListDraw(himl, btn.iBitmap, mem, ix, iy, ILD_TRANSPARENT);
+#else
                         ImageList_Draw(himl, btn.iBitmap, mem, ix, iy, ILD_TRANSPARENT);
+#endif
                     }
                 }
             }

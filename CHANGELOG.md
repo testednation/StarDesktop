@@ -1,5 +1,9 @@
 # StarDesktop changelog
 
+## 4.56.0
+- **WinPE edition.** Added a dedicated WinPE build (`build-pe.bat`, `/DSTAR_PE`) that runs in stock Windows PE. The normal binaries hard-import `wlanapi.dll` and `comctl32.dll`, neither of which ships with PE; `wlanapi.dll` also drags in the whole WLAN service stack. In the PE build both are resolved lazily with LoadLibraryW/GetProcAddress: Wi-Fi reports unavailable when wlanapi.dll is absent, and the thumbnail-toolbar bitmap fallback is skipped when comctl32.dll is absent. The other 17 imports are present in stock PE, and the CRT is statically linked (no UCRT/VCRUNTIME dependency). Ships as `StarDesktop-WinPE-<version>.zip` with both architectures, both Everything DLLs, an `install.cmd` for mounted images and SHA-256 sums.
+- Verified: both PE binaries build clean, `dumpbin /DEPENDENTS` shows 17 DLLs with neither wlanapi nor comctl32, and both pass `--self-test`. Not yet boot-tested inside a live PE image.
+
 ## 4.55.0
 - **Confirmation guard for instant power.** Ctrl+Shift+T / Ctrl+Shift+R no longer power the machine off on a single stray press. By default the first press only arms the action and the dynamic island shows "Press again to power off/restart"; a second matching press within 3 seconds fires it. Turning the guard off restores the old one-press behaviour.
 - **Option to disable the power hotkeys.** "Enable instant power hotkeys" (Settings > Desktop, and the taskbar menu) stops StarDesktop grabbing Ctrl+Shift+T/R entirely, so editors and terminals that use those combinations get them back. Also available as `:instantpower on|off`; the guard is `:powerguard on|off`.

@@ -27,12 +27,13 @@ Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To 
 
 ## 2. Installing
 
-### StarDesktop 4.55.0 release files
+### StarDesktop 4.56.0 release files
 
 | Filename | How to use it |
 | --- | --- |
-| `StarDesktop-Setup-4.55.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
-| `StarDesktop-Portable-4.55.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
+| `StarDesktop-Setup-4.56.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
+| `StarDesktop-Portable-4.56.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
+| `StarDesktop-WinPE-4.56.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
 
 Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
 
@@ -56,6 +57,7 @@ The sources are `main.cpp`, `version.h`, `version.rc`, `app.manifest` and `asset
 build-all.bat        everything a release needs: 64-bit + 32-bit + installer + portable ZIP + self-test
 build.bat            64-bit build, produces StarDesktop.exe
 build32.bat          32-bit build, produces StarDesktop32.exe
+build-pe.bat         WinPE edition, produces StarDesktopPE.exe + StarDesktopPE32.exe (no hard wlanapi/comctl32 imports)
 build-installer.bat  the Inno Setup installer, into dist\
 ```
 
