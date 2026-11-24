@@ -2,11 +2,11 @@
 #pragma once
 
 #define MS_VER_MAJOR 4
-#define MS_VER_MINOR 53
+#define MS_VER_MINOR 55
 #define MS_VER_PATCH 0
 #define MS_VER_BUILD 0
 
-#define MS_VER_STR   "4.53.0"
-#define MS_VER_WSTR  L"4.53.0"
+#define MS_VER_STR   "4.55.0"
+#define MS_VER_WSTR  L"4.55.0"
 #define MS_PRODUCT   "StarDesktop"
 #define MS_COMPANY   "Nossy Drelich"

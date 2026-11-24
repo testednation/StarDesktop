@@ -27,12 +27,12 @@ Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To 
 
 ## 2. Installing
 
-### StarDesktop 4.53.0 release files
+### StarDesktop 4.55.0 release files
 
 | Filename | How to use it |
 | --- | --- |
-| `StarDesktop-Setup-4.53.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
-| `StarDesktop-Portable-4.53.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
+| `StarDesktop-Setup-4.55.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
+| `StarDesktop-Portable-4.55.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
 
 Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
 
@@ -53,7 +53,7 @@ There are three ways, from simplest to most involved.
 The sources are `main.cpp`, `version.h`, `version.rc`, `app.manifest` and `assets\StarDesktop.ico`. Open a normal Command Prompt in this folder and run:
 
 ```
-build-all.bat        everything a release needs: 64-bit + 32-bit + installer + self-test
+build-all.bat        everything a release needs: 64-bit + 32-bit + installer + portable ZIP + self-test
 build.bat            64-bit build, produces StarDesktop.exe
 build32.bat          32-bit build, produces StarDesktop32.exe
 build-installer.bat  the Inno Setup installer, into dist\
@@ -128,6 +128,10 @@ A shell is a good candidate for signing: the installer writes to `HKLM` and the 
 
 **4.38.0.** The desktop background can leave pictures behind: **Wallpaper > Solid colour** six preset colours, **Choose a colour...** for any of them - and **Wallpaper > Gradient** six two-colour looks whose both ends you can edit and whose **Direction** (top to bottom, left to right, diagonal) repaints while you point at it. **Wallpaper > Bing photo of the day** fetches the daily Bing wallpaper automatically. **Wallpaper > Photos from a feed** pulls the desktop's next photo from Reddit's **r/EarthPorn** feed - or from **any RSS / Atom / Reddit JSON URL** you type - downloading it in the background, checking the file really is a picture before showing it, keeping the newest six under %LOCALAPPDATA%\StarDesktop\wallfeed and turning over on a timer or on **Next photo**.
 
+**4.54.0.** Two hard-edged conveniences. **Esc twice within 350 ms** on the same active window or dialog now force-closes it: a polite close is tried first, and if the app is hung or refuses, its process is terminated outright. StarDesktop enables `SeDebugPrivilege` at startup so elevated processes can be closed too, with a guard list protecting the shell and critical Windows processes. And **Ctrl+Shift+T / Ctrl+Shift+R** power the machine off or restart instantly through the kernel (`NtShutdownSystem`), the way a hardware power button does - no dialogs, no waiting for apps or services. Unsaved work is lost. Both appear in the shortcut guide (Win+?).
+
+**4.55.0.** The power hotkeys grew a safety net. By default the first Ctrl+Shift+T/R only **arms** the action and the dynamic island asks you to press again; a second matching press within three seconds fires it. The confirmation guard can be turned off (`:powerguard off`), and **Enable instant power hotkeys** in Settings > Desktop or the taskbar menu stops the shell grabbing those keys at all, so editors and terminals that use Ctrl+Shift+T/R get them back (`:instantpower off`). Also new: **Mac-style smooth scrolling** - wheel notches in the Start menu, launcher and Settings lists ease toward their target at about 60 fps instead of jumping. Toggle it in Settings > Desktop or the taskbar menu, or with `:smoothscroll off` (all three default on).
+
 **Flyouts from the keyboard.** None of the three flyouts needs a mouse. **Up / Left** and **Down / Right / Tab** walk a keyboard cursor over the controls in reading order - a thin accent ring marks where it is - and **Enter or Space** presses the control under it. On the volume and opacity sliders the arrows nudge the value 5% instead of moving on; in the notification centre **Enter** opens a notification and **Delete** dismisses it without opening; **Esc** closes the panel. The password prompt for a new network is a three-stop walk (field, Connect, Cancel).
 
 **Joining a Wi-Fi network.** The quick settings flyout lists every network in range, not just the profiles you have saved - saved ones first, then by signal strength, each with its strength and a padlock when it is secured. Pick a saved network and it connects; pick an open one and it joins; pick a secured one you have never used and the panel turns into a small password prompt that creates the profile and connects. A key under eight characters is refused with a notification. The list follows the radio: no Wi-Fi, or airplane mode, and it stays empty.
@@ -172,6 +176,8 @@ A shell is a good candidate for signing: the installer writes to `HKLM` and the 
 | `:update [url]`                                       | report the update state, or set the update source                                       |
 | `:export` / `:layout`                                  | save the whole setup (launchpad, zones, docks) to a file                                 |
 | `:import`                                             | load a saved layout file back                                                            |
+| `:powerguard on|off`, `:instantpower on|off`          | require a second press before power off/restart, or disable the power hotkeys entirely    |
+| `:smoothscroll on|off`                                | Mac-style momentum scrolling in the menus and Settings                                   |
 
 In the result list: Enter opens, Ctrl+Enter runs as administrator, Shift+Enter opens the containing folder, Alt+Enter shows properties, F3 toggles the preview pane, Ctrl+Space opens Quick Look, Ctrl+D pins to the desktop, Ctrl+P pins to the taskbar, and a right-click gives the shell menu.
 
@@ -215,6 +221,9 @@ In the result list: Enter opens, Ctrl+Enter runs as administrator, Shift+Enter o
 | Ctrl+P (in the Win+V panel)           | pin / unpin the selected clipboard entry                             |
 | Ctrl+S (in the Win+V panel)           | save the selected clipboard entry as a snippet                       |
 | F2, Shift+F2, F5, Del, Ctrl+A / C / X / V | open Settings, rename, refresh, delete, select all, copy, cut, paste on the StarDesktop desktop |
+| Esc twice within 350 ms | force-close the same active window or dialog (polite close first, then kill a hung process) |
+| Ctrl+Shift+T | power off instantly (first press arms, second confirms; unsaved work is lost) |
+| Ctrl+Shift+R | restart instantly (first press arms, second confirms; unsaved work is lost) |
 
 Every shortcut in this table except Win+1..9, Win+Ctrl+Left/Right/1..9, the Win tap, Alt+Space, Alt+Tab, Win+Tab and Ctrl+Alt+R can be changed: settings window > **Keys**, or `:hotkey`.
 
@@ -243,9 +252,10 @@ If a window goes missing after using virtual desktops, set the number of desktop
 | File                                                  | Purpose                                                                               |
 | ----------------------------------------------------- | ------------------------------------------------------------------------------------- |
 | `main.cpp`, `version.h`, `version.rc`, `app.manifest` | the program                                                                           |
-| `build-all.bat`                                       | the whole release: 64-bit + 32-bit + installer + self-test                            |
+| `build-all.bat`                                       | the whole release: 64-bit + 32-bit + installer + portable ZIP + self-test                            |
 | `build.bat`, `build32.bat`                            | 64-bit and 32-bit builds                                                              |
 | `build-installer.bat`, `sign.bat`                     | the installer into `dist\`, and optional Authenticode signing                         |
+| `build-portable.bat`                                   | the portable ZIP into `dist\` (both 64-bit and 32-bit shells)                          |
 | `assets\`                                             | icon (`StarDesktop.ico`, PNGs), installer images and `make_icon.py`, which draws them |
 | `installer\`                                          | Inno Setup script, `install.bat`, Paquet Builder notes                                |
 | `CHANGELOG.md`                                        | every release and what is unverified                                                  |

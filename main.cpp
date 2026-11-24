@@ -37,6 +37,7 @@
 #include <iphlpapi.h>
 #include <tlhelp32.h>
 #include <malloc.h>      // _resetstkoflw
+static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early reset sites)
 #include <mmdeviceapi.h>
 #include <endpointvolume.h>
 #include <audioclient.h>
@@ -177,6 +178,8 @@ static const UINT WM_APP_ZONEDROP  = WM_APP + 47;    // 4.28.0: a window was let
 static const UINT WM_APP_ICONCACHE = WM_APP + 51;    // 4.35.0: Ctrl+Alt+I - throw the icon and thumbnail caches away, then refresh
 static const UINT WM_APP_NEWTEXT   = WM_APP + 52;    // 4.35.0: Ctrl+Alt+N - a new text document on the desktop
 static const UINT WM_APP_TERM      = WM_APP + 53;    // 4.36.0: Ctrl+Alt+T - a terminal in the foreground window's folder
+static const UINT WM_APP_INSTOFF   = WM_APP + 72;    // 4.54.0: Ctrl+Shift+T - instant power off (NtShutdownSystem)
+static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - instant restart (NtShutdownSystem)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // Everything worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 
@@ -571,6 +574,19 @@ static void EnablePrivilege(const wchar_t* name) {
     if (LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid))
         AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
     CloseHandle(tok);
+}
+// Same, but reports whether the token actually has the privilege (needed before a kernel power call).
+static bool EnablePrivilegeChecked(const wchar_t* name) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return false;
+    TOKEN_PRIVILEGES tp = {}; tp.PrivilegeCount = 1; tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+    bool ok = LookupPrivilegeValueW(nullptr, name, &tp.Privileges[0].Luid) != FALSE;
+    if (ok) {
+        AdjustTokenPrivileges(tok, FALSE, &tp, 0, nullptr, nullptr);
+        ok = GetLastError() != ERROR_NOT_ALL_ASSIGNED;
+    }
+    CloseHandle(tok);
+    return ok;
 }
 
 // ------------------------------------------------------------------ registry settings
@@ -5583,7 +5599,7 @@ static void RefreshSearch(bool force) {
         std::wstring q = Trim(buf);
         if (!force && q == g_query) break;
         force = false;
-        g_query = q; g_resSel = g_resTop = 0;
+        SmoothScrollReset(); g_query = q; g_resSel = g_resTop = 0;   // 4.55.0
         if (!g_launch && g_query.empty()) { g_idleTop = 0; BuildIdleRows(); }
         UpdateResults();
         SchedulePreview();
@@ -6154,7 +6170,7 @@ static void OpenMenu(bool launcher) {
     if (g_lpWnd && IsWindowVisible(g_lpWnd)) HideLaunchpad();     // 4.26.0: the launchpad and the menu never stack
     if (g_mcWnd && IsWindowVisible(g_mcWnd)) HideMission();       // 4.27.0: nor mission control
     g_launch = launcher;
-    g_query.clear(); g_resSel = g_resTop = 0; g_hotMenu = -1; g_idleTop = 0; g_metroTop = 0; BuildIdleRows();
+    SmoothScrollReset(); g_query.clear(); g_resSel = g_resTop = 0; g_hotMenu = -1; g_idleTop = 0; g_metroTop = 0;   // 4.55.0 BuildIdleRows();
     if (g_edit) SetWindowTextW(g_edit, L"");
     UpdateResults();
     FreePreview();
@@ -6244,6 +6260,8 @@ static LRESULT CALLBACK ShortcutsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     { L"Win+Shift+B", L"Launchpad Fullscreen Grid" },
                     { L"Win+Shift+W", L"Mission Control Overview" },
                     { L"Ctrl+Alt+R", L"Restart StarDesktop" },
+                    { L"Ctrl+Shift+T", L"Instant Power Off (press twice if guarded)" },
+                    { L"Ctrl+Shift+R", L"Instant Restart (press twice if guarded)" },
                     { L"Win+1..9", L"Switch virtual desktops" }
                 }},
                 { L"Desktop, Fences & Productivity", {
@@ -6300,6 +6318,36 @@ static void ShowShortcutGuide() {
     }
 }
 
+// 4.54.0: instant power transition straight to the kernel, the way instantshutdown.exe does it.
+// SeShutdownPrivilege is already enabled at startup; NtShutdownSystem is resolved dynamically from ntdll
+// so the shell loads on every Windows version. Action: 0 = shutdown / power off, 1 = reboot.
+// This is deliberately immediate: no app-close prompts, no services wait. Unsaved work is lost.
+// 4.55.0: instant-power hotkeys can be guarded (confirm with a second press) or switched off entirely.
+static bool g_powerGuard = true;           // HKCU\Software\StarDesktop PowerGuard: require a second Ctrl+Shift+T/R
+static bool g_instantPowerOn = true;       // HKCU\Software\StarDesktop InstantPowerOn: 0 = do not grab Ctrl+Shift+T/R
+static bool g_smoothScroll = true;         // HKCU\Software\StarDesktop SmoothScroll: Mac-style momentum scrolling
+
+// 4.55.0: a stray Ctrl+Shift+T/R must not take the machine down. With the guard on the first
+// press only arms the action (the HUD says press again); a second matching press within 3 s fires
+// it. A pure state machine, so the self-test can exercise it without powering anything off.
+static bool PowerGuardPress(int reboot, DWORD now) {
+    static int armed = 0; static DWORD armedAt = 0;
+    if (!g_powerGuard) return true;
+    int which = reboot ? 2 : 1;
+    if (armed == which && now >= armedAt && now - armedAt <= 3000) { armed = 0; return true; }
+    armed = which; armedAt = now;
+    return false;
+}
+static void InstantPower(int reboot) {
+    if (!EnablePrivilegeChecked(SE_SHUTDOWN_NAME)) return;
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (!ntdll) return;
+    typedef LONG(NTAPI* PFN_NtShutdownSystem)(int);
+    PFN_NtShutdownSystem p = (PFN_NtShutdownSystem)GetProcAddress(ntdll, "NtShutdownSystem");
+    if (!p) return;                                  // not present: fall back to the normal path
+    LogNote(reboot ? L"Ctrl+Shift+R: instant restart (NtShutdownSystem)" : L"Ctrl+Shift+T: instant power off (NtShutdownSystem)");
+    p(reboot ? 1 : 2);                               // 1 = reboot, 2 = power off
+}
 static void DoPower(int action) {
     if (action == 0) { LockWorkStation(); return; }
     if (action == 1) { ExitWindowsEx(EWX_LOGOFF, 0); return; }
@@ -6321,6 +6369,48 @@ static void SetIslandOn(bool on);
 static bool g_flashTaskbar = true;         // 4.49.0: allow flashing icon in taskbar when app needs attention
 static bool g_flashBringToTop = false;     // 4.49.0: always bring app to top when it needs attention
 static bool g_preventOffscreen = true;     // 4.49.0: prevent programs and OpenWith dialogs from going offscreen
+// 4.55.0: Mac-style momentum scrolling. A wheel notch sets a target; a 16 ms timer eases the
+// position toward it and rounds into the integer scroll index the render code already uses.
+// One animation slot is enough - only one list is scrolled at a time. With the option off,
+// scrolls write straight through and no timer is created.
+struct SmoothScroll {
+    int*  slot = nullptr;      // the live scroll variable (g_resTop, g_idleTop, g_setScroll, ...)
+    double cur = 0.0;          // eased position
+    double target = 0.0;       // where the last notch aimed
+    int   max = 0;
+    HWND  owner = nullptr;
+    bool  active = false;
+};
+static SmoothScroll g_ss;
+static void SmoothScrollReset() { g_ss = SmoothScroll{}; }
+
+static void SmoothScrollBy(int& slot, int delta, int max, HWND owner) {
+    if (!g_smoothScroll) { slot = imax(0, imin(max, slot + delta)); return; }
+    double base;
+    if (g_ss.active && g_ss.slot == &slot) { base = g_ss.target; }
+    else { g_ss = SmoothScroll{}; g_ss.slot = &slot; base = slot; g_ss.cur = slot; }
+    g_ss.max = max; g_ss.owner = owner;
+    g_ss.target = imax(0, imin(max, (int)base + delta));
+    g_ss.active = true;
+    if (owner) SetTimer(owner, 97, 16, nullptr);          // ~60 fps, re-arming is harmless
+}
+
+static void SmoothScrollTick() {
+    if (!g_ss.active || !g_ss.slot) return;
+    double diff = g_ss.target - g_ss.cur;
+    if (fabs(diff) < 0.2) {
+        g_ss.cur = g_ss.target;
+        int v = imax(0, imin(g_ss.max, (int)(g_ss.cur + 0.5)));
+        if (v != *g_ss.slot) { *g_ss.slot = v; if (g_ss.owner) InvalidateRect(g_ss.owner, nullptr, FALSE); }
+        g_ss.active = false;
+        if (g_ss.owner) KillTimer(g_ss.owner, 97);
+        return;
+    }
+    g_ss.cur += diff * 0.28;                              // ease-out: quick start, soft landing
+    int v = imax(0, imin(g_ss.max, (int)(g_ss.cur + 0.5)));
+    if (v != *g_ss.slot) { *g_ss.slot = v; if (g_ss.owner) InvalidateRect(g_ss.owner, nullptr, FALSE); }
+}
+
 static int ClampAllOffscreenWindows();
 static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     if (n == L"lock") LockWorkStation();
@@ -6359,6 +6449,28 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         else if (v == L"large")  MenuSizeApply(MENU_PRESET_W[2], MENU_PRESET_H[2]);
         else { wchar_t* e = nullptr; long w = wcstol(v.c_str(), &e, 10);
                if (e != v.c_str() && !*e && w > 0) MenuSizeApply((int)w, imax(MENU_H_MIN, g_menuUserH ? g_menuUserH : MENU_PRESET_H[1])); }
+    }
+    else if (n == L"powerguard") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_powerGuard = true;
+        else if (v == L"off" || v == L"0") g_powerGuard = false;
+        else g_powerGuard = !g_powerGuard;
+        RegSetDword(L"PowerGuard", g_powerGuard ? 1 : 0);
+    }
+    else if (n == L"instantpower") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_instantPowerOn = true;
+        else if (v == L"off" || v == L"0") g_instantPowerOn = false;
+        else g_instantPowerOn = !g_instantPowerOn;
+        RegSetDword(L"InstantPowerOn", g_instantPowerOn ? 1 : 0);
+    }
+    else if (n == L"smoothscroll") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_smoothScroll = true;
+        else if (v == L"off" || v == L"0") g_smoothScroll = false;
+        else g_smoothScroll = !g_smoothScroll;
+        RegSetDword(L"SmoothScroll", g_smoothScroll ? 1 : 0);
+        SmoothScrollReset();
     }
     else if (n == L"flash") {
         std::wstring v = Lower(Trim(a));
@@ -6814,6 +6926,7 @@ enum {
     T_ZN_NAME, T_ZN_HINT, T_ZN_EMPTY, T_ZN_ADD, T_ZN_EDIT, T_ZN_APPLY, T_ZN_COUNT,     // 4.27.0: custom zones
     T_D_ICONCACHE, T_D_ICONCACHE_H, T_D_THUMBCACHE, T_D_THUMBCACHE_H, T_D_CACHEBOTH, T_D_CACHEBOTH_H,   // 4.36.0: the cache section
     T_G_FM_PICK,
+    T_D_POWERGUARD, T_D_POWERGUARD_H, T_D_INSTPOWER, T_D_INSTPOWER_H, T_D_SMOOTHSCROLL, T_D_SMOOTHSCROLL_H,   // 4.55.0
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 40
 };
@@ -6953,6 +7066,12 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_CACHEBOTH     */ { L"Clear both caches now", L"\u7acb\u5373\u6e05\u9664\u4e24\u4e2a\u7f13\u5b58" },
     /* T_D_CACHEBOTH_H   */ { L"Ctrl+Alt+I does the same", L"Ctrl+Alt+I \u6548\u679c\u76f8\u540c" },
     /* T_G_FM_PICK      */ { L"Choose custom file manager...", L"\u9009\u62e9\u81ea\u5b9a\u4e49\u6587\u4ef6\u7ba1\u7406\u5668..." },
+    /* T_D_POWERGUARD   */ { L"Confirm instant power hotkeys", L"\u786e\u8ba4\u7acb\u5373\u5f00\u5173\u70ed\u952e" },
+    /* T_D_POWERGUARD_H */ { L"press Ctrl+Shift+T/R twice to act", L"\u6309\u4e24\u6b21 Ctrl+Shift+T/R \u624d\u751f\u6548" },
+    /* T_D_INSTPOWER    */ { L"Enable instant power hotkeys", L"\u542f\u7528\u7acb\u5373\u5f00\u5173\u70ed\u952e" },
+    /* T_D_INSTPOWER_H  */ { L"Ctrl+Shift+T/R (off: other apps keep them)", L"Ctrl+Shift+T/R\uff08\u5173\u95ed\u65f6\u5176\u4ed6\u5e94\u7528\u53ef\u4f7f\u7528\uff09" },
+    /* T_D_SMOOTHSCROLL */ { L"Smooth scrolling", L"\u5e73\u6ed1\u6eda\u52a8" },
+    /* T_D_SMOOTHSCROLL_H */ { L"Mac-style momentum in menus and lists", L"\u83dc\u5355\u548c\u5217\u8868\u4e2d\u7684 Mac \u5f0f\u60ef\u6027\u6eda\u52a8" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -7257,6 +7376,111 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false, bool alt = false) {
 
 static bool g_winDown = false, g_winUsed = false, g_winMenuWasOpen = false;     // the last: the menu was showing when the Win key went down
 
+static bool WinFxOurs(HWND w);
+
+// 4.53.0: double Esc force-closes the active window / dialog. The first Esc is left alone (it still reaches
+// the app, so menus and edit boxes keep working); the second Esc on the same window within 350 ms closes it.
+// A polite WM_CLOSE goes first; if the window is still alive shortly after, the owning process is terminated
+// outright with TerminateProcess. That needs SeDebugPrivilege for elevated or protected processes, so the
+// shell enables it at startup. A short guard list keeps us from killing ourselves or a critical system process.
+struct EscCloseGesture {
+    static constexpr DWORD interval = 350;
+    HWND firstWindow = nullptr;
+    DWORD firstTime = 0;
+    bool held = false;
+    bool swallowed = false;
+
+    bool Press(HWND window, DWORD time) {
+        if (held) return false;
+        held = true;
+        bool match = window && window == firstWindow && time - firstTime <= interval;
+        firstWindow = match ? nullptr : window;
+        firstTime = time;
+        return match;
+    }
+    bool Release() {
+        held = false;
+        bool handled = swallowed;
+        swallowed = false;
+        return handled;
+    }
+};
+
+// Never force-close the shell itself, the desktop, or a process Windows needs to stay alive.
+static bool EscForceProtected(const std::wstring& path) {
+    std::wstring name = PathFindFileNameW(path.c_str());
+    static const wchar_t* kProtected[] = {
+        L"system", L"smss.exe", L"csrss.exe", L"wininit.exe", L"winlogon.exe", L"services.exe",
+        L"lsass.exe", L"lsm.exe", L"svchost.exe", L"fontdrvhost.exe", L"dwm.exe", L"sihost.exe",
+        L"audiodg.exe", L"StarDesktop.exe", L"StarDesktop32.exe"
+    };
+    for (const wchar_t* p : kProtected) if (_wcsicmp(name.c_str(), p) == 0) return true;
+    return false;
+}
+
+struct EscKillCtx { HWND window; DWORD pid; };
+
+// Runs off the hook: TerminateProcess and OpenProcess can block, and the low-level hook has a 1 s budget.
+static DWORD WINAPI EscForceThread(LPVOID param) {
+    EscKillCtx* c = (EscKillCtx*)param;
+    HWND w = c->window; DWORD pid = c->pid;
+    delete c;
+    if (!w || !pid || pid == GetCurrentProcessId()) return 0;
+
+    // Give the app a moment to honour WM_CLOSE on its own before pulling the plug.
+    DWORD_PTR r = 0;
+    for (int i = 0; i < 12 && IsWindow(w); ++i) {
+        if (SendMessageTimeoutW(w, WM_NULL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 50, &r) == 0) break;
+        Sleep(25);
+    }
+    if (!IsWindow(w)) return 0;                       // it closed itself
+
+    DWORD pathPid = 0;
+    HWND owner = GetAncestor(w, GA_ROOTOWNER);
+    if (!owner || !IsWindow(owner)) owner = w;
+    GetWindowThreadProcessId(owner, &pathPid);
+    if (!pathPid) pathPid = pid;
+    std::wstring path = ExeOfWindow(owner);
+    if (path.empty() || EscForceProtected(path)) return 0;
+
+    HANDLE h = OpenProcess(PROCESS_TERMINATE, FALSE, pathPid);
+    if (!h) {
+        // An elevated target can refuse us even with the privilege; retry after (re)enabling it.
+        EnablePrivilege(SE_DEBUG_NAME);
+        h = OpenProcess(PROCESS_TERMINATE, FALSE, pathPid);
+    }
+    if (h) {
+        TerminateProcess(h, 1);
+        CloseHandle(h);
+        wchar_t note[160];
+        swprintf_s(note, L"double Esc: force-closed pid %lu (%ls)", pathPid, PathFindFileNameW(path.c_str()));
+        LogNote(note);
+    }
+    return 0;
+}
+
+static bool HandleEscClose(UINT key, bool up, bool eligible, DWORD time) {
+    static EscCloseGesture gesture;
+    if (key != VK_ESCAPE) {
+        if (!up) gesture.firstWindow = nullptr;
+        return false;
+    }
+    if (up) return gesture.Release();
+    if (gesture.held) return gesture.swallowed;
+    HWND window = eligible ? GetForegroundWindow() : nullptr;
+    if (WinFxOurs(window) || !IsWindowEnabled(window)) window = nullptr;
+    if (gesture.Press(window, time)) {
+        // First ask nicely. The worker escalates to TerminateProcess if the window does not go away.
+        gesture.swallowed = PostMessageW(window, WM_CLOSE, 0, 0) != FALSE;
+        if (gesture.swallowed) {
+            DWORD pid = 0; GetWindowThreadProcessId(window, &pid);
+            EscKillCtx* c = new EscKillCtx{ window, pid };
+            HANDLE t = CreateThread(nullptr, 0, EscForceThread, c, 0, nullptr);
+            if (t) CloseHandle(t); else delete c;
+        }
+    }
+    return gesture.swallowed;
+}
 static void InjectMask() {      // a harmless key press so Windows does not treat Alt/Win on its own as a menu/Start tap
     INPUT in[2] = {};
     in[0].type = INPUT_KEYBOARD; in[0].ki.wVk = 0xE8;
@@ -7271,6 +7495,13 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
             bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
             bool up   = wp == WM_KEYUP   || wp == WM_SYSKEYUP;
             bool altDown = (k->flags & LLKHF_ALTDOWN) != 0;
+
+            if (down || up) {
+                bool plainEsc = k->vkCode == VK_ESCAPE && down &&
+                                g_hkCapture < 0 && !g_swHook && !g_winDown && !altDown &&
+                                GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_SHIFT) >= 0;
+                if (HandleEscClose(k->vkCode, up, plainEsc, k->time)) return 1;
+            }
 
             if (down && k->vkCode == VK_CAPITAL && g_islandOn) {
                 bool state = ((GetKeyState(VK_CAPITAL) & 1) ^ 1) != 0;
@@ -7297,6 +7528,18 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 return 1;
             }
 
+            // ---- 4.55.0: Ctrl+Shift+T / Ctrl+Shift+R - instant power off / instant restart.
+            // InstantPowerOn=0 leaves the keys alone so other apps can use them. Otherwise the guard
+            // arms on the first press and only the second press is allowed through to the kernel.
+            if (down && !altDown && !g_winDown && g_taskbar && g_instantPowerOn &&
+                (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
+                (k->vkCode == 'T' || k->vkCode == 'R')) {
+                int reboot = k->vkCode == 'R' ? 1 : 0;
+                if (PowerGuardPress(reboot, GetTickCount()))
+                    PostMessageW(g_taskbar, reboot ? WM_APP_INSTRST : WM_APP_INSTOFF, 0, 0);
+                else if (g_islandOn) IslandShowHud(6, reboot);
+                return 1;
+            }
             // ---- Ctrl+Alt+R: restart the shell
             if (down && k->vkCode == 'R' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {      // left Alt: AltGr+R still types
                 PostMessageW(g_taskbar, WM_APP_RESTART, 0, 0);
@@ -9700,7 +9943,10 @@ static void IslandRender(HWND h) {
 
             if (!exp) {
                 if (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick <= 1500)) {
-                    if (g_islandHudType == 4) { // 4.48.0: Caps Lock HUD
+                    if (g_islandHudType == 6) { // 4.55.0: instant-power confirmation
+                        DrawTextC(g, L"\uE7E8", RGB(0xEF, 0x44, 0x44), RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(20), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                        DrawTextC(g, g_islandHudVal ? L"Press Ctrl+Shift+R again to restart" : L"Press Ctrl+Shift+T again to power off", RGB(240, 240, 240), RectF((REAL)Sc(34), (REAL)Sc(6), (REAL)(w - Sc(44)), (REAL)Sc(20)), 9.5f, true);
+                    } else if (g_islandHudType == 4) { // 4.48.0: Caps Lock HUD
                         const wchar_t* icon = L"\uE7BA";
                         COLORREF icCol = g_islandHudVal ? RGB(0x10, 0xB9, 0x81) : RGB(0x94, 0xA3, 0xB8);
                         DrawTextC(g, icon, icCol, RectF((REAL)Sc(10), (REAL)Sc(6), (REAL)Sc(20), (REAL)Sc(20)), 10.f, true, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
@@ -13470,6 +13716,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_APP_BINGWALL: ApplyWallpaper(h); return 0; // 4.48.0: Bing wallpaper of the day
     case WM_TIMER:
+        if (w == 97) { SmoothScrollTick(); return 0; }                              // 4.55.0
         if (w == 2) { if (g_wallKind != 1 && g_wallKind != 2) NextWallpaper(h); }   // 4.38.0: no colour or gradient to turn over
         else if (w == 4) { if (g_wallFollow) SyncSystemWallpaper(h, false); }
         else if (w == 3) { KillTimer(h, 3); EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
@@ -16226,6 +16473,9 @@ static void BarContextMenu(HWND h, int mon = 0) {
     AppendMenuW(pm, MF_STRING | (g_flashTaskbar ? MF_CHECKED : 0), 63, L"Flash taskbar icon when app needs attention");
     AppendMenuW(pm, MF_STRING | (g_flashBringToTop ? MF_CHECKED : 0), 64, L"Always bring app to top when it needs attention");
     AppendMenuW(pm, MF_STRING | (g_preventOffscreen ? MF_CHECKED : 0), 65, L"Prevent programs & dialogs from opening off-screen");
+    AppendMenuW(pm, MF_STRING | (g_powerGuard ? MF_CHECKED : 0), 66, L"Confirm instant power hotkeys (press twice)");   // 4.55.0
+    AppendMenuW(pm, MF_STRING | (g_instantPowerOn ? MF_CHECKED : 0), 67, L"Enable instant power hotkeys (Ctrl+Shift+T/R)");
+    AppendMenuW(pm, MF_STRING | (g_smoothScroll ? MF_CHECKED : 0), 68, L"Smooth scrolling (Mac-style momentum)");
     AppendMenuW(pm, MF_STRING, 57, L"Welcome & Settings Walkthrough\tF1");   // 4.34.0 / 4.47.0: walkthrough & live settings
     AppendMenuW(pm, MF_STRING, 59, L"Window rules (always on top, opacity, desktop)\u2026\tWin+Shift+R");   // 4.31.0 (moved off 57 for the tour)
 
@@ -16391,6 +16641,9 @@ static void BarContextMenu(HWND h, int mon = 0) {
     else if (c == 63) { g_flashTaskbar = !g_flashTaskbar; RegSetDword(L"TaskbarFlash", g_flashTaskbar ? 1 : 0); InvalidateBar(); }
     else if (c == 64) { g_flashBringToTop = !g_flashBringToTop; RegSetDword(L"FlashBringToTop", g_flashBringToTop ? 1 : 0); }
     else if (c == 65) { g_preventOffscreen = !g_preventOffscreen; RegSetDword(L"PreventOffscreen", g_preventOffscreen ? 1 : 0); if (g_preventOffscreen) ClampAllOffscreenWindows(); }
+    else if (c == 66) { g_powerGuard = !g_powerGuard; RegSetDword(L"PowerGuard", g_powerGuard ? 1 : 0); }                 // 4.55.0
+    else if (c == 67) { g_instantPowerOn = !g_instantPowerOn; RegSetDword(L"InstantPowerOn", g_instantPowerOn ? 1 : 0); }
+    else if (c == 68) { g_smoothScroll = !g_smoothScroll; RegSetDword(L"SmoothScroll", g_smoothScroll ? 1 : 0); SmoothScrollReset(); }
     else if (c == 57) ShowTour();   // 4.34.0
     else if (c == 59) ShowRules();                                   // 4.31.0: per-program window rules
     else if (c == 5) ShowSnap(prevFg);
@@ -16898,7 +17151,7 @@ static std::vector<StHit> g_stRes;                            // the search resu
 static const int ST_TAB_IDS[5] = { T_TAB_GENERAL, T_TAB_TASKBAR, T_TAB_DESKTOP, T_TAB_KEYS, T_TAB_ABOUT };
 // row types: 0 toggle, 1 button, 3 choice (cycle), 4 stepper (cycle); label / hint are string-table ids (-1 = none)
 struct SetRow { int label; int hint; int type; int nOpts; };
-static const SetRow ST_ROWS[3][14] = {
+static const SetRow ST_ROWS[3][17] = {
     {   // General
         { T_G_THEME,      T_G_THEME_H,      3, 3 },
         { T_G_ACCENT,     T_G_ACCENT_H,     0, 0 },
@@ -16937,17 +17190,20 @@ static const SetRow ST_ROWS[3][14] = {
         { T_D_ISLAND,     T_D_ISLAND_H,     0, 0 },   // 4.43.0: dynamic island toggle
         { T_D_FLIP3D,    T_D_FLIP3D_H,    0, 0 },   // 4.53.0: 3D flip Alt+Tab
         { T_D_METROTILES, T_D_METROTILES_H, 0, 0 },   // 4.53.0: Metro tiles on desktop
+        { T_D_POWERGUARD, T_D_POWERGUARD_H, 0, 0 },   // 4.55.0: confirm the power hotkeys
+        { T_D_INSTPOWER,  T_D_INSTPOWER_H,  0, 0 },   // 4.55.0: disable the power hotkeys
+        { T_D_SMOOTHSCROLL, T_D_SMOOTHSCROLL_H, 0, 0 }, // 4.55.0: Mac-style momentum scrolling
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
-static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 14; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
+static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 17; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
 static int ST_NRows(int tab) { if (tab <= 2) return ST_RowCount(tab); if (tab == 3) return HK_N + 1; return 3; }   // Keys: one row per shortcut, then "Reset all"
 static int ST_MaxScroll(int tab) {                    // every tab scrolls now, the list is longer than a short panel
     if (!g_setQuery.empty()) return imax(0, (int)g_stRes.size() * ST_ROWH - (StH() - ST_TOP));
     int n = ST_NRows(tab);
     return imax(0, n * ST_ROWH - (StH() - ST_TOP));
 }
-static void HideSettings() { if (g_setWnd && IsWindowVisible(g_setWnd)) { ShowWindow(g_setWnd, SW_HIDE); g_setHiddenAt = GetTickCount64(); } }
+static void HideSettings() { SmoothScrollReset(); if (g_setWnd && IsWindowVisible(g_setWnd)) { ShowWindow(g_setWnd, SW_HIDE); g_setHiddenAt = GetTickCount64(); } }
 static RECT ST_Content() { RECT r = { ST_TABW, 0, StW(), StH() }; return r; }
 static const wchar_t* ST_OptText(int tab, int row, int v);
 static int ST_Value(int tab, int row);
@@ -17048,6 +17304,9 @@ static int ST_Value(int tab, int row) {
         if (row == 9) return g_islandOn ? 1 : 0;         // 4.43.0: dynamic island
         if (row == 10) return g_swFlip3D ? 1 : 0;        // 4.53.0: 3D flip Alt+Tab
         if (row == 11) return g_metroDesk ? 1 : 0;        // 4.53.0: Metro tiles on desktop
+        if (row == 12) return g_powerGuard ? 1 : 0;       // 4.55.0
+        if (row == 13) return g_instantPowerOn ? 1 : 0;
+        if (row == 14) return g_smoothScroll ? 1 : 0;
     }
     return 0;
 }
@@ -17076,6 +17335,9 @@ static void ST_ApplyToggle(int tab, int row) {
         case 9: SetIslandOn(!g_islandOn); break;                                                      // 4.43.0
         case 10: g_swFlip3D = !g_swFlip3D; RegSetDword(L"AltTabFlip3D", g_swFlip3D ? 1 : 0); break;  // 4.53.0
         case 11: g_metroDesk = !g_metroDesk; RegSetDword(L"MetroDesk", g_metroDesk ? 1 : 0); if (g_desktop) { FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); } break;  // 4.53.0
+        case 12: g_powerGuard = !g_powerGuard; RegSetDword(L"PowerGuard", g_powerGuard ? 1 : 0); break;   // 4.55.0
+        case 13: g_instantPowerOn = !g_instantPowerOn; RegSetDword(L"InstantPowerOn", g_instantPowerOn ? 1 : 0); break;
+        case 14: g_smoothScroll = !g_smoothScroll; RegSetDword(L"SmoothScroll", g_smoothScroll ? 1 : 0); SmoothScrollReset(); break;
         }
     }
 }
@@ -17210,6 +17472,7 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:
+        if (w == 97) { SmoothScrollTick(); return 0; }   // 4.55.0
         if (w == 98) {
             KillTimer(h, 98);
             g_cacheFlushedRow = -1;
@@ -17267,9 +17530,8 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEWHEEL: {
         int maxs = ST_MaxScroll(g_setTab);
         if (maxs > 0) {
-            g_setScroll -= (GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA) * ST_ROWH * 2;
-            if (g_setScroll < 0) g_setScroll = 0;
-            if (g_setScroll > maxs) g_setScroll = maxs;
+            int d = GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA;
+            SmoothScrollBy(g_setScroll, -d * ST_ROWH * 2, maxs, h);   // 4.55.0
             InvalidateRect(h, nullptr, FALSE);
         }
         return 0; }
@@ -26081,6 +26343,8 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_ICONCACHE: IconCacheFlush(); return 0;
     case WM_APP_NEWTEXT: NewTextDocument(); return 0;
     case WM_APP_TERM: OpenTerminal(); return 0;                                 // 4.36.0: Ctrl+Alt+T
+    case WM_APP_INSTOFF: InstantPower(0); return 0;                            // 4.54.0: Ctrl+Shift+T
+    case WM_APP_INSTRST: InstantPower(1); return 0;                            // 4.54.0: Ctrl+Shift+R
     case WM_APP_SECREBUILD: SecRebuild(); return 0;
     case WM_CLIPBOARDUPDATE: ReadClipboardHistory(h); if (g_islandOn) IslandShowHud(5, 0); return 0;
     case WM_DPICHANGED: {
@@ -27305,33 +27569,33 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         int d = GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA;
         if (ShowingResults()) {
             int maxTop = imax(0, (int)g_results.size() - VisRows());
-            g_resTop = imax(0, imin(maxTop, g_resTop - d * 3));
+            SmoothScrollBy(g_resTop, -d * 3, maxTop, h);   // 4.55.0
         } else if (g_metro && !g_launch) {           // 4.16.0: scroll the Metro tile grid
             int maxTop = imax(0, MetroRowsTotal() - MetroVisRows());
-            g_metroTop = imax(0, imin(maxTop, g_metroTop - d));
+            SmoothScrollBy(g_metroTop, -d, maxTop, h);     // 4.55.0
         } else if (g_win7 && !g_launch) {            // 4.19.0: scroll the jump column, or the expanded app list
             if (g_win7AllProg) {
                 int maxTop = imax(0, (int)g_idleRows.size() - Win7VisIdle());
-                g_idleTop = imax(0, imin(maxTop, g_idleTop - d * 3));
+                SmoothScrollBy(g_idleTop, -d * 3, maxTop, h);   // 4.55.0
             } else {
                 int maxTop = imax(0, (int)g_jumps.size() - Win7VisJumps());
-                g_jumpTop = imax(0, imin(maxTop, g_jumpTop - d));
+                SmoothScrollBy(g_jumpTop, -d, maxTop, h);          // 4.55.0
             }
         } else if (g_xp && !g_launch) {              // 4.42.0: the expanded list, or the links column over the Recent strip
             if (g_win7AllProg) {
                 int maxTop = imax(0, (int)g_idleRows.size() - XpVisIdle());
-                g_idleTop = imax(0, imin(maxTop, g_idleTop - d * 3));
+                SmoothScrollBy(g_idleTop, -d * 3, maxTop, h);   // 4.55.0
             } else {
                 int maxTop = imax(0, (int)g_jumps.size() - XpVisJumps());
-                g_jumpTop = imax(0, imin(maxTop, g_jumpTop - d));
+                SmoothScrollBy(g_jumpTop, -d, maxTop, h);          // 4.55.0
             }
         } else if (g_vista && !g_launch) {           // 4.42.0: the program list (the Recent strip until the expander is pressed)
             int rows = g_win7AllProg ? (int)g_idleRows.size() : XpRecentCount();
             int maxTop = imax(0, rows - VistaVisIdle());
-            g_idleTop = imax(0, imin(maxTop, g_idleTop - d * 3));
+            SmoothScrollBy(g_idleTop, -d * 3, maxTop, h);   // 4.55.0
         } else {
             int maxTop = imax(0, (int)g_idleRows.size() - VisRows());
-            g_idleTop = imax(0, imin(maxTop, g_idleTop - d * 3));
+            SmoothScrollBy(g_idleTop, -d * 3, maxTop, h);     // 4.55.0
         }
         InvalidateRect(h, nullptr, FALSE); return 0; }
     case WM_MOUSEMOVE: {
@@ -31349,6 +31613,27 @@ static int RunSelfTest() {
     // ---- hotkeys
     STAdd(L"");
     STAdd(L"Hotkeys");
+    {
+        EscCloseGesture gesture;
+        HWND first = reinterpret_cast<HWND>(1), next = reinterpret_cast<HWND>(2);
+        bool started = !gesture.Press(first, 100) && !gesture.Press(first, 150);
+        gesture.Release();
+        bool doubleTap = gesture.Press(first, 200);
+        gesture.Release();
+        bool fresh = !gesture.Press(first, 250);
+        gesture.Release();
+        bool timeout = !gesture.Press(first, 601);
+        gesture.Release();
+        bool switched = !gesture.Press(next, 650);
+        STCheck(started && doubleTap && fresh && timeout && switched,
+                L"Double Esc needs two separate presses on the same window within 350 ms", L"");
+    }
+    {
+        bool sys = EscForceProtected(L"C:\\Windows\\System32\\csrss.exe");
+        bool shell = EscForceProtected(L"C:\\Tools\\StarDesktop.exe");
+        bool normal = EscForceProtected(L"C:\\Program Files\\App\\app.exe");
+        STCheck(sys && shell && !normal, L"Double Esc force-close protects system and shell processes", L"");
+    }
     HKLoad();    int userDup = HKCollision();
     STInfo(L"your rebound hotkeys", userDup >= 0 ? L"collision at row " + std::to_wstring(userDup) : L"all unique");
     for (int i = 0; i < HK_N; ++i) g_hk[i] = HK_UNSET;          // back to shipped defaults for the regression check
@@ -31386,6 +31671,30 @@ static int RunSelfTest() {
         CloseHandle(ev);
     }
 
+    // ---- 4.55.0: confirmation guard + smooth scrolling
+    STAdd(L"");
+    STAdd(L"Power guard and smooth scrolling");
+    {
+        bool oldGuard = g_powerGuard, oldOn = g_instantPowerOn, oldSmooth = g_smoothScroll;
+        g_powerGuard = true;
+        bool first = PowerGuardPress(0, 1000);
+        bool second = PowerGuardPress(0, 1500);
+        STCheck(!first && second, L"the power guard needs two presses to fire",
+                first ? L"fired on the first press" : L"armed then fired on the second press");
+        g_powerGuard = false;
+        STCheck(PowerGuardPress(1, 2000), L"with the guard off one press fires immediately", L"");
+        g_powerGuard = oldGuard;
+        g_instantPowerOn = false;
+        STCheck(!g_instantPowerOn, L"instant power hotkeys can be switched off", L"InstantPowerOn=0");
+        g_instantPowerOn = oldOn;
+
+        g_smoothScroll = false;
+        int v = 5; SmoothScrollBy(v, 3, 10, nullptr);
+        STCheck(v == 8, L"smooth scrolling off writes through immediately", std::to_wstring(v));
+        g_smoothScroll = oldSmooth;
+        SmoothScrollReset();
+    }
+
     STAdd(L"");
     STAdd(g_stFail ? L"RESULT: FAILED - see the [FAIL] lines above" : L"RESULT: all checks passed");
     STEmit();
@@ -31420,6 +31729,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     GdiplusStartupInput gi; GdiplusStartup(&g_gdipToken, &gi, nullptr);
     EnablePrivilege(SE_SHUTDOWN_NAME);
     EnablePrivilege(SE_SYSTEMTIME_NAME); EnablePrivilege(SE_TIME_ZONE_NAME);   // 4.40.0: the clock menu may set the time and the zone
+    EnablePrivilege(SE_DEBUG_NAME);      // 4.53.0: double Esc can force-close elevated apps
 
     g_scrW = GetSystemMetrics(SM_CXSCREEN); g_scrH = GetSystemMetrics(SM_CYSCREEN);
     { HDC sdc = GetDC(nullptr); g_dpiY = GetDeviceCaps(sdc, LOGPIXELSY); ReleaseDC(nullptr, sdc); }
@@ -31506,6 +31816,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_flashTaskbar = RegGetDword(L"TaskbarFlash", 1) != 0;  // 4.49.0
     g_flashBringToTop = RegGetDword(L"FlashBringToTop", 0) != 0; // 4.49.0
     g_preventOffscreen = RegGetDword(L"PreventOffscreen", 1) != 0; // 4.49.0
+    g_powerGuard = RegGetDword(L"PowerGuard", 1) != 0;            // 4.55.0
+    g_instantPowerOn = RegGetDword(L"InstantPowerOn", 1) != 0;
+    g_smoothScroll = RegGetDword(L"SmoothScroll", 1) != 0;
     LoadPins(); SeedDefaultPins();
     LoadBarMenus();                        // taskbar menus (buttons that open a list) and folder menus
     BuildMenuEntries();

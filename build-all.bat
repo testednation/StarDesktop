@@ -28,7 +28,7 @@ echo  StarDesktop %VER% - full build
 echo ===========================================================================
 echo.
 
-echo [1/4] 64-bit build   (StarDesktop.exe)
+echo [1/5] 64-bit build   (StarDesktop.exe)
 call "%~dp0build.bat" x64 < nul
 set "RC=%errorlevel%"
 if not "%RC%"=="0" set "FAILED=%FAILED% x64"
@@ -36,7 +36,7 @@ if "%RC%"=="0" set "DONE=%DONE% x64"
 if not "%RC%"=="0" goto :summary
 
 echo.
-echo [2/4] 32-bit build   (StarDesktop32.exe)
+echo [2/5] 32-bit build   (StarDesktop32.exe)
 call "%~dp0build32.bat" < nul
 set "RC=%errorlevel%"
 if not "%RC%"=="0" set "FAILED=%FAILED% x86"
@@ -44,7 +44,7 @@ if "%RC%"=="0" set "DONE=%DONE% x86"
 if not "%RC%"=="0" goto :summary
 
 echo.
-echo [3/4] installer       (dist\StarDesktop-Setup-%VER%.exe)
+echo [3/5] installer       (dist\StarDesktop-Setup-%VER%.exe)
 call "%~dp0build-installer.bat" < nul
 set "RC=%errorlevel%"
 if not "%RC%"=="0" set "FAILED=%FAILED% installer"
@@ -52,7 +52,15 @@ if "%RC%"=="0" set "DONE=%DONE% installer"
 if not "%RC%"=="0" goto :summary
 
 echo.
-echo [4/4] self-test       (StarDesktop.exe --self-test)
+echo [4/5] portable ZIP    (dist\StarDesktop-Portable-%VER%.zip)
+call "%~dp0build-portable.bat" < nul
+set "RC=%errorlevel%"
+if not "%RC%"=="0" set "FAILED=%FAILED% portable"
+if "%RC%"=="0" set "DONE=%DONE% portable"
+if not "%RC%"=="0" goto :summary
+
+echo.
+echo [5/5] self-test       (StarDesktop.exe --self-test)
 if not exist StarDesktop.exe goto :noselftest
 StarDesktop.exe --self-test
 set "RC=%errorlevel%"
@@ -74,6 +82,7 @@ echo  Shipped files:
 if exist "StarDesktop-v%VER%.exe" echo    StarDesktop-v%VER%.exe           64-bit shell
 if exist "StarDesktop32-v%VER%.exe" echo    StarDesktop32-v%VER%.exe         32-bit shell
 if exist "dist\StarDesktop-Setup-%VER%.exe" echo    dist\StarDesktop-Setup-%VER%.exe    installer
+if exist "dist\StarDesktop-Portable-%VER%.zip" echo    dist\StarDesktop-Portable-%VER%.zip  portable ZIP (both architectures)
 if exist "selftest.log" echo    selftest.log                    self-test report
 echo ===========================================================================
 goto :end
