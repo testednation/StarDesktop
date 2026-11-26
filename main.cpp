@@ -271,6 +271,7 @@ static const UINT WM_APP_INSTOFF   = WM_APP + 72;    // 4.54.0: Ctrl+Shift+T - i
 static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - instant restart (NtShutdownSystem)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // Everything worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
+static const UINT WM_APP_AUTOSEARCH = WM_APP + 32;   // Focus search edit and position cursor on launch
 
 static const wchar_t* CLS_DESK = L"StarDesktopDesktop";
 static const wchar_t* CLS_BAR  = L"StarDesktopTaskbar";
@@ -352,6 +353,10 @@ static void DockRehomeAll();                              // 4.24.0: the screens
 static void DockPlace(bool show);
 static void DockFocus();
 static void ShowSettings(int tab = 0, bool keepOpen = false);   // tab 3 = Keys (the ":hotkey" command opens it there)
+static bool g_searchOnLaunch = true;
+static bool g_ctrlVolAdjust = true;
+static bool AutoStartEnabled();
+static bool AutoStartSet(bool enable);
 static bool NotifSuppressed();                                 // true while do-not-disturb or a fullscreen app is up
 static void LangToggle();                                      // switch the UI language (defined with the string table)
 // update check (opt-in): the state lives here so the launcher can report it, the code is with the taskbar menu
@@ -873,6 +878,38 @@ static HICON BigIconOfWindow(HWND h) {
     HICON i = (HICON)GetClassLongPtrW(h, GCLP_HICON);
     if (i) return i;
     return WindowIcon(h);
+}
+
+static int IconPixelSize(HICON h) {
+    if (!h) return 0;
+    ICONINFO ii = {};
+    if (!GetIconInfo(h, &ii)) return 0;
+    BITMAP bm = {};
+    int s = 0;
+    if (ii.hbmColor && GetObjectW(ii.hbmColor, sizeof(bm), &bm)) {
+        s = bm.bmWidth;
+    } else if (ii.hbmMask && GetObjectW(ii.hbmMask, sizeof(bm), &bm)) {
+        s = bm.bmWidth;
+    }
+    if (ii.hbmColor) DeleteObject(ii.hbmColor);
+    if (ii.hbmMask) DeleteObject(ii.hbmMask);
+    return s;
+}
+
+static HICON TaskbarBtnIcon(HWND hwnd, const std::wstring& targetPath) {
+    HICON ic = nullptr;
+    if (hwnd) {
+        ic = BigIconOfWindow(hwnd);
+        if (ic && IconPixelSize(ic) >= 24) return ic;
+    }
+    if (!targetPath.empty()) {
+        HICON pathIc = IconForPath(targetPath, true);
+        if (pathIc && IconPixelSize(pathIc) >= 24) return pathIc;
+        if (!ic) ic = pathIc;
+    }
+    if (!ic && hwnd) ic = WindowIcon(hwnd);
+    if (!ic && !targetPath.empty()) ic = IconForPath(targetPath, false);
+    return ic;
 }
 
 static std::wstring ResolveLink(const std::wstring& lnk) {
@@ -1862,7 +1899,9 @@ static LRESULT CALLBACK TrayOverflowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
                 const TrayIcon& t = g_tray[hids[k]];
                 if (t.icon) {
-                    DrawIconEx(mdc, cx + (cellSize - 20) / 2, cy + (cellSize - 20) / 2, t.icon, 20, 20, 0, nullptr, DI_NORMAL);
+                    int isz = IconPixelSize(t.icon);
+                    int sz = (isz >= 20 && isz <= 24) ? isz : 16;
+                    DrawIconEx(mdc, cx + (cellSize - sz) / 2, cy + (cellSize - sz) / 2, t.icon, sz, sz, 0, nullptr, DI_NORMAL);
                 }
             }
         }
@@ -2164,9 +2203,9 @@ static void RefreshTasks() {
         if (!b.wins.empty() && b.hwnd) b.wins.insert(b.wins.begin(), b.hwnd);
         const Pin& pn = g_pins[pi];
         if (PinIsSpacer(pn)) b.icon = nullptr;                                          // a gap draws nothing
-        else if (PinIsFolderMenu(pn)) b.icon = IconForPath(PinFolderPath(pn));          // a folder menu wears the folder's icon
+        else if (PinIsFolderMenu(pn)) b.icon = IconForPath(PinFolderPath(pn), true);    // a folder menu wears the folder's icon
         else if (PinIsMenu(pn)) b.icon = nullptr;                                       // a built menu draws a glyph instead
-        else b.icon = IconForPath(pn.launch);
+        else b.icon = TaskbarBtnIcon(b.hwnd, pn.launch);
         g_btns.push_back(b);
     }
     std::vector<int> rest;                                        // 4.31.0: the windows no pin claimed
@@ -2178,8 +2217,7 @@ static void RefreshTasks() {
         int wi = rest[i];
         Btn b = {}; b.pin = -1; b.hwnd = g_wins[wi];
         wchar_t t[256] = {}; GetWindowTextW(b.hwnd, t, 256); b.title = t;
-        b.icon = WindowIcon(b.hwnd);
-        if (!b.icon && !exes[wi].empty()) b.icon = IconForPath(exes[wi]);
+        b.icon = TaskbarBtnIcon(b.hwnd, !exes[wi].empty() ? exes[wi] : L"");
         if (g_groupTasks && (!exes[wi].empty() || !pwas[wi].empty())) {                  // 4.31.0: the other windows of this program ride along
             std::wstring ex = Lower(exes[wi]);
             std::wstring pw = pwas[wi];
@@ -5324,10 +5362,14 @@ static const LCmd g_lcmds[] = {
     { L"time", L"", L"The time now (Enter copies)", LC_LIST },
     { L"epoch", L"", L"Unix time now (Enter copies)", LC_LIST },
     { L"everything", L"", L"Set up file search (voidtools Everything)", LC_LIST },
+    { L"autostart", L"", L"Launch StarDesktop on Windows startup", LC_ACT },
+    { L"tutorial", L"", L"Comprehensive tutorial and walkthrough (F2)", LC_ACT },
     { L"cmd", L"<command>", L"Run a command in Command Prompt (same as >)", LC_CMD },
     { L"ps", L"<command>", L"Run a command in PowerShell (same as >>)", LC_CMD },
 };
 static std::wstring LcAlias(const std::wstring& w) {
+    if (w == L"startup") return L"autostart";
+    if (w == L"tour" || w == L"guide") return L"tutorial";
     if (w == L"signout" || w == L"logoff") return L"logout";
     if (w == L"reboot") return L"restart";
     if (w == L"poweroff") return L"shutdown";
@@ -6269,7 +6311,14 @@ static void OpenMenu(bool launcher) {
     PlaceMenu(true);
     SetTimer(g_menuWnd, 14, 15, nullptr);
     ForceForeground(g_menuWnd);
-    if (g_edit) SetFocus(g_edit);
+    if (g_edit) {
+        SetFocus(g_edit);
+        SendMessageW(g_edit, EM_SETSEL, 0, -1);
+    }
+    if (launcher) {
+        RECT er = EditRect();
+        SetCursorPos(g_menuBaseX + (er.left + er.right) / 2, g_menuBaseY + (er.top + er.bottom) / 2);
+    }
 }
 static void ToggleMenu() {      // start button / Win key
     if (IsWindowVisible(g_menuWnd)) { HideMenu(); return; }
@@ -6345,6 +6394,8 @@ static LRESULT CALLBACK ShortcutsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 { L"System & Navigation", {
                     { L"Win / Ctrl+Esc", L"StarDesktop Start Menu & Search" },
                     { L"Alt+Space / Win+S", L"Command Launcher & Calculator" },
+                    { L"Ctrl+\u2190 / Ctrl+\u2192", L"Default Volume Adjust Down / Up" },
+                    { L"F2 / F1", L"Comprehensive Tutorial & Guide" },
                     { L"Win+N", L"Notification Center & Clock" },
                     { L"Win+Shift+B", L"Launchpad Fullscreen Grid" },
                     { L"Win+Shift+W", L"Mission Control Overview" },
@@ -6526,6 +6577,8 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     else if (n == L"shellsettings") ShowSettings();
     else if (n == L"notifications") ToggleNotifCenter();
     else if (n == L"island") SetIslandOn(!g_islandOn);
+    else if (n == L"autostart" || n == L"startup") { AutoStartSet(!AutoStartEnabled()); }
+    else if (n == L"tutorial" || n == L"tour" || n == L"guide") { ShowTour(); }
     else if (n == L"hotkey") ShowSettings(3);
     else if (n == L"lang") LangToggle();
     else if (n == L"tasks") ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOW);
@@ -6759,6 +6812,7 @@ static LRESULT CALLBACK EditProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         case VK_TAB:  MoveSel(shift ? -1 : 1); return 0;
         case VK_RETURN: RequestActivate(ctrl ? 1 : (shift ? 2 : (alt ? 3 : 0))); return 0;
         case VK_F1:
+        case VK_F2:
             HideMenu(); ShowTour(); return 0;
         case VK_ESCAPE:
             if (GetWindowTextLengthW(h) > 0) SetWindowTextW(h, L""); else HideMenu();
@@ -7016,6 +7070,7 @@ enum {
     T_D_ICONCACHE, T_D_ICONCACHE_H, T_D_THUMBCACHE, T_D_THUMBCACHE_H, T_D_CACHEBOTH, T_D_CACHEBOTH_H,   // 4.36.0: the cache section
     T_G_FM_PICK,
     T_D_POWERGUARD, T_D_POWERGUARD_H, T_D_INSTPOWER, T_D_INSTPOWER_H, T_D_SMOOTHSCROLL, T_D_SMOOTHSCROLL_H,   // 4.55.0
+    T_D_AUTOSTART, T_D_AUTOSTART_H, T_D_SEARCHLAUNCH, T_D_SEARCHLAUNCH_H, T_D_CTRLVOL, T_D_CTRLVOL_H,
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 40
 };
@@ -7161,6 +7216,12 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_INSTPOWER_H  */ { L"Ctrl+Shift+T/R (off: other apps keep them)", L"Ctrl+Shift+T/R\uff08\u5173\u95ed\u65f6\u5176\u4ed6\u5e94\u7528\u53ef\u4f7f\u7528\uff09" },
     /* T_D_SMOOTHSCROLL */ { L"Smooth scrolling", L"\u5e73\u6ed1\u6eda\u52a8" },
     /* T_D_SMOOTHSCROLL_H */ { L"Mac-style momentum in menus and lists", L"\u83dc\u5355\u548c\u5217\u8868\u4e2d\u7684 Mac \u5f0f\u60ef\u6027\u6eda\u52a8" },
+    /* T_D_AUTOSTART     */ { L"Launch on Windows startup", L"\u968f Windows \u542f\u52a8" },
+    /* T_D_AUTOSTART_H   */ { L"start StarDesktop automatically when signing in", L"\u767b\u5f55\u65f6\u81ea\u52a8\u542f\u52a8 StarDesktop" },
+    /* T_D_SEARCHLAUNCH  */ { L"Focus search on launch", L"\u542f\u52a8\u65f6\u805a\u7126\u641c\u7d22" },
+    /* T_D_SEARCHLAUNCH_H*/ { L"cursor automatically goes to search bar on startup", L"\u542f\u52a8\u65f6\u5149\u6807\u81ea\u52a8\u8fdb\u5165\u641c\u7d22\u6846" },
+    /* T_D_CTRLVOL       */ { L"Default volume adjust (Ctrl+Left/Right)", L"\u9ed8\u8ba4\u97f3\u91cf\u8c03\u8282 (Ctrl+\u5de6/\u53f3\u7bad\u5934)" },
+    /* T_D_CTRLVOL_H     */ { L"use Ctrl+Right for volume up, Ctrl+Left for volume down", L"\u4f7f\u7528 Ctrl+\u53f3\u952e\u589e\u5927\u97f3\u91cf\uff0cCtrl+\u5de6\u952e\u51cf\u5c0f\u97f3\u91cf" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -7653,8 +7714,16 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 InjectMask();
                 return 1;
             }
-            // ---- F1 / Win+F1: beginner-friendly walkthrough & live settings
-            if (down && k->vkCode == VK_F1 && !altDown && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            // ---- Ctrl+Left / Ctrl+Right: default volume adjust (Right = Up, Left = Down)
+            if (down && !altDown && !g_winDown && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_ctrlVolAdjust) {
+                if (k->vkCode == VK_RIGHT || k->vkCode == VK_LEFT) {
+                    VolChange(k->vkCode == VK_RIGHT ? 3 : -3);
+                    PollIndicators(false);
+                    return 1;
+                }
+            }
+            // ---- F2 / F1 / Win+F1: comprehensive tutorial, walkthrough & live settings
+            if (down && (k->vkCode == VK_F2 || k->vkCode == VK_F1) && !altDown && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
                 HWND fg = GetForegroundWindow();
                 DWORD pid = 0;
                 if (fg) GetWindowThreadProcessId(fg, &pid);
@@ -8186,6 +8255,30 @@ static void ChooseCustomFileManager(HWND owner) {
 static const wchar_t* WINLOGON_KEY = L"Software\\Microsoft\\Windows NT\\CurrentVersion\\Winlogon";
 static REGSAM ShellRegView() { BOOL w = FALSE; return (IsWow64Process(GetCurrentProcess(), &w) && w) ? KEY_WOW64_64KEY : 0; }
 static std::wstring SelfExePath() { wchar_t b[MAX_PATH * 2] = {}; GetModuleFileNameW(nullptr, b, MAX_PATH * 2); return b; }
+static bool AutoStartEnabled() {
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, KEY_READ, &k) != ERROR_SUCCESS)
+        return false;
+    wchar_t val[MAX_PATH * 2] = {};
+    DWORD cb = sizeof(val), ty = 0;
+    bool found = (RegQueryValueExW(k, L"StarDesktop", nullptr, &ty, (BYTE*)val, &cb) == ERROR_SUCCESS) && ty == REG_SZ && cb > 0;
+    RegCloseKey(k);
+    return found;
+}
+static bool AutoStartSet(bool enable) {
+    HKEY k;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run", 0, nullptr, 0, KEY_SET_VALUE | KEY_QUERY_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS)
+        return false;
+    LONG r;
+    if (enable) {
+        std::wstring exe = L"\"" + SelfExePath() + L"\"";
+        r = RegSetValueExW(k, L"StarDesktop", 0, REG_SZ, (const BYTE*)exe.c_str(), (DWORD)((exe.size() + 1) * sizeof(wchar_t)));
+    } else {
+        r = RegDeleteValueW(k, L"StarDesktop");
+    }
+    RegCloseKey(k);
+    return r == ERROR_SUCCESS || (!enable && r == ERROR_FILE_NOT_FOUND);
+}
 static std::wstring ReadShellValue(HKEY root) {
     std::wstring r; HKEY k;
     if (RegOpenKeyExW(root, WINLOGON_KEY, 0, KEY_READ | ShellRegView(), &k) == ERROR_SUCCESS) {
@@ -13757,7 +13850,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == VK_F5) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
         else if (w == VK_F2 && !ctrl) {
             if (GetKeyState(VK_SHIFT) < 0) StartRename(h, g_sel);
-            else if (!(l & (1L << 30))) ShowSettings(0, true);
+            else if (!(l & (1L << 30))) ShowTour();
         }
         else if (w == VK_DELETE) InvokeSelectionVerb(h, "delete");          // the shell's own delete: Recycle Bin, confirmation, progress, delete handlers
         else if (w == VK_RETURN) OpenIcon(h, g_sel);
@@ -16569,7 +16662,10 @@ static void BarContextMenu(HWND h, int mon = 0) {
     AppendMenuW(pm, MF_STRING | (g_powerGuard ? MF_CHECKED : 0), 66, L"Confirm instant power hotkeys (press twice)");   // 4.55.0
     AppendMenuW(pm, MF_STRING | (g_instantPowerOn ? MF_CHECKED : 0), 67, L"Enable instant power hotkeys (Ctrl+Shift+T/R)");
     AppendMenuW(pm, MF_STRING | (g_smoothScroll ? MF_CHECKED : 0), 68, L"Smooth scrolling (Mac-style momentum)");
-    AppendMenuW(pm, MF_STRING, 57, L"Welcome & Settings Walkthrough\tF1");   // 4.34.0 / 4.47.0: walkthrough & live settings
+    AppendMenuW(pm, MF_STRING | (AutoStartEnabled() ? MF_CHECKED : 0), 69, L"Launch on Windows startup");
+    AppendMenuW(pm, MF_STRING | (g_ctrlVolAdjust ? MF_CHECKED : 0), 70, L"Volume adjust with Ctrl+Left / Right arrows");
+    AppendMenuW(pm, MF_STRING | (g_searchOnLaunch ? MF_CHECKED : 0), 71, L"Focus search automatically on launch");
+    AppendMenuW(pm, MF_STRING, 57, L"Comprehensive Tutorial & Walkthrough\tF2");   // 4.34.0 / 4.47.0: walkthrough & live settings
     AppendMenuW(pm, MF_STRING, 59, L"Window rules (always on top, opacity, desktop)\u2026\tWin+Shift+R");   // 4.31.0 (moved off 57 for the tour)
 
     AppendMenuW(tb, MF_STRING | (g_barTop ? MF_CHECKED : 0), 20, L"Top of the screen");
@@ -16737,6 +16833,9 @@ static void BarContextMenu(HWND h, int mon = 0) {
     else if (c == 66) { g_powerGuard = !g_powerGuard; RegSetDword(L"PowerGuard", g_powerGuard ? 1 : 0); }                 // 4.55.0
     else if (c == 67) { g_instantPowerOn = !g_instantPowerOn; RegSetDword(L"InstantPowerOn", g_instantPowerOn ? 1 : 0); }
     else if (c == 68) { g_smoothScroll = !g_smoothScroll; RegSetDword(L"SmoothScroll", g_smoothScroll ? 1 : 0); SmoothScrollReset(); }
+    else if (c == 69) { AutoStartSet(!AutoStartEnabled()); }
+    else if (c == 70) { g_ctrlVolAdjust = !g_ctrlVolAdjust; RegSetDword(L"CtrlVolAdjust", g_ctrlVolAdjust ? 1 : 0); }
+    else if (c == 71) { g_searchOnLaunch = !g_searchOnLaunch; RegSetDword(L"SearchOnLaunch", g_searchOnLaunch ? 1 : 0); }
     else if (c == 57) ShowTour();   // 4.34.0
     else if (c == 59) ShowRules();                                   // 4.31.0: per-program window rules
     else if (c == 5) ShowSnap(prevFg);
@@ -17244,7 +17343,7 @@ static std::vector<StHit> g_stRes;                            // the search resu
 static const int ST_TAB_IDS[5] = { T_TAB_GENERAL, T_TAB_TASKBAR, T_TAB_DESKTOP, T_TAB_KEYS, T_TAB_ABOUT };
 // row types: 0 toggle, 1 button, 3 choice (cycle), 4 stepper (cycle); label / hint are string-table ids (-1 = none)
 struct SetRow { int label; int hint; int type; int nOpts; };
-static const SetRow ST_ROWS[3][17] = {
+static const SetRow ST_ROWS[3][20] = {
     {   // General
         { T_G_THEME,      T_G_THEME_H,      3, 3 },
         { T_G_ACCENT,     T_G_ACCENT_H,     0, 0 },
@@ -17286,10 +17385,13 @@ static const SetRow ST_ROWS[3][17] = {
         { T_D_POWERGUARD, T_D_POWERGUARD_H, 0, 0 },   // 4.55.0: confirm the power hotkeys
         { T_D_INSTPOWER,  T_D_INSTPOWER_H,  0, 0 },   // 4.55.0: disable the power hotkeys
         { T_D_SMOOTHSCROLL, T_D_SMOOTHSCROLL_H, 0, 0 }, // 4.55.0: Mac-style momentum scrolling
+        { T_D_AUTOSTART,  T_D_AUTOSTART_H,  0, 0 },
+        { T_D_SEARCHLAUNCH, T_D_SEARCHLAUNCH_H, 0, 0 },
+        { T_D_CTRLVOL,    T_D_CTRLVOL_H,    0, 0 },
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
-static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 17; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
+static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 20; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
 static int ST_NRows(int tab) { if (tab <= 2) return ST_RowCount(tab); if (tab == 3) return HK_N + 1; return 3; }   // Keys: one row per shortcut, then "Reset all"
 static int ST_MaxScroll(int tab) {                    // every tab scrolls now, the list is longer than a short panel
     if (!g_setQuery.empty()) return imax(0, (int)g_stRes.size() * ST_ROWH - (StH() - ST_TOP));
@@ -17400,6 +17502,9 @@ static int ST_Value(int tab, int row) {
         if (row == 12) return g_powerGuard ? 1 : 0;       // 4.55.0
         if (row == 13) return g_instantPowerOn ? 1 : 0;
         if (row == 14) return g_smoothScroll ? 1 : 0;
+        if (row == 15) return AutoStartEnabled() ? 1 : 0;
+        if (row == 16) return g_searchOnLaunch ? 1 : 0;
+        if (row == 17) return g_ctrlVolAdjust ? 1 : 0;
     }
     return 0;
 }
@@ -17431,6 +17536,9 @@ static void ST_ApplyToggle(int tab, int row) {
         case 12: g_powerGuard = !g_powerGuard; RegSetDword(L"PowerGuard", g_powerGuard ? 1 : 0); break;   // 4.55.0
         case 13: g_instantPowerOn = !g_instantPowerOn; RegSetDword(L"InstantPowerOn", g_instantPowerOn ? 1 : 0); break;
         case 14: g_smoothScroll = !g_smoothScroll; RegSetDword(L"SmoothScroll", g_smoothScroll ? 1 : 0); SmoothScrollReset(); break;
+        case 15: AutoStartSet(!AutoStartEnabled()); break;
+        case 16: g_searchOnLaunch = !g_searchOnLaunch; RegSetDword(L"SearchOnLaunch", g_searchOnLaunch ? 1 : 0); break;
+        case 17: g_ctrlVolAdjust = !g_ctrlVolAdjust; RegSetDword(L"CtrlVolAdjust", g_ctrlVolAdjust ? 1 : 0); break;
         }
     }
 }
@@ -24184,11 +24292,10 @@ static void TourPaint(HDC dc) {
                 DrawTextC(g, L"\u203A", RGB(230, 238, 247),
                           RectF((REAL)rect.right - Sc(32), (REAL)rect.top, (REAL)Sc(28), (REAL)(rect.bottom - rect.top)), 15.f, true, StringAlignmentCenter);
             }
-            const std::wstring shortcuts = L"Start menu: Win    |    Quick Settings: " + TourBind(L"HkQuickSettings") +
-                                           L"    |    File manager: " + TourBind(L"HkFileManager");
+            const std::wstring shortcuts = L"Vol: Ctrl+\u2190 / \u2192  |  Search: Alt+Space  |  Guide: F2  |  Files: " + TourBind(L"HkFileManager") + L"  |  Snaps: Win+Z";
             DrawTextC(g, shortcuts, RGB(180, 192, 208),
                       RectF((REAL)Sc(18), (REAL)Sc(277), (REAL)(w - Sc(36)), (REAL)Sc(20)), 8.5f);
-            DrawTextC(g, L"Want StarDesktop at sign-in? Select the default Windows shell option in Setup.",
+            DrawTextC(g, L"Launch on Windows startup & auto-search on launch are available in Settings. Press F2 anytime for this guide.",
                       RGB(160, 172, 188), RectF((REAL)Sc(18), (REAL)Sc(300), (REAL)(w - Sc(36)), (REAL)Sc(22)), 8.5f);
         } else if (g_tourPage == 1) {
             // ---- Page 1: Start Menu Layout Selector (Live)
@@ -24333,7 +24440,7 @@ static void TourPaint(HDC dc) {
         }
 
         TourDrawPill(g, L"Skip", TourSkipRect(), false);
-        DrawTextC(g, L"F1 reopens this guide.", RGB(160, 172, 188),
+        DrawTextC(g, L"F2 (or F1) reopens this comprehensive guide.", RGB(160, 172, 188),
                   RectF((REAL)Sc(106), (REAL)(h - Sc(38)), (REAL)(w - Sc(344)), (REAL)Sc(22)), 8.5f);
 
         // Footer buttons: [Back] and [Next / Finish]
@@ -24350,6 +24457,7 @@ static void TourPaint(HDC dc) {
 static void TourDone() {
     RegSetDword(L"TourDone", 1);
     if (g_tourWnd) ShowWindow(g_tourWnd, SW_HIDE);
+    if (g_searchOnLaunch) PostMessageW(g_taskbar, WM_APP_AUTOSEARCH, 0, 0);
 }
 
 static void TourOpenTask(int task) {
@@ -24395,8 +24503,7 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: { PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); TourPaint(dc); EndPaint(h, &ps); return 0; }
     case WM_CLOSE: TourDone(); return 0;
     case WM_KEYDOWN:
-        if (w == VK_ESCAPE || w == VK_F1) { TourDone(); return 0; }
-        if (w == VK_F2) { TourOpenTask(TOUR_SETTINGS); return 0; }
+        if (w == VK_ESCAPE || w == VK_F1 || w == VK_F2) { TourDone(); return 0; }
         if (w == VK_TAB && g_tourPage == 0) {
             g_tourTask += GetKeyState(VK_SHIFT) < 0 ? -1 : 1;
             if (g_tourTask == TOUR_TASKS) g_tourTask = -1;
@@ -25484,13 +25591,35 @@ static bool BarDibEnsure(int w, int h) {
     return true;
 }
 static void DrawIconG(Graphics& g, HICON ic, int x, int y, int sz) {
-    if (!ic) return;
+    if (!ic || sz <= 0) return;
     Bitmap bm(ic);
     if (bm.GetLastStatus() != Ok) return;
-    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    g.SetPixelOffsetMode(PixelOffsetModeHalf);
-    ImageAttributes ia; ia.SetWrapMode(WrapModeTileFlipXY);
-    g.DrawImage(&bm, Rect(x, y, sz, sz), 0, 0, (INT)bm.GetWidth(), (INT)bm.GetHeight(), UnitPixel, &ia);
+    int bw = (int)bm.GetWidth(), bh = (int)bm.GetHeight();
+    if (bw <= 0 || bh <= 0) return;
+
+    if (bw == sz && bh == sz) {
+        // 1:1 pixel-perfect rendering - no bicubic smearing
+        g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+        g.DrawImage(&bm, x, y, sz, sz);
+    } else if (bw > sz && bh > sz) {
+        // High-quality downsampling from high-resolution icon
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        ImageAttributes ia; ia.SetWrapMode(WrapModeTileFlipXY);
+        g.DrawImage(&bm, Rect(x, y, sz, sz), 0, 0, bw, bh, UnitPixel, &ia);
+    } else if (sz % bw == 0 && sz % bh == 0) {
+        // Integer scale up (e.g. 16->32): keep clean pixels
+        g.SetInterpolationMode(InterpolationModeNearestNeighbor);
+        g.SetPixelOffsetMode(PixelOffsetModeHalf);
+        g.DrawImage(&bm, x, y, sz, sz);
+    } else {
+        // Fractional scaling
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        ImageAttributes ia; ia.SetWrapMode(WrapModeTileFlipXY);
+        g.DrawImage(&bm, Rect(x, y, sz, sz), 0, 0, bw, bh, UnitPixel, &ia);
+    }
 }
 static void BarRender(HWND h) {
     if (!h) return;
@@ -25608,8 +25737,13 @@ static void BarRender(HWND h) {
                 if (ov) DrawIconG(g, ov, ix + ip - 12, iy + ip - 12, 14);
             }
         }
-        for (auto& t : g_tray)
-            if (!t.hidden && t.icon) { int tp = imin(TRAY_ICON, imax(16, BarIconPx() * 4 / 5)); DrawIconG(g, t.icon, t.rc.left + (TRAY_ICON - tp) / 2, (TASKBAR_H - tp) / 2, tp); }
+        for (auto& t : g_tray) {
+            if (!t.hidden && t.icon) {
+                int isz = IconPixelSize(t.icon);
+                int tp = (isz >= 20 && isz <= TRAY_ICON) ? isz : 16;
+                DrawIconG(g, t.icon, t.rc.left + (TRAY_ICON - tp) / 2, (TASKBAR_H - tp) / 2, tp);
+            }
+        }
         // pass 3: text and indicators
         const wchar_t* icf = L"Segoe MDL2 Assets";
         DrawStartGlyph(g, sx, 4, START_W - 4, H - 8,
@@ -25936,7 +26070,12 @@ static void SecRender(SecMon* s) {
             int tIdx = s->trayIdx[k];
             if (tIdx >= 0 && tIdx < (int)g_tray.size()) {
                 if ((int)k == s->hotTray) FillRectC(g, c.hover, tr.left, 2, TRAY_ICON, H - 4, HA);
-                DrawIconG(g, g_tray[tIdx].icon, tr.left + (TRAY_ICON - 16) / 2, (H - 16) / 2, 16);
+                HICON ti = g_tray[tIdx].icon;
+                if (ti) {
+                    int isz = IconPixelSize(ti);
+                    int tp = (isz >= 20 && isz <= TRAY_ICON) ? isz : 16;
+                    DrawIconG(g, ti, tr.left + (TRAY_ICON - tp) / 2, (H - tp) / 2, tp);
+                }
             }
         }
         SYSTEMTIME st; GetLocalTime(&st);
@@ -26448,6 +26587,17 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_APP_START: if (w == 1) HideMenu(); else ToggleMenu(); return 0;
     case WM_APP_LAUNCHER: ToggleLauncher(); return 0;
+    case WM_APP_AUTOSEARCH:
+        OpenMenu(true);
+        if (g_edit) {
+            SetFocus(g_edit);
+            SendMessageW(g_edit, EM_SETSEL, 0, -1);
+        }
+        {
+            RECT er = EditRect();
+            SetCursorPos(g_menuBaseX + (er.left + er.right) / 2, g_menuBaseY + (er.top + er.bottom) / 2);
+        }
+        return 0;
     case WM_APP_HOTKEY: DoHotkey((UINT)w, (l & 1) != 0, (l & 2) != 0, (l & 4) != 0); return 0;
     case WM_APP_ZONEDROP: {                                        // 4.28.0: let go inside a zone
         HWND t = (HWND)w;
@@ -31912,6 +32062,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_powerGuard = RegGetDword(L"PowerGuard", 1) != 0;            // 4.55.0
     g_instantPowerOn = RegGetDword(L"InstantPowerOn", 1) != 0;
     g_smoothScroll = RegGetDword(L"SmoothScroll", 1) != 0;
+    g_searchOnLaunch = RegGetDword(L"SearchOnLaunch", 1) != 0;
+    g_ctrlVolAdjust = RegGetDword(L"CtrlVolAdjust", 1) != 0;
     LoadPins(); SeedDefaultPins();
     LoadBarMenus();                        // taskbar menus (buttons that open a list) and folder menus
     BuildMenuEntries();
@@ -32041,6 +32193,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_snapHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr, SnapWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
     UpdateCheckStart();                     // opt-in: does nothing unless the setting is on and a source is set
+
+    if (g_searchOnLaunch && RegGetDword(L"TourDone", 0) != 0) {
+        PostMessageW(g_taskbar, WM_APP_AUTOSEARCH, 0, 0);
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0)) { SoReset(); TranslateMessage(&msg); DispatchMessageW(&msg); }

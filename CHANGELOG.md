@@ -1,5 +1,13 @@
 # StarDesktop changelog
 
+## 4.57.0
+- **Crisp taskbar icons & pixel-perfect rendering.** Resolved blurry taskbar and system tray icons. Running and pinned taskbar buttons now extract high-resolution 32×32 large icons from active windows and executables rather than upscaling 16×16 icons to 32px. System tray icons render at their native 1:1 pixel dimensions (16px, or 20–24px on high-DPI) without fractional scaling blur, and `DrawIconG` employs 1:1 nearest-neighbor rendering and high-quality downsampling to preserve razor-sharp icon edges.
+- **Search on launch.** Automatically opens the launcher and focuses/places the mouse cursor directly into the search bar upon shell startup (`SearchOnLaunch`, `:autosearch`).
+- **Launch on Windows startup.** Integrated automatic Windows startup configuration via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\StarDesktop`, toggleable via Settings > Desktop, taskbar context menu, and launcher command `:autostart`.
+- **Comprehensive tutorial & walkthrough (F2).** Enhanced first-run interactive walkthrough and added global F2 (and F1) shortcut and `:tutorial` launcher command for quick access to the comprehensive guide.
+- **Default volume adjustment hotkeys.** Bound Ctrl+Right Arrow (volume up) and Ctrl+Left Arrow (volume down) for immediate system master volume adjustments with Dynamic Island HUD feedback (`CtrlVolAdjust`).
+- Verified by the self-test — 48 visual render passes, 0 failures.
+
 ## 4.56.0
 - **WinPE edition.** Added a dedicated WinPE build (`build-pe.bat`, `/DSTAR_PE`) that runs in stock Windows PE. The normal binaries hard-import `wlanapi.dll` and `comctl32.dll`, neither of which ships with PE; `wlanapi.dll` also drags in the whole WLAN service stack. In the PE build both are resolved lazily with LoadLibraryW/GetProcAddress: Wi-Fi reports unavailable when wlanapi.dll is absent, and the thumbnail-toolbar bitmap fallback is skipped when comctl32.dll is absent. The other 17 imports are present in stock PE, and the CRT is statically linked (no UCRT/VCRUNTIME dependency). Ships as `StarDesktop-WinPE-<version>.zip` with both architectures, both Everything DLLs, an `install.cmd` for mounted images and SHA-256 sums.
 - Verified: both PE binaries build clean, `dumpbin /DEPENDENTS` shows 17 DLLs with neither wlanapi nor comctl32, and both pass `--self-test`. Not yet boot-tested inside a live PE image.

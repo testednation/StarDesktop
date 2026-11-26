@@ -1,2 +1,2 @@
-4.56.0
+4.57.0
 https://gitflic.ru/project/starware/stardesktop/release
