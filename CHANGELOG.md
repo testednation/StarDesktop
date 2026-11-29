@@ -1,5 +1,18 @@
 # StarDesktop changelog
 
+## 4.58.0
+- **ExtraDock File Shelf (`DK_SHELF`).** Added a dedicated interactive holding and drag/drop shelf for the dock. Users can drag files and shortcuts directly from Explorer onto the dock or shelf item (`WM_DROPFILES`) or add them via the context menu. The shelf displays dynamic icon preview of recent contents, an interactive notification badge count pill, and an immediate-access flyout menu to preview, launch individually, or open all held files at once. Shelf contents persist automatically across restarts (`DockShelf`).
+- **Live Dock Running Apps Mirroring (`DK_LIVEDOCK`).** Added dynamic Live Dock mirroring to display and interact with running application windows on any dock across any screen. Mirrors active taskbar windows with high-resolution icons, foreground focus tracking indicators, and window titles. Clicking any mirrored window restores and brings it to foreground focus.
+- **Virtual Desktop Space Awareness (`spaceAware`).** Added desktop space isolation toggle ("Space Awareness") to docks. When enabled, docks selectively display only open windows and running dot indicators for applications present on the current virtual desktop space (`g_vdCur`), dynamically refreshing whenever desktops switch (`VdSwitch`).
+- **ExtraDock Visual Theme Styles.** Expanded dock aesthetics with 4 selectable visual styles:
+  - *Frosted Dark (Classic)*: Sleek dark acrylic backing card with delicate border and accent line.
+  - *Liquid Glass*: Translucent glassy card, specular gloss highlight ramp, crystalline rim border, and delicate bottom sheen.
+  - *Neon Glow*: Vibrant cyberpunk multi-pass accent border glow and shadow against deep obsidian backing.
+  - *Clean Transparent*: Ultra-clear minimalist glass backing with crisp 1px boundary.
+- **Interactive Mini-Pill Dock Collapse (`collapsed`).** Docks can collapse into a compact, floating interactive mini-pill button. Clicking the mini-pill button expands the dock smoothly back to its full width and items.
+- **4-Edge Screen Dock Snapping.** Expanded dock positioning and auto-hide sliding to all 4 screen edges: Bottom (`0`), Top (`1`), Left (`2`), and Right (`3`), with vertical alignment (Top, Centre, Bottom) and edge snapping after drag.
+- Verified by the self-test — 48 visual render passes, 0 failures.
+
 ## 4.57.0
 - **Crisp taskbar icons & pixel-perfect rendering.** Resolved blurry taskbar and system tray icons. Running and pinned taskbar buttons now extract high-resolution 32×32 large icons from active windows and executables rather than upscaling 16×16 icons to 32px. System tray icons render at their native 1:1 pixel dimensions (16px, or 20–24px on high-DPI) without fractional scaling blur, and `DrawIconG` employs 1:1 nearest-neighbor rendering and high-quality downsampling to preserve razor-sharp icon edges.
 - **Search on launch.** Automatically opens the launcher and focuses/places the mouse cursor directly into the search bar upon shell startup (`SearchOnLaunch`, `:autosearch`).

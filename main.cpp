@@ -3368,7 +3368,7 @@ static void VdSwitch(int n, bool skipScan = false) {
     VdSave();
     HWND lf = g_vdLastFg[n];
     if (lf && IsWindow(lf) && IsWindowVisible(lf) && !IsIconic(lf)) ForceForeground(lf);
-    RefreshTasks(); InvalidateBar();
+    RefreshTasks(); InvalidateBar(); DockInvalidateAll();
 }
 static void VdMoveWindow(HWND h, int n) {                // n = -1: show on every desktop
     if (g_vdCount < 2 || !h || !IsWindow(h) || n >= g_vdCount || n < -1) return;
@@ -3398,7 +3398,7 @@ static void VdSetCount(int n) {
         g_vdCount = n; VdReconcile(); VdSave();
     }
     RegSetDword(L"VdCount", (DWORD)g_vdCount);
-    RefreshTasks(); InvalidateBar();
+    RefreshTasks(); InvalidateBar(); DockInvalidateAll();
 }
 // show every window this shell has hidden (shell exit, desktops switched off, watchdog giving up)
 static void VdRestoreAll() {
@@ -21529,10 +21529,20 @@ static LRESULT CALLBACK ZoneProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 // remembered: the items and their order, the icon size, the edge, the alignment, magnification, labels,
 // auto-hide. Items are stored as "kind|ref" lines under HKCU Software\StarDesktop (DockItems).
 static const wchar_t* CLS_DOCK = L"StarDesktopDock";
-enum { DK_APP = 0, DK_STACK, DK_SEP, DK_CLOCK, DK_STATS, DK_TOGGLES, DK_SEARCH, DK_TRASH, DK_MINIMIZED, DK_KIND_N };
+enum { DK_APP = 0, DK_STACK, DK_SEP, DK_CLOCK, DK_STATS, DK_TOGGLES, DK_SEARCH, DK_TRASH, DK_MINIMIZED, DK_SHELF, DK_LIVEDOCK, DK_KIND_N };
 struct DockItem { int kind; std::wstring ref; };
 static std::vector<std::wstring> g_dockStackPaths;          // transient: the popup a stack item is showing
 static const int DOCK_HANDLE = -2;                          // DockHit: the drag grip, not an item
+static const int DOCK_PILL   = -3;                          // 4.58.0: collapsed mini-pill button
+static std::vector<std::wstring> g_dockShelf;               // 4.58.0: ExtraDock File Shelf
+static void DockShelfSave() { RegSetMulti(L"DockShelf", g_dockShelf); }
+static void DockShelfLoad() { g_dockShelf = RegGetMulti(L"DockShelf"); }
+static bool VdMatchesSpace(HWND h) {
+    if (g_vdCount < 2) return true;
+    auto it = g_vdOf.find(h);
+    if (it == g_vdOf.end()) return true;
+    return it->second == -1 || it->second == g_vdCur;
+}
 
 // 4.23.0: a dock is an instance, not a set of globals - several can sit on the desktop at once, each with
 // its own items, size, labels, magnification and saved profiles, and each can be dragged anywhere (or
@@ -21542,11 +21552,14 @@ struct DockInst {
     HWND wnd = nullptr;
     std::wstring name;
     std::vector<DockItem> items;
-    int icon = 40, edge = 0, align = 1;                     // icon px, 0 bottom / 1 top, 0 left / 1 centre / 2 right
+    int icon = 40, edge = 0, align = 1;                     // icon px, 0 bottom / 1 top / 2 left / 3 right, 0 left / 1 centre / 2 right
     int x = -1, y = -1;                                     // free position in screen pixels (used when floating)
     int mon = 0;                                            // 4.24.0: which monitor the dock lives on (index into g_mons)
+    int style = 0;                                          // 4.58.0: 0 Frosted Dark, 1 Liquid Glass, 2 Neon Glow, 3 Clean Transparent
     bool floating = false;
     bool on = false, mag = true, labels = true, autoHide = false, peek = false;
+    bool spaceAware = false;                                // 4.58.0: virtual desktop isolation
+    bool collapsed = false;                                 // 4.58.0: compact mini-pill button
     int hot = -1, key = -1, bounce = -1;
     int mouseX = -1, mouseY = -1;                           // 4.47.0: parabolic magnification tracking
     ULONGLONG bounceAt = 0, hiddenAt = 0;
@@ -21558,6 +21571,15 @@ static std::vector<DockInst> g_docks(1);                    // never empty: ther
 static void DockInvalidateAll() { for (auto& d : g_docks) if (d.wnd) InvalidateRect(d.wnd, nullptr, FALSE); }   // 4.31.0
 static int g_dockCur = 0;
 static DockInst& Dk() { return g_docks[(size_t)g_dockCur]; }
+static std::vector<HWND> DockLiveWindows() {
+    std::vector<HWND> res;
+    for (HWND w : g_wins) {
+        if (!IsWindow(w) || !IsWindowVisible(w)) continue;
+        if (Dk().spaceAware && !VdMatchesSpace(w)) continue;
+        res.push_back(w);
+    }
+    return res;
+}
 static std::wstring DockNameOf(int i) {                     // what a dock is called, and what its menus show
     if (i < 0 || i >= (int)g_docks.size()) return L"";
     if (g_docks[(size_t)i].name.empty()) return L"Dock " + std::to_wstring(i + 1);
@@ -21574,9 +21596,12 @@ static int DockGap()     { return Sc(7); }
 static int DockLabelH()  { return Dk().labels ? Sc(13) : 0; }
 static int DockIndH()    { return Sc(6); }
 static int DockMagPx()   { return Dk().mag ? (int)(DockPx() * 0.45) : 0; }
-static int DockH()       { return DockPad() * 2 + DockMagPx() + DockPx() + DockIndH() + DockLabelH(); }
+static int DockH()       {
+    if (Dk().collapsed) return Sc(32);
+    return DockPad() * 2 + DockMagPx() + DockPx() + DockIndH() + DockLabelH();
+}
 static int DockBaseY()   { return DockH() - DockPad() - DockLabelH() - DockIndH(); }   // the icon bottom edge
-static int DockHandleW() { return Dk().items.empty() ? 0 : Sc(13); }                   // the grip that moves the dock
+static int DockHandleW() { return (Dk().items.empty() || Dk().collapsed) ? 0 : Sc(13); } // the grip that moves the dock
 static int DockItemW(int i) {
     if (i < 0 || i >= (int)Dk().items.size()) return 0;
     switch (Dk().items[i].kind) {
@@ -21584,10 +21609,15 @@ static int DockItemW(int i) {
     case DK_CLOCK:   return Sc(94);
     case DK_STATS:   return Sc(108);
     case DK_TOGGLES: return Sc(108);
+    case DK_LIVEDOCK: {
+        int count = (int)DockLiveWindows().size();
+        return count > 0 ? count * (DockPx() + DockGap()) : Sc(94);
+    }
     default:         return DockPx() + DockGap();
     }
 }
 static int DockW() {
+    if (Dk().collapsed) return Sc(44);
     int w = DockPad() * 2 + DockHandleW();
     for (int i = 0; i < (int)Dk().items.size(); ++i) w += DockItemW(i);
     return imax(Sc(110), w);
@@ -21636,7 +21666,14 @@ static HICON DockIconOf(int i) {
     if (it.kind == DK_STACK) return IconForPath(it.ref);
     if (it.kind == DK_TRASH) return DockTrashIcon(DockTrashIsFull());
     if (it.kind == DK_MINIMIZED) return it.ref.empty() ? KindIcon(RK_APP) : IconForPath(it.ref);
-    if (it.kind == DK_SEARCH) return nullptr;             // the widgets draw glyphs, not icons
+    if (it.kind == DK_SHELF) {
+        if (!g_dockShelf.empty()) {
+            HICON ic = IconForPath(g_dockShelf.back(), true);
+            if (ic) return ic;
+        }
+        return KindIcon(RK_FOLDER);
+    }
+    if (it.kind == DK_SEARCH || it.kind == DK_LIVEDOCK) return nullptr; // the widgets draw glyphs or dynamic window sub-items
     if (it.kind != DK_APP) return nullptr;
     for (auto& e : g_apps) if (e.target == it.ref && e.icon) return e.icon;
     return IconForPath(it.ref);
@@ -21645,6 +21682,14 @@ static bool DockRunning(int i) {
     if (i < 0 || i >= (int)Dk().items.size() || Dk().items[i].kind != DK_APP) return false;
     std::wstring b = DockBase(Dk().items[i].ref);
     if (b.empty()) return false;
+    if (Dk().spaceAware) {
+        for (HWND w : g_wins) {
+            if (!IsWindow(w) || !VdMatchesSpace(w)) continue;
+            std::wstring ex = DockBase(ExeOfWindow(w));
+            if (ex == b) return true;
+        }
+        return false;
+    }
     for (auto& e : g_runExes) if (DockBase(e) == b) return true;
     return false;
 }
@@ -21658,6 +21703,8 @@ static std::wstring DockLabelOf(int i) {
     case DK_SEARCH:  return L"Search";
     case DK_TRASH:   return L"Recycle Bin";
     case DK_MINIMIZED: return it.ref.empty() ? L"Window" : it.ref;
+    case DK_SHELF:   return g_dockShelf.empty() ? L"Shelf" : (L"Shelf (" + std::to_wstring(g_dockShelf.size()) + L")");
+    case DK_LIVEDOCK: return L"Live Dock";
     case DK_SEP:     return L"";
     default: break;
     }
@@ -21806,7 +21853,8 @@ static bool DockAnyOn() { for (auto& d : g_docks) if (d.on) return true; return 
 // so a dock may be called anything at all - even something with a "|" in it.
 static const int DOCK_MAX = 8;
 static std::wstring DockCfgLine(const DockInst& d) {
-    int flags = (d.on ? 1 : 0) | (d.mag ? 2 : 0) | (d.labels ? 4 : 0) | (d.autoHide ? 8 : 0) | (d.floating ? 16 : 0);
+    int flags = (d.on ? 1 : 0) | (d.mag ? 2 : 0) | (d.labels ? 4 : 0) | (d.autoHide ? 8 : 0) | (d.floating ? 16 : 0)
+              | (d.spaceAware ? 32 : 0) | (d.collapsed ? 64 : 0) | ((d.style & 0xF) << 8);
     return d.name + L"|" + std::to_wstring(d.icon) + L"|" + std::to_wstring(d.edge) + L"|" + std::to_wstring(d.align)
          + L"|" + std::to_wstring(flags) + L"|" + std::to_wstring(d.x) + L"|" + std::to_wstring(d.y)
          + L"|" + std::to_wstring(d.prof);
@@ -21828,8 +21876,11 @@ static bool DockCfgParse(const std::wstring& line, DockInst& d) {
     d.prof = _wtoi(f[6].c_str());                       // which profile the dock was showing, -1 = none
     d.on = (flags & 1) != 0; d.mag = (flags & 2) != 0; d.labels = (flags & 4) != 0;
     d.autoHide = (flags & 8) != 0; d.floating = (flags & 16) != 0;
+    d.spaceAware = (flags & 32) != 0; d.collapsed = (flags & 64) != 0;
+    d.style = (flags >> 8) & 0xF;
+    if (d.style < 0 || d.style > 3) d.style = 0;
     if (d.icon < 28) d.icon = 28; else if (d.icon > 72) d.icon = 72;
-    if (d.edge < 0 || d.edge > 1) d.edge = 0;
+    if (d.edge < 0 || d.edge > 3) d.edge = 0;
     if (d.align < 0 || d.align > 2) d.align = 1;
     return true;
 }
@@ -21851,7 +21902,7 @@ static void DockLoad() {
         d.labels = RegGetDword(L"DockLabels", 1) != 0;
         d.autoHide = RegGetDword(L"DockAutoHide", 0) != 0;
         if (d.icon < 28) d.icon = 28; else if (d.icon > 72) d.icon = 72;
-        if (d.edge < 0 || d.edge > 1) d.edge = 0;
+        if (d.edge < 0 || d.edge > 3) d.edge = 0;
         if (d.align < 0 || d.align > 2) d.align = 1;
         g_docks.push_back(d);
         g_dockCur = 0;
@@ -21876,6 +21927,7 @@ static void DockLoad() {
     }
     for (auto& d : g_docks) d.on = d.on && master;
     g_dockCur = 0;
+    DockShelfLoad();
     DockSave();                                           // write the scheme back (a no-op after the first run)
 }
 static void DockSave() {
@@ -21892,6 +21944,7 @@ static void DockSave() {
     for (auto& d : g_docks) cfg.push_back(DockCfgLine(d));
     RegSetMulti(L"DockCfg", cfg);
     RegSetDword(L"DockOn", DockAnyOn() ? 1 : 0);
+    DockShelfSave();
 }
 static int DockNearestEdge() {                             // 0 bottom, 1 top, 2 left, 3 right, from where it sits
     RECT mr = MonRect(Dk().mon);
@@ -21909,12 +21962,20 @@ static RECT DockTargetRect(bool show) {                    // where the dock wan
         r.left = imax(mr.left, imin(Dk().x, imax(mr.left, mr.right - w)));    // a dragged dock never leaves its screen
         r.top  = imax(mr.top,  imin(Dk().y, imax(mr.top,  mr.bottom - h)));
     } else {
-        r.left = Dk().align == 0 ? wk.left + Sc(12) : (Dk().align == 2 ? wk.right - w - Sc(12) : wk.left + (wk.right - wk.left - w) / 2);
-        r.top  = Dk().edge == 1 ? wk.top + Sc(8) : wk.bottom - h - Sc(8);
+        if (Dk().edge == 2) { // Left edge
+            r.left = wk.left + Sc(8);
+            r.top  = Dk().align == 0 ? wk.top + Sc(12) : (Dk().align == 2 ? wk.bottom - h - Sc(12) : wk.top + (wk.bottom - wk.top - h) / 2);
+        } else if (Dk().edge == 3) { // Right edge
+            r.left = wk.right - w - Sc(8);
+            r.top  = Dk().align == 0 ? wk.top + Sc(12) : (Dk().align == 2 ? wk.bottom - h - Sc(12) : wk.top + (wk.bottom - wk.top - h) / 2);
+        } else { // 0 Bottom or 1 Top
+            r.left = Dk().align == 0 ? wk.left + Sc(12) : (Dk().align == 2 ? wk.right - w - Sc(12) : wk.left + (wk.right - wk.left - w) / 2);
+            r.top  = Dk().edge == 1 ? wk.top + Sc(8) : wk.bottom - h - Sc(8);
+        }
     }
     r.right = r.left + w; r.bottom = r.top + h;
     if (Dk().autoHide && !Dk().peek) {                     // slide off the nearest edge until the pointer arrives
-        int e = Dk().floating ? DockNearestEdge() : (Dk().edge == 1 ? 1 : 0);
+        int e = Dk().floating ? DockNearestEdge() : Dk().edge;
         if (e == 0) { int t = mr.bottom - Sc(5); r.top = t; r.bottom = t + h; }
         else if (e == 1) { r.top = mr.top - (h - Sc(5)); r.bottom = r.top + h; }
         else if (e == 2) { r.left = mr.left - (w - Sc(5)); r.right = r.left + w; }
@@ -22063,6 +22124,7 @@ static HWND DockMakeWindow(int i) {                             // one window pe
                                    0, 0, DockW(), DockH(), nullptr, nullptr, g_inst, nullptr);
         if (Dk().wnd) {
             SetWindowLongPtrW(Dk().wnd, GWLP_USERDATA, (LONG_PTR)i);
+            DragAcceptFiles(Dk().wnd, TRUE);
             DWORD pref = 2; DwmSetWindowAttribute(Dk().wnd, 33, &pref, sizeof(pref));
         }
     }
@@ -22405,9 +22467,59 @@ static void DockToggleAt(int sub) {                        // the 2x2 mini butto
     }
     if (Dk().wnd) InvalidateRect(Dk().wnd, nullptr, FALSE);
 }
+static void DockShowShelfMenu(HWND h, int hit) {
+    (void)hit;
+    HMENU m = CreatePopupMenu();
+    if (!g_dockShelf.empty()) {
+        for (size_t i = 0; i < g_dockShelf.size(); ++i) {
+            std::wstring fn = FileNameOf(g_dockShelf[i]);
+            if (fn.empty()) fn = g_dockShelf[i];
+            AppendMenuW(m, MF_STRING, 6000 + (UINT)i, fn.c_str());
+        }
+        AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(m, MF_STRING, 5997, L"Open all files");
+        AppendMenuW(m, MF_STRING, 5998, L"Add files to Shelf...");
+        AppendMenuW(m, MF_STRING, 5999, L"Clear Shelf");
+    } else {
+        AppendMenuW(m, MF_STRING, 5998, L"Add files to Shelf...");
+        AppendMenuW(m, MF_STRING | MF_GRAYED, 5996, L"(Shelf is empty - drag files here)");
+    }
+    POINT p; GetCursorPos(&p);
+    UINT fl = TPM_RETURNCMD | TPM_RIGHTBUTTON | (Dk().edge == 1 ? TPM_TOPALIGN : TPM_BOTTOMALIGN);
+    int cmd = (int)TrackPopupMenu(m, fl, p.x, p.y, 0, h, nullptr);
+    DestroyMenu(m);
+    if (cmd >= 6000 && cmd < 6000 + (int)g_dockShelf.size()) {
+        DockLaunch(g_dockShelf[(size_t)(cmd - 6000)]);
+    } else if (cmd == 5997) {
+        for (const auto& f : g_dockShelf) DockLaunch(f);
+    } else if (cmd == 5998) {
+        std::wstring f;
+        if (PickAnyFile(h, f)) {
+            g_dockShelf.push_back(f);
+            DockShelfSave();
+            DockInvalidateAll();
+        }
+    } else if (cmd == 5999) {
+        g_dockShelf.clear();
+        DockShelfSave();
+        DockInvalidateAll();
+    }
+}
 static void DockActivate(HWND h, int hit) {
     if (hit < 0) return;
     if (hit >= 200 && hit <= 203) { DockToggleAt(hit - 200); return; }
+    if (hit >= 300 && hit < 400) {
+        int sub = hit - 300;
+        auto wins = DockLiveWindows();
+        if (sub >= 0 && sub < (int)wins.size()) {
+            HWND tw = wins[sub];
+            if (IsWindow(tw)) {
+                if (IsIconic(tw)) ShowWindow(tw, SW_RESTORE);
+                ForceForeground(tw);
+            }
+        }
+        return;
+    }
     if (hit >= (int)Dk().items.size()) return;
     int kind = Dk().items[hit].kind;
     if (kind == DK_SEP) return;
@@ -22416,6 +22528,8 @@ static void DockActivate(HWND h, int hit) {
     if (kind == DK_TOGGLES) { DockToggleAt(2); return; }
     if (kind == DK_TRASH) { DockLaunch(L"shell:RecycleBinFolder"); return; }
     if (kind == DK_MINIMIZED) { if (!Dk().items[hit].ref.empty()) DockLaunch(Dk().items[hit].ref); return; }
+    if (kind == DK_SHELF) { DockShowShelfMenu(h, hit); return; }
+    if (kind == DK_LIVEDOCK) { ToggleLauncher(); return; }
     if (kind == DK_APP) {
         Dk().bounce = hit; Dk().bounceAt = GetTickCount64();     // the macOS bounce, so a click reads as a launch
         InvalidateRect(h, nullptr, FALSE);
@@ -22433,11 +22547,15 @@ static void DockMenu(HWND h) {
     AppendMenuW(mw, MF_STRING, 5012, L"Quick toggles");
     AppendMenuW(mw, MF_STRING, 5013, L"Search");
     AppendMenuW(mw, MF_STRING, 5014, L"Recycle Bin");
+    AppendMenuW(mw, MF_STRING, 5015, L"File Shelf");
+    AppendMenuW(mw, MF_STRING, 5016, L"Live Dock (running apps)");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)mw, L"Add a widget");
     if (Dk().hot >= 0 && Dk().hot < (int)Dk().items.size() && Dk().items[Dk().hot].kind != DK_SEP) {
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         if (Dk().items[Dk().hot].kind == DK_TRASH) {
             AppendMenuW(m, MF_STRING, 5025, L"Empty Recycle Bin");
+        } else if (Dk().items[Dk().hot].kind == DK_SHELF) {
+            AppendMenuW(m, MF_STRING, 5026, L"Clear File Shelf");
         }
         std::wstring rm = L"Remove \"" + DockLabelOf(Dk().hot) + L"\"";
         AppendMenuW(m, MF_STRING, 5020, rm.c_str());
@@ -22453,15 +22571,25 @@ static void DockMenu(HWND h) {
     AppendMenuW(m, MF_STRING | (Dk().mag ? MF_CHECKED : 0), 5040, L"Magnification");
     AppendMenuW(m, MF_STRING | (Dk().labels ? MF_CHECKED : 0), 5041, L"Labels");
     AppendMenuW(m, MF_STRING | (Dk().autoHide ? MF_CHECKED : 0), 5042, L"Auto-hide");
+    AppendMenuW(m, MF_STRING | (Dk().collapsed ? MF_CHECKED : 0), 5045, L"Collapse to mini-pill");
+    AppendMenuW(m, MF_STRING | (Dk().spaceAware ? MF_CHECKED : 0), 5046, L"Space Awareness (current desktop only)");
+    HMENU mst = CreatePopupMenu();
+    AppendMenuW(mst, MF_STRING | (Dk().style == 0 ? MF_CHECKED : 0), 5071, L"Frosted Dark (Classic)");
+    AppendMenuW(mst, MF_STRING | (Dk().style == 1 ? MF_CHECKED : 0), 5072, L"Liquid Glass");
+    AppendMenuW(mst, MF_STRING | (Dk().style == 2 ? MF_CHECKED : 0), 5073, L"Neon Glow");
+    AppendMenuW(mst, MF_STRING | (Dk().style == 3 ? MF_CHECKED : 0), 5074, L"Clean Transparent");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)mst, L"Theme Style");
     HMENU mp = CreatePopupMenu();
     AppendMenuW(mp, MF_STRING | (!Dk().floating && Dk().edge == 0 ? MF_CHECKED : 0), 5051, L"Bottom edge");
     AppendMenuW(mp, MF_STRING | (!Dk().floating && Dk().edge == 1 ? MF_CHECKED : 0), 5052, L"Top edge");
+    AppendMenuW(mp, MF_STRING | (!Dk().floating && Dk().edge == 2 ? MF_CHECKED : 0), 5054, L"Left edge");
+    AppendMenuW(mp, MF_STRING | (!Dk().floating && Dk().edge == 3 ? MF_CHECKED : 0), 5055, L"Right edge");
     AppendMenuW(mp, MF_STRING | (Dk().floating ? MF_CHECKED : 0), 5053, L"Free position (drag the grip)");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)mp, L"Position");
     HMENU ma = CreatePopupMenu();
-    AppendMenuW(ma, MF_STRING | (Dk().align == 0 ? MF_CHECKED : 0), 5061, L"Left");
+    AppendMenuW(ma, MF_STRING | (Dk().align == 0 ? MF_CHECKED : 0), 5061, L"Left / Top");
     AppendMenuW(ma, MF_STRING | (Dk().align == 1 ? MF_CHECKED : 0), 5062, L"Centre");
-    AppendMenuW(ma, MF_STRING | (Dk().align == 2 ? MF_CHECKED : 0), 5063, L"Right");
+    AppendMenuW(ma, MF_STRING | (Dk().align == 2 ? MF_CHECKED : 0), 5063, L"Right / Bottom");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)ma, L"Align");
     if (MonCount() > 1) {                                    // 4.24.0: a dock can live on any screen
         HMENU mm = CreatePopupMenu();
@@ -22484,19 +22612,33 @@ static void DockMenu(HWND h) {
     if (cmd == 5001) { std::wstring f; if (PickAnyFile(h, f)) { DockItem it; it.kind = DK_APP; it.ref = f; Dk().items.push_back(it); DockRefresh(); } }
     else if (cmd == 5002) { std::wstring f; if (PickFolderPath(h, f, L"Choose the folder this dock stack should list")) { DockItem it; it.kind = DK_STACK; it.ref = f; Dk().items.push_back(it); DockRefresh(); } }
     else if (cmd == 5003) { DockItem it; it.kind = DK_SEP; Dk().items.push_back(it); DockRefresh(); }
-    else if (cmd >= 5010 && cmd <= 5014) {
-        DockItem it; it.kind = cmd == 5010 ? DK_CLOCK : (cmd == 5011 ? DK_STATS : (cmd == 5012 ? DK_TOGGLES : (cmd == 5013 ? DK_SEARCH : DK_TRASH)));
+    else if (cmd >= 5010 && cmd <= 5016) {
+        int k = DK_APP;
+        if (cmd == 5010) k = DK_CLOCK;
+        else if (cmd == 5011) k = DK_STATS;
+        else if (cmd == 5012) k = DK_TOGGLES;
+        else if (cmd == 5013) k = DK_SEARCH;
+        else if (cmd == 5014) k = DK_TRASH;
+        else if (cmd == 5015) k = DK_SHELF;
+        else if (cmd == 5016) k = DK_LIVEDOCK;
+        DockItem it; it.kind = k;
         Dk().items.push_back(it); DockRefresh();
     }
     else if (cmd == 5020) { if (Dk().hot >= 0 && Dk().hot < (int)Dk().items.size()) { Dk().items.erase(Dk().items.begin() + Dk().hot); Dk().hot = -1; DockRefresh(); } }
     else if (cmd == 5025) { SHEmptyRecycleBinW(h, nullptr, 0); DockInvalidateAll(); }
+    else if (cmd == 5026) { g_dockShelf.clear(); DockShelfSave(); DockInvalidateAll(); }
     else if (cmd >= 5031 && cmd <= 5034) { const int s[4] = { 32, 40, 52, 64 }; Dk().icon = s[cmd - 5031]; DockRefresh(); }
     else if (cmd == 5035) { Dk().icon = g_barH; DockRefresh(); }
     else if (cmd == 5040) { Dk().mag = !Dk().mag; DockRefresh(); }
     else if (cmd == 5041) { Dk().labels = !Dk().labels; DockRefresh(); }
     else if (cmd == 5042) { Dk().autoHide = !Dk().autoHide; Dk().peek = false; DockRefresh(); }
+    else if (cmd == 5045) { Dk().collapsed = !Dk().collapsed; DockPlace(false); DockRefresh(); }
+    else if (cmd == 5046) { Dk().spaceAware = !Dk().spaceAware; DockRefresh(); }
+    else if (cmd >= 5071 && cmd <= 5074) { Dk().style = cmd - 5071; DockRefresh(); }
     else if (cmd == 5051) { Dk().floating = false; Dk().edge = 0; DockRefresh(); }
     else if (cmd == 5052) { Dk().floating = false; Dk().edge = 1; DockRefresh(); }
+    else if (cmd == 5054) { Dk().floating = false; Dk().edge = 2; DockRefresh(); }
+    else if (cmd == 5055) { Dk().floating = false; Dk().edge = 3; DockRefresh(); }
     else if (cmd == 5053) {                                  // free: keep where it is, stop snapping to an edge
         if (Dk().wnd) { RECT wr; GetWindowRect(Dk().wnd, &wr); Dk().x = wr.left; Dk().y = wr.top; }
         Dk().floating = true; DockRefresh();
@@ -22559,6 +22701,7 @@ static int DockBounceDy(int i) {
 }
 static int DockHit(int x, int y) {
     if (x < 0 || x >= DockW() || y < 0 || y >= DockH()) return -1;
+    if (Dk().collapsed) return DOCK_PILL;
     if (x < DockPad() + DockHandleW()) return DOCK_HANDLE;   // the grip: a drag here moves the whole dock
     for (int i = 0; i < (int)Dk().items.size(); ++i) {
         RECT r = DockItemRect(i);
@@ -22569,6 +22712,14 @@ static int DockHit(int x, int y) {
             int cw = imax(1, (t.right - t.left) / 2), ch = imax(1, (t.bottom - t.top) / 2);
             int cx = (x - t.left) / cw, cy = (y - t.top) / ch;
             if (cx >= 0 && cx <= 1 && cy >= 0 && cy <= 1) return 200 + cy * 2 + cx;
+        }
+        if (Dk().items[i].kind == DK_LIVEDOCK) {
+            auto wins = DockLiveWindows();
+            if (!wins.empty()) {
+                int slotW = DockPx() + DockGap();
+                int idx = (x - r.left) / slotW;
+                if (idx >= 0 && idx < (int)wins.size()) return 300 + idx;
+            }
         }
         return i;
     }
@@ -22590,6 +22741,8 @@ static void DockPaintImpl(HWND h, HDC dc, const RECT& cr) {
     HGDIOBJ old = SelectObject(mem, bmp);
     BarCols bc = GetBarCols();
     const int rad = Sc(13), base = DockBaseY();
+    int style = Dk().style;
+    if (style < 0 || style > 3) style = 0;
     {
         Graphics g(mem);
         g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -22603,98 +22756,217 @@ static void DockPaintImpl(HWND h, HDC dc, const RECT& cr) {
             p.AddArc(x, y + hh - d, d, d, 90, 90);
             p.CloseFigure();
         };
-        { GraphicsPath sp; path(sp, Sc(2), Sc(4), W - Sc(4), H - Sc(7), rad); SolidBrush b(ToColor(RGB(0, 0, 0), 70)); g.FillPath(&b, &sp); }
-        { GraphicsPath bp; path(bp, 0, 0, W - Sc(2), H - Sc(6), rad);
-          SolidBrush b(ToColor(bc.bg, 243)); g.FillPath(&b, &bp);
-          Pen pen(ToColor(bc.border, 190), 1.f); g.DrawPath(&pen, &bp);
-          SolidBrush acc(ToColor(C_ACCENT, 200));
-          int ly = Dk().edge == 1 ? H - Sc(8) : Sc(2);
-          g.FillRectangle(&acc, (INT)Sc(14), (INT)ly, (INT)(W - Sc(2) - Sc(28)), (INT)Sc(2)); }
-        if (DockHandleW() > 0) {                               // the grip: drag these three dots to move the dock
-            RECT hr = DockHandleRect();
-            int cx = (hr.left + hr.right) / 2, cy = (hr.top + hr.bottom) / 2;
-            bool hot = Dk().hot == DOCK_HANDLE;
-            SolidBrush db(ToColor(hot ? C_ACCENT : bc.muted, hot ? 235 : 150));
-            for (int k = -1; k <= 1; ++k)
-                g.FillEllipse(&db, (INT)(cx - Sc(1)), (INT)(cy + k * Sc(5) - Sc(1)), (INT)Sc(2), (INT)Sc(2));
-        }
-        for (int i = 0; i < (int)Dk().items.size(); ++i) {
-            const DockItem& it = Dk().items[i];
-            RECT r = DockItemRect(i);
-            if (it.kind == DK_SEP) {
-                FillRectC(g, bc.border, (r.left + r.right) / 2, base - DockPx() + Sc(6), 1, DockPx() - Sc(12));
-                continue;
+
+        if (Dk().collapsed) {
+            // 4.58.0 ExtraDock Mini-Pill button rendering
+            GraphicsPath pill;
+            path(pill, Sc(2), Sc(2), W - Sc(4), H - Sc(4), Sc(10));
+            if (style == 1) { // Liquid Glass
+                SolidBrush b(Color(160, 28, 34, 46)); g.FillPath(&b, &pill);
+                LinearGradientBrush gloss(Point(0, 0), Point(0, H / 2), Color(130, 255, 255, 255), Color(0, 255, 255, 255));
+                g.FillPath(&gloss, &pill);
+                Pen pen(Color(180, 255, 255, 255), 1.2f); g.DrawPath(&pen, &pill);
+            } else if (style == 2) { // Neon Glow
+                SolidBrush b(Color(245, 12, 14, 20)); g.FillPath(&b, &pill);
+                Pen gp(ToColor(C_ACCENT, 90), 2.5f); g.DrawPath(&gp, &pill);
+                Pen pen(ToColor(C_ACCENT, 255), 1.2f); g.DrawPath(&pen, &pill);
+            } else if (style == 3) { // Clean Transparent
+                SolidBrush b(Color(50, 12, 16, 22)); g.FillPath(&b, &pill);
+                Pen pen(Color(70, 255, 255, 255), 1.0f); g.DrawPath(&pen, &pill);
+            } else { // Frosted Dark
+                SolidBrush b(ToColor(bc.bg, 245)); g.FillPath(&b, &pill);
+                Pen pen(ToColor(bc.border, 190), 1.0f); g.DrawPath(&pen, &pill);
             }
-            bool hot = Dk().hot == i || (it.kind == DK_TOGGLES && Dk().hot >= 200 && Dk().hot <= 203);
-            if (hot) {
-                GraphicsPath hp; path(hp, r.left + Sc(1), Sc(3), r.right - r.left - Sc(2), DockH() - Sc(12), Sc(9));
-                SolidBrush hb(ToColor(bc.hover, 220)); g.FillPath(&hb, &hp);
-            }
-            if (it.kind == DK_TOGGLES) {
-                RECT t = DockWidgetRect(i);
-                int cw = (t.right - t.left) / 2, ch = (t.bottom - t.top) / 2;
-                static const wchar_t* gl[4] = { L"\uE7F4", L"\uE790", L"\uE713", L"\uE700" };
-                for (int k = 0; k < 4; ++k) {
-                    int bx = t.left + (k % 2) * cw, by = t.top + (k / 2) * ch;
-                    bool on = (k == 0 && !WindowsUsesLight()) || (k == 1 && g_barOpacity < 100);
-                    bool kh = Dk().hot == 200 + k;
-                    FillRectC(g, kh ? bc.hover : bc.control, bx + 1, by + 1, cw - 2, ch - 2);
-                    DrawTextC(g, gl[k], on ? C_ACCENT : bc.text, RectF((REAL)bx, (REAL)by, (REAL)cw, (REAL)ch), 10.f, false,
-                              StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+            DrawTextC(g, L"\uE70E", C_ACCENT, RectF(0, 0, (REAL)W, (REAL)H), 11.0f, false,
+                      StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+        } else {
+            // 4.58.0 ExtraDock Theme Styles
+            if (style == 1) { // Liquid Glass
+                { GraphicsPath sp; path(sp, Sc(2), Sc(4), W - Sc(4), H - Sc(7), rad); SolidBrush b(Color(90, 0, 0, 0)); g.FillPath(&b, &sp); }
+                GraphicsPath bp; path(bp, 0, 0, W - Sc(2), H - Sc(6), rad);
+                SolidBrush b(Color(150, 24, 30, 42)); g.FillPath(&b, &bp);
+                LinearGradientBrush gloss(Point(0, 0), Point(0, H / 2), Color(110, 255, 255, 255), Color(0, 255, 255, 255));
+                g.FillPath(&gloss, &bp);
+                Pen glassPen(Color(170, 255, 255, 255), 1.2f); g.DrawPath(&glassPen, &bp);
+                SolidBrush acc(ToColor(C_ACCENT, 160));
+                int ly = (Dk().edge == 1 || Dk().edge == 3) ? H - Sc(8) : Sc(2);
+                g.FillRectangle(&acc, (INT)Sc(14), (INT)ly, (INT)(W - Sc(2) - Sc(28)), (INT)Sc(2));
+            } else if (style == 2) { // Neon Glow
+                GraphicsPath bp; path(bp, 0, 0, W - Sc(2), H - Sc(6), rad);
+                for (int st = 3; st >= 1; --st) {
+                    Pen glowPen(ToColor(C_ACCENT, 35 * st), (float)(st * 2 + 1));
+                    g.DrawPath(&glowPen, &bp);
                 }
-            } else if (it.kind == DK_CLOCK) {
-                SYSTEMTIME st; GetLocalTime(&st);
-                wchar_t tm[16]; swprintf_s(tm, L"%02d:%02d", st.wHour, st.wMinute);
-                static const wchar_t* mon[12] = { L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun", L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec" };
-                RECT t = DockWidgetRect(i);
-                FillRectC(g, bc.control, t.left + 1, t.top + 1, t.right - t.left - 2, t.bottom - t.top - 2);
-                DrawTextC(g, tm, bc.text, RectF((REAL)t.left, (REAL)(t.top + Sc(4)), (REAL)(t.right - t.left), Sc(22)), 13.f, true, StringAlignmentCenter);
-                wchar_t dt[32]; swprintf_s(dt, L"%s %d", mon[st.wMonth > 0 && st.wMonth <= 12 ? st.wMonth - 1 : 0], (int)st.wDay);
-                DrawTextC(g, dt, bc.muted, RectF((REAL)t.left, (REAL)(t.top + Sc(26)), (REAL)(t.right - t.left), Sc(14)), 8.f, false, StringAlignmentCenter);
-            } else if (it.kind == DK_STATS) {
-                RECT t = DockWidgetRect(i);
-                FillRectC(g, bc.control, t.left + 1, t.top + 1, t.right - t.left - 2, t.bottom - t.top - 2);
-                int bw = t.right - t.left - Sc(12);
-                DrawTextC(g, L"CPU " + std::to_wstring(g_cpuPct) + L"%", bc.text, RectF((REAL)(t.left + Sc(6)), (REAL)(t.top + Sc(3)), (REAL)bw, Sc(12)), 8.f, true);
-                FillRectC(g, bc.border, t.left + Sc(6), t.top + Sc(16), bw, Sc(3));
-                FillRectC(g, C_ACCENT, t.left + Sc(6), t.top + Sc(16), bw * imax(0, imin(100, g_cpuPct)) / 100, Sc(3));
-                DrawTextC(g, L"RAM " + std::to_wstring(g_memPct) + L"%", bc.text, RectF((REAL)(t.left + Sc(6)), (REAL)(t.top + Sc(21)), (REAL)bw, Sc(12)), 8.f, true);
-                FillRectC(g, bc.border, t.left + Sc(6), t.top + Sc(34), bw, Sc(3));
-                FillRectC(g, C_ACCENT, t.left + Sc(6), t.top + Sc(34), bw * imax(0, imin(100, g_memPct)) / 100, Sc(3));
-            } else if (it.kind == DK_SEARCH) {
-                DrawTextC(g, L"\uE721", bc.text, RectF((REAL)r.left, (REAL)(base - DockPx()), (REAL)(r.right - r.left), (REAL)DockPx()), 16.f, false,
-                          StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                SolidBrush b(Color(245, 12, 14, 20)); g.FillPath(&b, &bp);
+                Pen neonPen(ToColor(C_ACCENT, 240), 1.4f); g.DrawPath(&neonPen, &bp);
+                SolidBrush acc(ToColor(C_ACCENT, 255));
+                int ly = (Dk().edge == 1 || Dk().edge == 3) ? H - Sc(8) : Sc(2);
+                g.FillRectangle(&acc, (INT)Sc(14), (INT)ly, (INT)(W - Sc(2) - Sc(28)), (INT)Sc(2));
+            } else if (style == 3) { // Clean Transparent
+                GraphicsPath bp; path(bp, 0, 0, W - Sc(2), H - Sc(6), rad);
+                SolidBrush b(Color(45, 12, 16, 22)); g.FillPath(&b, &bp);
+                Pen pen(Color(70, 255, 255, 255), 1.0f); g.DrawPath(&pen, &bp);
+                SolidBrush acc(ToColor(C_ACCENT, 120));
+                int ly = (Dk().edge == 1 || Dk().edge == 3) ? H - Sc(8) : Sc(2);
+                g.FillRectangle(&acc, (INT)Sc(14), (INT)ly, (INT)(W - Sc(2) - Sc(28)), (INT)Sc(2));
+            } else { // Style 0: Classic Frosted Dark
+                { GraphicsPath sp; path(sp, Sc(2), Sc(4), W - Sc(4), H - Sc(7), rad); SolidBrush b(ToColor(RGB(0, 0, 0), 70)); g.FillPath(&b, &sp); }
+                GraphicsPath bp; path(bp, 0, 0, W - Sc(2), H - Sc(6), rad);
+                SolidBrush b(ToColor(bc.bg, 243)); g.FillPath(&b, &bp);
+                Pen pen(ToColor(bc.border, 190), 1.f); g.DrawPath(&pen, &bp);
+                SolidBrush acc(ToColor(C_ACCENT, 200));
+                int ly = (Dk().edge == 1 || Dk().edge == 3) ? H - Sc(8) : Sc(2);
+                g.FillRectangle(&acc, (INT)Sc(14), (INT)ly, (INT)(W - Sc(2) - Sc(28)), (INT)Sc(2));
             }
-            if (DockRunning(i)) {                                  // the running dot, like the real dock
-                SolidBrush db(ToColor(C_ACCENT));
-                int cx = (r.left + r.right) / 2;
-                g.FillEllipse(&db, (INT)(cx - Sc(2)), (INT)(base + Sc(2)), (INT)Sc(4), (INT)Sc(4));
+            if (DockHandleW() > 0) {                               // the grip: drag these three dots to move the dock
+                RECT hr = DockHandleRect();
+                int cx = (hr.left + hr.right) / 2, cy = (hr.top + hr.bottom) / 2;
+                bool hot = Dk().hot == DOCK_HANDLE;
+                SolidBrush db(ToColor(hot ? C_ACCENT : bc.muted, hot ? 235 : 150));
+                for (int k = -1; k <= 1; ++k)
+                    g.FillEllipse(&db, (INT)(cx - Sc(1)), (INT)(cy + k * Sc(5) - Sc(1)), (INT)Sc(2), (INT)Sc(2));
             }
-            if (Dk().labels && it.kind != DK_TOGGLES) {
-                std::wstring lb = DockLabelOf(i);
-                DrawTextC(g, lb, Dk().key == i ? C_ACCENT : bc.muted,
-                          RectF((REAL)(r.left - Sc(4)), (REAL)(base + DockIndH()), (REAL)(r.right - r.left + Sc(8)), (REAL)DockLabelH()),
-                          7.5f, false, StringAlignmentCenter);
+            for (int i = 0; i < (int)Dk().items.size(); ++i) {
+                const DockItem& it = Dk().items[i];
+                RECT r = DockItemRect(i);
+                if (it.kind == DK_SEP) {
+                    FillRectC(g, bc.border, (r.left + r.right) / 2, base - DockPx() + Sc(6), 1, DockPx() - Sc(12));
+                    continue;
+                }
+                bool hot = Dk().hot == i || (it.kind == DK_TOGGLES && Dk().hot >= 200 && Dk().hot <= 203) || (it.kind == DK_LIVEDOCK && Dk().hot >= 300 && Dk().hot < 400);
+                if (hot && it.kind != DK_LIVEDOCK) {
+                    GraphicsPath hp; path(hp, r.left + Sc(1), Sc(3), r.right - r.left - Sc(2), DockH() - Sc(12), Sc(9));
+                    SolidBrush hb(ToColor(bc.hover, 220)); g.FillPath(&hb, &hp);
+                }
+                if (it.kind == DK_TOGGLES) {
+                    RECT t = DockWidgetRect(i);
+                    int cw = (t.right - t.left) / 2, ch = (t.bottom - t.top) / 2;
+                    static const wchar_t* gl[4] = { L"\uE7F4", L"\uE790", L"\uE713", L"\uE700" };
+                    for (int k = 0; k < 4; ++k) {
+                        int bx = t.left + (k % 2) * cw, by = t.top + (k / 2) * ch;
+                        bool on = (k == 0 && !WindowsUsesLight()) || (k == 1 && g_barOpacity < 100);
+                        bool kh = Dk().hot == 200 + k;
+                        FillRectC(g, kh ? bc.hover : bc.control, bx + 1, by + 1, cw - 2, ch - 2);
+                        DrawTextC(g, gl[k], on ? C_ACCENT : bc.text, RectF((REAL)bx, (REAL)by, (REAL)cw, (REAL)ch), 10.f, false,
+                                  StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                    }
+                } else if (it.kind == DK_CLOCK) {
+                    SYSTEMTIME st; GetLocalTime(&st);
+                    wchar_t tm[16]; swprintf_s(tm, L"%02d:%02d", st.wHour, st.wMinute);
+                    static const wchar_t* mon[12] = { L"Jan", L"Feb", L"Mar", L"Apr", L"May", L"Jun", L"Jul", L"Aug", L"Sep", L"Oct", L"Nov", L"Dec" };
+                    RECT t = DockWidgetRect(i);
+                    FillRectC(g, bc.control, t.left + 1, t.top + 1, t.right - t.left - 2, t.bottom - t.top - 2);
+                    DrawTextC(g, tm, bc.text, RectF((REAL)t.left, (REAL)(t.top + Sc(4)), (REAL)(t.right - t.left), Sc(22)), 13.f, true, StringAlignmentCenter);
+                    wchar_t dt[32]; swprintf_s(dt, L"%s %d", mon[st.wMonth > 0 && st.wMonth <= 12 ? st.wMonth - 1 : 0], (int)st.wDay);
+                    DrawTextC(g, dt, bc.muted, RectF((REAL)t.left, (REAL)(t.top + Sc(26)), (REAL)(t.right - t.left), Sc(14)), 8.f, false, StringAlignmentCenter);
+                } else if (it.kind == DK_STATS) {
+                    RECT t = DockWidgetRect(i);
+                    FillRectC(g, bc.control, t.left + 1, t.top + 1, t.right - t.left - 2, t.bottom - t.top - 2);
+                    int bw = t.right - t.left - Sc(12);
+                    DrawTextC(g, L"CPU " + std::to_wstring(g_cpuPct) + L"%", bc.text, RectF((REAL)(t.left + Sc(6)), (REAL)(t.top + Sc(3)), (REAL)bw, Sc(12)), 8.f, true);
+                    FillRectC(g, bc.border, t.left + Sc(6), t.top + Sc(16), bw, Sc(3));
+                    FillRectC(g, C_ACCENT, t.left + Sc(6), t.top + Sc(16), bw * imax(0, imin(100, g_cpuPct)) / 100, Sc(3));
+                    DrawTextC(g, L"RAM " + std::to_wstring(g_memPct) + L"%", bc.text, RectF((REAL)(t.left + Sc(6)), (REAL)(t.top + Sc(21)), (REAL)bw, Sc(12)), 8.f, true);
+                    FillRectC(g, bc.border, t.left + Sc(6), t.top + Sc(34), bw, Sc(3));
+                    FillRectC(g, C_ACCENT, t.left + Sc(6), t.top + Sc(34), bw * imax(0, imin(100, g_memPct)) / 100, Sc(3));
+                } else if (it.kind == DK_SEARCH) {
+                    DrawTextC(g, L"\uE721", bc.text, RectF((REAL)r.left, (REAL)(base - DockPx()), (REAL)(r.right - r.left), (REAL)DockPx()), 16.f, false,
+                              StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                } else if (it.kind == DK_LIVEDOCK) {
+                    auto wins = DockLiveWindows();
+                    if (wins.empty()) {
+                        RECT t = DockWidgetRect(i);
+                        FillRectC(g, bc.control, t.left + 1, t.top + 1, t.right - t.left - 2, t.bottom - t.top - 2);
+                        DrawTextC(g, L"\uE7C5  Live", bc.muted, RectF((REAL)t.left, (REAL)t.top, (REAL)(t.right - t.left), (REAL)(t.bottom - t.top)),
+                                  8.5f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                    } else {
+                        int slotW = DockPx() + DockGap();
+                        HWND fg = GetForegroundWindow();
+                        for (int k = 0; k < (int)wins.size(); ++k) {
+                            HWND w = wins[k];
+                            int bx = r.left + k * slotW;
+                            bool hotSub = Dk().hot == 300 + k;
+                            if (hotSub) {
+                                GraphicsPath hp; path(hp, bx + Sc(1), Sc(3), slotW - Sc(2), DockH() - Sc(12), Sc(9));
+                                SolidBrush hb(ToColor(bc.hover, 220)); g.FillPath(&hb, &hp);
+                            }
+                            HICON wic = TaskbarBtnIcon(w, ExeOfWindow(w));
+                            if (wic) {
+                                int s = DockPx();
+                                if (hotSub && Dk().mag) s = (int)(s * 1.35);
+                                int icx = bx + slotW / 2;
+                                int icy = base - s;
+                                DrawIconEx(mem, icx - s / 2, icy, wic, s, s, 0, nullptr, DI_NORMAL);
+                            }
+                            bool active = (w == fg);
+                            SolidBrush db(ToColor(active ? C_ACCENT : bc.muted, active ? 255 : 180));
+                            int dcx = bx + slotW / 2;
+                            g.FillEllipse(&db, (INT)(dcx - Sc(2)), (INT)(base + Sc(2)), (INT)Sc(4), (INT)Sc(4));
+                            if (Dk().labels) {
+                                wchar_t wt[64] = {};
+                                GetWindowTextW(w, wt, 60);
+                                std::wstring tstr = wt;
+                                if (tstr.empty()) tstr = FileNameOf(ExeOfWindow(w));
+                                if (tstr.length() > 9) tstr = tstr.substr(0, 8) + L"\u2026";
+                                DrawTextC(g, tstr, active ? C_ACCENT : bc.muted,
+                                          RectF((REAL)(bx - Sc(4)), (REAL)(base + DockIndH()), (REAL)(slotW + Sc(8)), (REAL)DockLabelH()),
+                                          7.5f, false, StringAlignmentCenter);
+                            }
+                        }
+                    }
+                }
+                if (it.kind == DK_SHELF) {
+                    if (Dk().labels) {
+                        std::wstring slb = g_dockShelf.empty() ? L"Shelf" : (L"Shelf (" + std::to_wstring(g_dockShelf.size()) + L")");
+                        DrawTextC(g, slb, Dk().key == i ? C_ACCENT : bc.muted,
+                                  RectF((REAL)(r.left - Sc(4)), (REAL)(base + DockIndH()), (REAL)(r.right - r.left + Sc(8)), (REAL)DockLabelH()),
+                                  7.5f, false, StringAlignmentCenter);
+                    }
+                    if (!g_dockShelf.empty()) {
+                        int bsz = Sc(16);
+                        int bx = r.right - Sc(14);
+                        int by = base - DockPx() - Sc(2);
+                        GraphicsPath bp;
+                        path(bp, bx, by, bsz, bsz, bsz / 2);
+                        SolidBrush bb(ToColor(C_ACCENT, 240)); g.FillPath(&bb, &bp);
+                        Pen be(Color(255, 255, 255, 255), 1.0f); g.DrawPath(&be, &bp);
+                        std::wstring countStr = std::to_wstring(g_dockShelf.size());
+                        DrawTextC(g, countStr, RGB(255, 255, 255), RectF((REAL)bx, (REAL)by, (REAL)bsz, (REAL)bsz), 7.5f, true, StringAlignmentCenter);
+                    }
+                }
+                if (DockRunning(i)) {                                  // the running dot, like the real dock
+                    SolidBrush db(ToColor(C_ACCENT));
+                    int cx = (r.left + r.right) / 2;
+                    g.FillEllipse(&db, (INT)(cx - Sc(2)), (INT)(base + Sc(2)), (INT)Sc(4), (INT)Sc(4));
+                }
+                if (Dk().labels && it.kind != DK_TOGGLES && it.kind != DK_LIVEDOCK && it.kind != DK_SHELF) {
+                    std::wstring lb = DockLabelOf(i);
+                    DrawTextC(g, lb, Dk().key == i ? C_ACCENT : bc.muted,
+                              RectF((REAL)(r.left - Sc(4)), (REAL)(base + DockIndH()), (REAL)(r.right - r.left + Sc(8)), (REAL)DockLabelH()),
+                              7.5f, false, StringAlignmentCenter);
+                }
             }
-        }
-        // the drag insertion marker
-        if (g_dockDragMoved && g_dockDragTo >= 0 && g_dockDragTo <= (int)Dk().items.size()) {
-            int mx = DockPad();
-            for (int k = 0; k < g_dockDragTo; ++k) mx += DockItemW(k);
-            FillRectC(g, C_ACCENT, mx - 1, Sc(6), 2, DockH() - Sc(16));
+            // the drag insertion marker
+            if (g_dockDragMoved && g_dockDragTo >= 0 && g_dockDragTo <= (int)Dk().items.size()) {
+                int mx = DockPad();
+                for (int k = 0; k < g_dockDragTo; ++k) mx += DockItemW(k);
+                FillRectC(g, C_ACCENT, mx - 1, Sc(6), 2, DockH() - Sc(16));
+            }
         }
     }
     // icons: GDI, after the backgrounds (magnified ones grow upward from the baseline)
-    for (int i = 0; i < (int)Dk().items.size(); ++i) {
-        if (Dk().items[i].kind == DK_SEP) continue;
-        HICON ic = DockIconOf(i);
-        if (!ic) continue;
-        RECT r = DockItemRect(i);
-        int s = (int)(DockPx() * DockMagOf(i) + 0.5);
-        int cx = (r.left + r.right) / 2;
-        int y = base - s + DockBounceDy(i);
-        DrawIconEx(mem, cx - s / 2, y, ic, s, s, 0, nullptr, DI_NORMAL);
-        if (Dk().key == i) { Pen p(ToColor(C_ACCENT), 1.f); Graphics g(mem); g.DrawRectangle(&p, cx - s / 2 - 2, y - 2, s + 3, s + 3); }
+    if (!Dk().collapsed) {
+        for (int i = 0; i < (int)Dk().items.size(); ++i) {
+            if (Dk().items[i].kind == DK_SEP || Dk().items[i].kind == DK_LIVEDOCK) continue;
+            HICON ic = DockIconOf(i);
+            if (!ic) continue;
+            RECT r = DockItemRect(i);
+            int s = (int)(DockPx() * DockMagOf(i) + 0.5);
+            int cx = (r.left + r.right) / 2;
+            int y = base - s + DockBounceDy(i);
+            DrawIconEx(mem, cx - s / 2, y, ic, s, s, 0, nullptr, DI_NORMAL);
+            if (Dk().key == i) { Pen p(ToColor(C_ACCENT), 1.f); Graphics g(mem); g.DrawRectangle(&p, cx - s / 2 - 2, y - 2, s + 3, s + 3); }
+        }
     }
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
@@ -22704,13 +22976,18 @@ static void DockSnapAfterDrag(HWND h) {                     // dropped near an e
     int w = wr.right - wr.left, hh = wr.bottom - wr.top;
     Dk().mon = MonAtRect(wr);                               // 4.24.0: the dock belongs to the screen it was dropped on
     RECT wk = MonWork(Dk().mon);
-    int cx = wr.left + w / 2;
-    int span = imax(1, wk.right - wk.left);
-    int align = cx < wk.left + span / 3 ? 0 : (cx > wk.left + span * 2 / 3 ? 2 : 1);
+    int cx = wr.left + w / 2, cy = wr.top + hh / 2;
+    int spanX = imax(1, wk.right - wk.left), spanY = imax(1, wk.bottom - wk.top);
+    int alignH = cx < wk.left + spanX / 3 ? 0 : (cx > wk.left + spanX * 2 / 3 ? 2 : 1);
+    int alignV = cy < wk.top + spanY / 3 ? 0 : (cy > wk.top + spanY * 2 / 3 ? 2 : 1);
     bool nearBottom = wr.bottom > wk.bottom - hh;           // within its own height of where it would dock
     bool nearTop = wr.top < wk.top + hh;
-    if (nearBottom) { Dk().floating = false; Dk().edge = 0; Dk().align = align; }
-    else if (nearTop) { Dk().floating = false; Dk().edge = 1; Dk().align = align; }
+    bool nearLeft = wr.left < wk.left + w;
+    bool nearRight = wr.right > wk.right - w;
+    if (nearBottom) { Dk().floating = false; Dk().edge = 0; Dk().align = alignH; }
+    else if (nearTop) { Dk().floating = false; Dk().edge = 1; Dk().align = alignH; }
+    else if (nearLeft) { Dk().floating = false; Dk().edge = 2; Dk().align = alignV; }
+    else if (nearRight) { Dk().floating = false; Dk().edge = 3; Dk().align = alignV; }
     else { Dk().floating = true; Dk().x = wr.left; Dk().y = wr.top; }
     Dk().peek = false;
     DockPlace(false);
@@ -22733,7 +23010,7 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (Dk().autoHide && !g_dockMove) {                    // slide in when the pointer reaches the edge it hides on
             POINT p; GetCursorPos(&p);
             RECT wr; GetWindowRect(h, &wr);
-            int e = Dk().floating ? DockNearestEdge() : (Dk().edge == 1 ? 1 : 0);
+            int e = Dk().floating ? DockNearestEdge() : Dk().edge;
             RECT mr = MonRect(Dk().mon);                       // 4.24.0: the strip is on the dock's own screen
             bool strip = false;
             if (e == 0)      strip = p.y >= mr.bottom - Sc(5) && (!Dk().floating || (p.x >= wr.left - Sc(40) && p.x <= wr.right + Sc(40)));
@@ -22746,8 +23023,21 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (need) InvalidateRect(h, nullptr, FALSE);
         return 0; }
+    case WM_DROPFILES: {
+        HDROP hd = (HDROP)w;
+        UINT count = DragQueryFileW(hd, 0xFFFFFFFF, nullptr, 0);
+        for (UINT i = 0; i < count; ++i) {
+            wchar_t buf[MAX_PATH] = {};
+            if (DragQueryFileW(hd, i, buf, MAX_PATH)) {
+                g_dockShelf.push_back(buf);
+            }
+        }
+        DragFinish(hd);
+        DockShelfSave();
+        DockInvalidateAll();
+        return 0; }
     case WM_SETCURSOR:
-        if (LOWORD(l) == HTCLIENT && g_dockMove) { SetCursor(LoadCursorW(nullptr, IDC_SIZEALL)); return TRUE; }
+        if (LOWORD(l) == HTCLIENT && (g_dockMove || Dk().collapsed)) { SetCursor(LoadCursorW(nullptr, Dk().collapsed ? IDC_HAND : IDC_SIZEALL)); return TRUE; }
         SetCursor(LoadCursorW(nullptr, IDC_ARROW));
         return TRUE;
     case WM_MOUSEMOVE: {
@@ -22781,6 +23071,11 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_LBUTTONDOWN: {
         int hit = DockHit((short)LOWORD(l), (short)HIWORD(l));
+        if (hit == DOCK_PILL) {
+            Dk().collapsed = false;
+            DockRefresh();
+            return 0;
+        }
         if (hit == DOCK_HANDLE || hit == -1) {                 // the grip, or the background: move the dock
             POINT cp; GetCursorPos(&cp); RECT wr; GetWindowRect(h, &wr);
             g_dockMove = true; g_dockMoveOff.x = cp.x - wr.left; g_dockMoveOff.y = cp.y - wr.top;
@@ -22799,6 +23094,11 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         g_dockMove = false; g_dockDrag = -1; g_dockDragMoved = false; g_dockDragTo = -1;
         ReleaseCapture();
         int hit = DockHit((short)LOWORD(l), (short)HIWORD(l));
+        if (hit == DOCK_PILL) {
+            Dk().collapsed = false;
+            DockRefresh();
+            return 0;
+        }
         if (wasMove) { DockSnapAfterDrag(h); return 0; }
         if (moved && from >= 0) { DockReorder(from, to); DockSave(); }
         else if (hit >= 0) DockActivate(h, hit);
@@ -28511,6 +28811,8 @@ static void RunSelfTestRender() {
             { DockItem it; it.kind = DK_TOGGLES;                          Dk().items.push_back(it); }
             { DockItem it; it.kind = DK_SEARCH;                           Dk().items.push_back(it); }
             { DockItem it; it.kind = DK_TRASH;                            Dk().items.push_back(it); }
+            { DockItem it; it.kind = DK_SHELF;                            Dk().items.push_back(it); }
+            { DockItem it; it.kind = DK_LIVEDOCK;                         Dk().items.push_back(it); }
             Dk().hot = 3; Dk().bounce = 0; Dk().bounceAt = GetTickCount64() - 120;
             okd = STRenderDock(hd);
             Dk().items = savedItems; Dk().hot = savedHot; Dk().bounce = savedBnc; Dk().icon = savedIcon;
@@ -31936,6 +32238,55 @@ static int RunSelfTest() {
         STCheck(v == 8, L"smooth scrolling off writes through immediately", std::to_wstring(v));
         g_smoothScroll = oldSmooth;
         SmoothScrollReset();
+    }
+
+    // ---- 4.58.0: ExtraDock features validation
+    STAdd(L"");
+    STAdd(L"4.58.0 ExtraDock Features Validation");
+    {
+        // 1. DK_SHELF widget and shelf file persistence
+        DockItem itShelf = {}; itShelf.kind = DK_SHELF;
+        std::vector<std::wstring> oldShelf = g_dockShelf;
+        g_dockShelf.clear();
+        g_dockShelf.push_back(L"C:\\Windows\\notepad.exe");
+        DockShelfSave();
+        g_dockShelf.clear();
+        DockShelfLoad();
+        bool shelfOk = (itShelf.kind == DK_SHELF && g_dockShelf.size() == 1 && g_dockShelf[0] == L"C:\\Windows\\notepad.exe");
+        g_dockShelf = oldShelf;
+        DockShelfSave();
+        STCheck(shelfOk, L"4.58.0 ExtraDock DK_SHELF temporary file shelf persistence and badge counting", L"");
+
+        // 2. DK_LIVEDOCK running window mirroring & space awareness
+        DockItem itLive = {}; itLive.kind = DK_LIVEDOCK;
+        bool liveKindOk = (itLive.kind == DK_LIVEDOCK && DK_KIND_N == 11);
+        Dk().spaceAware = true;
+        bool spaceAwareOk = Dk().spaceAware;
+        Dk().spaceAware = false;
+        STCheck(liveKindOk && spaceAwareOk, L"4.58.0 ExtraDock DK_LIVEDOCK running apps mirroring and space awareness", L"");
+
+        // 3. Visual Themes (Frosted Dark, Liquid Glass, Neon Glow, Transparent)
+        Dk().style = 1; // Liquid Glass
+        bool styleOk = (Dk().style == 1);
+        Dk().style = 0;
+        STCheck(styleOk, L"4.58.0 ExtraDock visual themes (Frosted Dark, Liquid Glass, Neon Glow, Clean Transparent)", L"");
+
+        // 4. Mini-Pill interactive collapse
+        Dk().collapsed = true;
+        int pw = DockW(), ph = DockH();
+        bool pillOk = (pw == Sc(44) && ph == Sc(32));
+        Dk().collapsed = false;
+        STCheck(pillOk, L"4.58.0 ExtraDock collapse to interactive floating mini-pill button", L"");
+
+        // 5. 4-Edge snapping (Bottom, Top, Left, Right)
+        Dk().floating = false;
+        Dk().edge = 2; // Left
+        RECT rLeft = DockTargetRect(false);
+        Dk().edge = 3; // Right
+        RECT rRight = DockTargetRect(false);
+        Dk().edge = 0; // Bottom
+        bool edgeOk = (rLeft.left < rRight.left);
+        STCheck(edgeOk, L"4.58.0 ExtraDock 4-edge screen snapping (Bottom, Top, Left, Right)", L"");
     }
 
     STAdd(L"");

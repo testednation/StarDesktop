@@ -27,13 +27,13 @@ Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To 
 
 ## 2. Installing
 
-### StarDesktop 4.57.0 release files
+### StarDesktop 4.58.0 release files
 
 | Filename | How to use it |
 | --- | --- |
-| `StarDesktop-Setup-4.57.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
-| `StarDesktop-Portable-4.57.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
-| `StarDesktop-WinPE-4.57.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
+| `StarDesktop-Setup-4.58.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
+| `StarDesktop-Portable-4.58.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
+| `StarDesktop-WinPE-4.58.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
 
 Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
 
