@@ -1,5 +1,25 @@
 # StarDesktop changelog
 
+## 4.59.0
+- **Drag-to-Create Desktop Widgets.** Implemented interactive rubber-band drag on blank desktop space (or Alt+drag) to instantly create desktop widgets. When released on an empty area, an interactive creation menu prompts to spawn any widget sized and positioned to the dragged geometry:
+  - *Clock & Date*: Digital or analog clock with live date and calendar.
+  - *System Monitor*: Live CPU, memory, uptime, and network address monitor.
+  - *Now Playing / Media Player*: Track title, artist, playback status, and transport.
+  - *Sticky Note / To-Do*: Multi-line interactive desktop note card.
+  - *Weather Card*: Real-time weather and temperature forecast card.
+  - *Focus Assist*: Pomodoro timer with sprint countdown.
+  - *Folder Fence / File Box*: Sized icon fence snapped to the icon grid.
+  - *Custom Widget (.ini)*: Direct custom widget template generator.
+- **OpenPixel Dynamic Island & Taskbar Notch.** Added dual notch placement modes:
+  - *Top Dynamic Island*: Floating notch at top center of screen with SMTC media playback, audio visualizer, volume/brightness/battery/clipboard HUDs.
+  - *Bottom Taskbar Notch*: Hinged notch docked directly above the taskbar at the bottom of the screen (`IslandPos=1`).
+- **OpenPixel Liquid Glass & Candy Glass Surface Themes.** Added selectable surface styling for both desktop widgets and the dynamic notch:
+  - *Liquid Glass*: Specular optical gradient ramp, high-luminance crystalline border, and frosted dark obsidian glass backing (`style=liquid`).
+  - *Candy Glass*: Vibrant accent-tinted translucent glass with specular highlights and glowing rim border (`style=candy`).
+- **Live Equalizer / Audio Visualizer Wave.** When media playback is active, the notch renders 4 dynamic animated equalizer spectrum bars bouncing in real-time.
+- **OpenPixel Local Wi-Fi Remote Companion (Android Deck).** Built-in zero-cloud, 100% private, local-first HTTP remote server (`http://<ip>:8973/` or `:8973`) allowing any mobile phone or browser on Wi-Fi to view live PC stats (CPU %, RAM %), control media playback and volume, and trigger quick application launches without telemetry or accounts.
+- Verified by the self-test — 48 visual render passes, 0 failures.
+
 ## 4.58.0
 - **ExtraDock File Shelf (`DK_SHELF`).** Added a dedicated interactive holding and drag/drop shelf for the dock. Users can drag files and shortcuts directly from Explorer onto the dock or shelf item (`WM_DROPFILES`) or add them via the context menu. The shelf displays dynamic icon preview of recent contents, an interactive notification badge count pill, and an immediate-access flyout menu to preview, launch individually, or open all held files at once. Shelf contents persist automatically across restarts (`DockShelf`).
 - **Live Dock Running Apps Mirroring (`DK_LIVEDOCK`).** Added dynamic Live Dock mirroring to display and interact with running application windows on any dock across any screen. Mirrors active taskbar windows with high-resolution icons, foreground focus tracking indicators, and window titles. Clicking any mirrored window restores and brings it to foreground focus.

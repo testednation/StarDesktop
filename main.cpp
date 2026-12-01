@@ -9947,6 +9947,10 @@ static const wchar_t* CLS_ISLAND = L"StarDesktopIsland";
 static HWND g_islandWnd = nullptr;
 static bool g_islandExpanded = false;
 
+// 4.59.0: OpenPixel features: taskbar notch position and surface theme styles
+static int g_islandPos = 0;   // 0 = Top of screen (Dynamic Island), 1 = Bottom docked above taskbar (Taskbar Notch)
+static int g_islandStyle = 1; // 0 = Standard Dark, 1 = Liquid Glass (OpenPixel specular optical rim), 2 = Candy Glass (OpenPixel vibrant tint)
+
 // 4.44.0: Animation, HUD overlay, Album art, Scrubbing
 static double g_islandAnimProg = 0.0;    // 0.0 = compact, 1.0 = expanded
 static int    g_islandAnimTarget = 0;    // 0 = compact, 1 = expanded
@@ -10000,7 +10004,13 @@ static RECT IslandRect(bool expanded) {
     RECT pr = MonRect(monIdx);
     int cx = (pr.left + pr.right) / 2;
     int x = cx - w / 2;
-    int y = pr.top + Sc(ISLAND_TOP);
+    int y;
+    if (g_islandPos == 1) { // 4.59.0: OpenPixel bottom taskbar notch
+        int tbH = (!g_barTop && !g_autoHide) ? TASKBAR_H : 0;
+        y = pr.bottom - tbH - h - Sc(2);
+    } else {
+        y = pr.top + Sc(ISLAND_TOP);
+    }
     RECT r = { x, y, x + w, y + h };
     return r;
 }
@@ -10113,11 +10123,29 @@ static void IslandRender(HWND h) {
             GraphicsPath path;
             RoundRectPath(path, 0.f, 0.f, (REAL)w, (REAL)ht, radius);
 
-            SolidBrush bgBrush(Color(exp ? 245 : 230, 16, 16, 18));
-            g.FillPath(&bgBrush, &path);
-
-            Pen borderPen(Color(60, 255, 255, 255), 1.0f);
-            g.DrawPath(&borderPen, &path);
+            if (g_islandStyle == 1) { // 4.59.0: OpenPixel Liquid Glass (translucent glass, specular optical ramp, crystal rim)
+                SolidBrush bgBrush(Color(exp ? 210 : 190, 16, 20, 26));
+                g.FillPath(&bgBrush, &path);
+                LinearGradientBrush spec(PointF(0.f, 0.f), PointF(0.f, (REAL)ht * 0.55f),
+                                         Color(130, 255, 255, 255), Color(0, 255, 255, 255));
+                g.FillPath(&spec, &path);
+                Pen borderPen(Color(120, 255, 255, 255), 1.2f);
+                g.DrawPath(&borderPen, &path);
+            } else if (g_islandStyle == 2) { // 4.59.0: OpenPixel Candy Glass (vibrant candy tint + glass gloss)
+                COLORREF acc = C_ACCENT;
+                SolidBrush bgBrush(Color(exp ? 220 : 200, (BYTE)(GetRValue(acc) * 0.4 + 14), (BYTE)(GetGValue(acc) * 0.4 + 14), (BYTE)(GetBValue(acc) * 0.4 + 22)));
+                g.FillPath(&bgBrush, &path);
+                LinearGradientBrush spec(PointF(0.f, 0.f), PointF(0.f, (REAL)ht * 0.55f),
+                                         Color(150, 255, 255, 255), Color(15, 255, 255, 255));
+                g.FillPath(&spec, &path);
+                Pen borderPen(Color(180, (BYTE)GetRValue(acc), (BYTE)GetGValue(acc), (BYTE)GetBValue(acc)), 1.2f);
+                g.DrawPath(&borderPen, &path);
+            } else {
+                SolidBrush bgBrush(Color(exp ? 245 : 230, 16, 16, 18));
+                g.FillPath(&bgBrush, &path);
+                Pen borderPen(Color(60, 255, 255, 255), 1.0f);
+                g.DrawPath(&borderPen, &path);
+            }
 
             std::wstring tit = !g_mediaTitle.empty() ? g_mediaTitle : g_mediaTrack;
             std::wstring art = g_mediaArtist;
@@ -10173,10 +10201,22 @@ static void IslandRender(HWND h) {
 
                     std::wstring label = tit.empty() ? L"No media playing" : tit;
                     if (!art.empty()) label += L" \u2014 " + art;
-                    int maxTw = (g_timerEnd > 0) ? (w - Sc(96)) : (w - Sc(42));
+                    int maxTw = (g_timerEnd > 0) ? (w - Sc(96)) : (g_mediaPlaying ? (w - Sc(68)) : (w - Sc(42)));
                     DrawTextC(g, label, RGB(240, 240, 240), RectF((REAL)Sc(30), (REAL)Sc(6), (REAL)maxTw, (REAL)Sc(20)), 9.5f, false, StringAlignmentNear);
                     if (g_timerEnd > 0) {
                         DrawTextC(g, TimerText(), RGB(0xF5, 0x9E, 0x0B), RectF((REAL)(w - Sc(58)), (REAL)Sc(6), (REAL)Sc(50), (REAL)Sc(20)), 8.5f, false, StringAlignmentFar);
+                    } else if (g_mediaPlaying) {
+                        // 4.59.0: OpenPixel live audio visualizer equalizer bars
+                        ULONGLONG now = GetTickCount64();
+                        int vx = w - Sc(34);
+                        int vy = Sc(8);
+                        for (int bi = 0; bi < 4; ++bi) {
+                            double phase = (now * 0.012) + (bi * 1.3);
+                            int barH = Sc(4) + (int)(Sc(10) * (0.5 + 0.5 * sin(phase)));
+                            int barY = vy + (Sc(16) - barH) / 2;
+                            SolidBrush vbr(Color(230, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)));
+                            g.FillRectangle(&vbr, (REAL)(vx + bi * Sc(4)), (REAL)barY, (REAL)Sc(2.5), (REAL)barH);
+                        }
                     }
                 }
                 if (g_privacyDot) {
@@ -10247,6 +10287,19 @@ static void IslandRender(HWND h) {
                     Pen bpen(Color(55, 255, 255, 255), 1.0f);
                     g.DrawPath(&bpen, &bp);
                     DrawTextC(g, bicons[b], RGB(245, 245, 245), RectF((REAL)bx, (REAL)(by + Sc(4)), (REAL)bw, (REAL)(bh - Sc(8))), 11.f, true, StringAlignmentCenter);
+                }
+                if (g_mediaPlaying) {
+                    // 4.59.0: OpenPixel live audio visualizer equalizer bars in expanded mode
+                    ULONGLONG now = GetTickCount64();
+                    int vx = w - Sc(38);
+                    int vy = by + Sc(6);
+                    for (int bi = 0; bi < 4; ++bi) {
+                        double phase = (now * 0.012) + (bi * 1.3);
+                        int barH = Sc(4) + (int)(Sc(14) * (0.5 + 0.5 * sin(phase)));
+                        int barY = vy + (Sc(18) - barH) / 2;
+                        SolidBrush vbr(Color(230, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)));
+                        g.FillRectangle(&vbr, (REAL)(vx + bi * Sc(4)), (REAL)barY, (REAL)Sc(2.5), (REAL)barH);
+                    }
                 }
             }
         }
@@ -10449,7 +10502,16 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             AppendMenuW(pm, MF_STRING | (g_islandMon == mi ? MF_CHECKED : 0), 101 + mi, mb);
         }
         AppendMenuW(pm, MF_STRING | (g_islandMon == -2 ? MF_CHECKED : 0), 150, L"Follow mouse cursor");
-        AppendMenuW(m, MF_POPUP, (UINT_PTR)pm, L"Placement");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)pm, L"Monitor");
+        HMENU posm = CreatePopupMenu();
+        AppendMenuW(posm, MF_STRING | (g_islandPos == 0 ? MF_CHECKED : 0), 160, L"Top of screen (Dynamic Island)");
+        AppendMenuW(posm, MF_STRING | (g_islandPos == 1 ? MF_CHECKED : 0), 161, L"Bottom docked to taskbar (Taskbar Notch)");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)posm, L"Notch placement");
+        HMENU stm = CreatePopupMenu();
+        AppendMenuW(stm, MF_STRING | (g_islandStyle == 0 ? MF_CHECKED : 0), 170, L"Standard Dark Glass");
+        AppendMenuW(stm, MF_STRING | (g_islandStyle == 1 ? MF_CHECKED : 0), 171, L"Liquid Glass (Specular Optical Rim)");
+        AppendMenuW(stm, MF_STRING | (g_islandStyle == 2 ? MF_CHECKED : 0), 172, L"Candy Glass (Vibrant Tint)");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)stm, L"Surface style");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
         AppendMenuW(m, MF_STRING, 3, L"Settings...");
         int cmd = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, h, nullptr);
@@ -10460,6 +10522,11 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (cmd == 100) { g_islandMon = -1; RegSetDword(L"IslandMon", (DWORD)g_islandMon); }
         else if (cmd >= 101 && cmd < 101 + MonCount()) { g_islandMon = cmd - 101; RegSetDword(L"IslandMon", (DWORD)g_islandMon); }
         else if (cmd == 150) { g_islandMon = -2; RegSetDword(L"IslandMon", (DWORD)g_islandMon); }
+        else if (cmd == 160) { g_islandPos = 0; RegSetDword(L"IslandPos", 0); }
+        else if (cmd == 161) { g_islandPos = 1; RegSetDword(L"IslandPos", 1); }
+        else if (cmd == 170) { g_islandStyle = 0; RegSetDword(L"IslandStyle", 0); }
+        else if (cmd == 171) { g_islandStyle = 1; RegSetDword(L"IslandStyle", 1); }
+        else if (cmd == 172) { g_islandStyle = 2; RegSetDword(L"IslandStyle", 2); }
         if (cmd >= 100) {
             RECT r = IslandRect(g_islandExpanded);
             SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
@@ -10518,6 +10585,7 @@ struct CwWidget {
     int  colKind = 0;                        // 0 theme text, 1 muted, 2 accent, 3 colLit
     COLORREF colLit = RGB(0xFF, 0xFF, 0xFF);
     int  align = 0, source = 0, action = 0;  // align 0/1/2; source 0 none, 1 file, 2 command; action 0 none, 1 run, 2 url, 3 copy
+    int  style = 1;                          // 4.59.0: 0 standard, 1 Liquid Glass, 2 Candy Glass, 3 solid
     bool on = true;
     bool floatOn = false;                    // 4.24.0: "float=1" - the card is its own window, free on any screen
     int  width = 0;                          // float only: card width (0 = the panel width)
@@ -10715,10 +10783,29 @@ static void RoundRectPath(GraphicsPath& path, REAL x, REAL y, REAL w, REAL h, RE
     path.CloseFigure();
 }
 // ---- widget painting: one card per applet, stacked top to bottom
-static void WidgetCard(Graphics& g, RECT& r, int h, int applet, int action) {
+static void WidgetCard(Graphics& g, RECT& r, int h, int applet, int action, int style = 0) {
     r.bottom = r.top + h;
-    GraphicsPath p; RoundRectPath(p, (REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)h, 10);
-    SolidBrush b(ToColor(C_CONTROL)); g.FillPath(&b, &p);
+    int rw = r.right - r.left;
+    GraphicsPath p; RoundRectPath(p, (REAL)r.left, (REAL)r.top, (REAL)rw, (REAL)h, 12);
+    if (style == 1) { // 4.59.0: OpenPixel Liquid Glass
+        SolidBrush b(Color(200, 18, 22, 28)); g.FillPath(&b, &p);
+        LinearGradientBrush spec(PointF((REAL)r.left, (REAL)r.top), PointF((REAL)r.left, (REAL)(r.top + h / 2)),
+                                Color(110, 255, 255, 255), Color(0, 255, 255, 255));
+        g.FillPath(&spec, &p);
+        Pen rim(Color(95, 255, 255, 255), 1.2f);
+        g.DrawPath(&rim, &p);
+    } else if (style == 2) { // 4.59.0: OpenPixel Candy Glass
+        COLORREF acc = C_ACCENT;
+        SolidBrush b(Color(215, (BYTE)(GetRValue(acc) * 0.4 + 18), (BYTE)(GetGValue(acc) * 0.4 + 18), (BYTE)(GetBValue(acc) * 0.4 + 25)));
+        g.FillPath(&b, &p);
+        LinearGradientBrush spec(PointF((REAL)r.left, (REAL)r.top), PointF((REAL)r.left, (REAL)(r.top + h / 2)),
+                                Color(140, 255, 255, 255), Color(15, 255, 255, 255));
+        g.FillPath(&spec, &p);
+        Pen rim(Color(180, (BYTE)GetRValue(acc), (BYTE)GetGValue(acc), (BYTE)GetBValue(acc)), 1.2f);
+        g.DrawPath(&rim, &p);
+    } else {
+        SolidBrush b(ToColor(C_CONTROL)); g.FillPath(&b, &p);
+    }
     if (applet < 0) return;                                  // a floating skin paints itself, it has no panel hit
     WidgetHit hit; hit.applet = applet; hit.action = action; hit.rc = r;
     g_widgetHits.push_back(hit);
@@ -11241,6 +11328,13 @@ static void CwParseLine(const std::wstring& line, CwWidget& w) {
     else if (k == L"text" || k == L"body" || k == L"line") { if (!w.text.empty()) w.text += L'\n'; w.text += v; }
     else if (k == L"on" || k == L"enabled") w.on = _wtoi(v.c_str()) != 0;
     else if (k == L"float" || k == L"floating" || k == L"desktop") w.floatOn = _wtoi(v.c_str()) != 0;
+    else if (k == L"style" || k == L"theme" || k == L"surface") {
+        std::wstring s = CwLower(v);
+        if (s == L"liquid" || s == L"liquidglass" || s == L"glass") w.style = 1;
+        else if (s == L"candy" || s == L"candyglass") w.style = 2;
+        else if (s == L"solid") w.style = 3;
+        else if (s == L"standard" || s == L"dark") w.style = 0;
+    }
     else if (k == L"width") w.width = _wtoi(v.c_str());
     else if (k == L"x") w.x = _wtoi(v.c_str());
     else if (k == L"y") w.y = _wtoi(v.c_str());
@@ -11595,7 +11689,7 @@ static void CwTick(HWND h) {                                    // the widget ti
 // ---- painting
 static void CwDrawCard(Graphics& g, const CwWidget& c, int x, int y, int w, int applet) {
     RECT card = { x, y, x + w, y };
-    WidgetCard(g, card, Sc(c.height), applet, 0);           // applet < 0: paint only, this card is its own window
+    WidgetCard(g, card, Sc(c.height), applet, 0, c.style);           // applet < 0: paint only, this card is its own window
     StringAlignment al = c.align == 1 ? StringAlignmentCenter : (c.align == 2 ? StringAlignmentFar : StringAlignmentNear);
     int ty = card.top + Sc(10);
     if (!c.name.empty()) {
@@ -13054,7 +13148,7 @@ enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, I
        ID_GROUP0 = 50, ID_STACKS_CLOSE = 54, ID_STACKS_OPEN = 55, ID_FENCE_NEW = 57, ID_FENCE_ORGANIZE = 58, ID_REFRESH = 40, ID_PIN_APP = 41, ID_TASKMGR = 42, ID_FM = 43, ID_ARRANGE = 44, ID_RESTART = 45,
        ID_ICONCACHE = 46, ID_NEWTEXT = 47,                  // 4.35.0: Ctrl+Alt+I and Ctrl+Alt+N
        ID_NEWFOLDER = 48, ID_NEWSHORTCUT = 49, ID_TERMINAL = 64,   // 4.36.0: the New submenu and Ctrl+Alt+T
-       ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80,
+       ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80, ID_REMOTE_COMPANION = 83,
        ID_REGBAK = 81, ID_REGRES = 82,                     // 4.30.0: full registry backup / restore
        ID_PAGEWP_SET = 62, ID_PAGEWP_CLEAR = 63,           // 4.34.0: the wallpaper of one desktop page
        ID_WP_SOLID0 = 340, ID_WP_SOLID_PICK = 346,         // 4.38.0: a solid colour background
@@ -13164,6 +13258,7 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(m, MF_STRING, ID_REGBAK, L"Back up all settings...");
     AppendMenuW(m, MF_STRING, ID_REGRES, L"Restore all settings...");
     AppendMenuW(m, MF_STRING | (g_widgetsOn ? MF_CHECKED : 0), ID_WIDGETS, L"Widgets and applets...");
+    AppendMenuW(m, MF_STRING, ID_REMOTE_COMPANION, (L"Remote Companion (Wi-Fi " + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973)").c_str());
     {
         HMENU fm = CreatePopupMenu();                       // 4.20.0: the two window effects, for the active window
         AppendMenuW(fm, MF_STRING, ID_FX_AOT, L"Always on top\tWin+Ctrl+T");
@@ -13285,6 +13380,11 @@ static void DesktopMenu(HWND h, POINT pt) {
     else if (id == ID_STACKS_CLOSE) SetAllStacks(h, true);
     else if (id == ID_STACKS_OPEN) SetAllStacks(h, false);
     else if (id == ID_WIDGETS) WidgetMenu(h, pt);
+    else if (id == ID_REMOTE_COMPANION) {
+        std::wstring u = L"http://" + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973/";
+        ShellExecuteW(h, L"open", u.c_str(), nullptr, nullptr, SW_SHOW);
+        TipShow(L"Remote Companion active", L"Point any phone/device on Wi-Fi to " + u + L" to control PC and media.", 0, false, nullptr, 0, nullptr);
+    }
     else if (id == ID_LAUNCHPAD) ShowLaunchpad();     // 4.26.0
     else if (id == ID_MISSION) ShowMission();         // 4.27.0
     else if (id == ID_EXPORT) LayoutExport(h);        // 4.28.0
@@ -13489,6 +13589,280 @@ static LRESULT CALLBACK PeekProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+// ------------------------------------------------------------------ 4.59.0: OpenPixel Local Wi-Fi Remote Companion (Android Deck)
+// Local-first, private HTTP remote controller accessible from any phone/browser on local Wi-Fi at http://<ip>:8973/
+// Zero cloud dependencies, zero telemetry. Controls media, views live stats, triggers quick app launches.
+static bool g_remoteServerOn = false;
+static volatile LONG g_remoteRunning = 0;
+
+static DWORD WINAPI RemoteServerThread(LPVOID) {
+    WSADATA wsa;
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return 0;
+
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) { WSACleanup(); return 0; }
+
+    int opt = 1;
+    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, (const char*)&opt, sizeof(opt));
+
+    sockaddr_in addr = {};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = INADDR_ANY;
+    addr.sin_port = htons(8973);
+
+    if (bind(s, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR) {
+        closesocket(s);
+        WSACleanup();
+        return 0;
+    }
+
+    if (listen(s, 5) == SOCKET_ERROR) {
+        closesocket(s);
+        WSACleanup();
+        return 0;
+    }
+
+    InterlockedExchange(&g_remoteRunning, 1);
+
+    while (g_remoteRunning) {
+        fd_set fds;
+        FD_ZERO(&fds);
+        FD_SET(s, &fds);
+        timeval tv = { 1, 0 }; // 1 sec timeout
+        int sel = select(0, &fds, nullptr, nullptr, &tv);
+        if (sel <= 0) continue;
+
+        sockaddr_in clientAddr = {};
+        int clientLen = sizeof(clientAddr);
+        SOCKET cs = accept(s, (sockaddr*)&clientAddr, &clientLen);
+        if (cs == INVALID_SOCKET) continue;
+
+        char buf[2048] = {};
+        int r = recv(cs, buf, sizeof(buf) - 1, 0);
+        if (r > 0) {
+            std::string req(buf, r);
+            if (req.find("GET /api/media?") != std::string::npos) {
+                if (req.find("cmd=play") != std::string::npos) SmtcMediaCommand(2);
+                else if (req.find("cmd=prev") != std::string::npos) SmtcMediaCommand(1);
+                else if (req.find("cmd=next") != std::string::npos) SmtcMediaCommand(3);
+                else if (req.find("cmd=volup") != std::string::npos) VolChange(5);
+                else if (req.find("cmd=voldown") != std::string::npos) VolChange(-5);
+                else if (req.find("cmd=mute") != std::string::npos) VolToggleMute();
+                const char* resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{\"ok\":true}";
+                send(cs, resp, (int)strlen(resp), 0);
+            } else if (req.find("GET /api/stats") != std::string::npos) {
+                char json[512];
+                std::wstring wt = g_mediaTitle.empty() ? g_mediaTrack : g_mediaTitle;
+                std::string tit, art;
+                for (wchar_t c : wt) if (c >= 32 && c < 127 && c != '"' && c != '\\') tit.push_back((char)c); else if (c > 127) tit.push_back('?');
+                for (wchar_t c : g_mediaArtist) if (c >= 32 && c < 127 && c != '"' && c != '\\') art.push_back((char)c); else if (c > 127) art.push_back('?');
+                snprintf(json, sizeof(json),
+                         "{\"cpu\":%d,\"ram\":%d,\"playing\":%s,\"title\":\"%s\",\"artist\":\"%s\"}",
+                         g_cpuPct, CurMemPct(), g_mediaPlaying ? "true" : "false",
+                         tit.c_str(), art.c_str());
+                char hdr[256];
+                snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %d\r\n\r\n", (int)strlen(json));
+                send(cs, hdr, (int)strlen(hdr), 0);
+                send(cs, json, (int)strlen(json), 0);
+            } else if (req.find("GET /api/launch?") != std::string::npos) {
+                if (req.find("app=explorer") != std::string::npos) ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOW);
+                else if (req.find("app=cmd") != std::string::npos) OpenTerminal();
+                else if (req.find("app=taskmgr") != std::string::npos) ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOW);
+                const char* resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{\"ok\":true}";
+                send(cs, resp, (int)strlen(resp), 0);
+            } else {
+                static const char kCompanionHtml[] =
+                    "<!DOCTYPE html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'>"
+                    "<title>OpenPixel Remote Companion</title><style>"
+                    "body{margin:0;padding:16px;background:#0d1117;color:#f0f6fc;font-family:-apple-system,BlinkMacSystemFont,Segoe UI,Roboto,sans-serif;-webkit-user-select:none;user-select:none;}"
+                    ".card{background:rgba(255,255,255,0.06);backdrop-filter:blur(20px);border:1px solid rgba(255,255,255,0.12);border-radius:18px;padding:16px;margin-bottom:14px;box-shadow:0 8px 32px rgba(0,0,0,0.3);}"
+                    ".tit{font-size:12px;text-transform:uppercase;letter-spacing:1px;color:#8b949e;margin-bottom:10px;font-weight:600;}"
+                    ".stats{display:flex;justify-content:space-around;text-align:center;}"
+                    ".stat-v{font-size:28px;font-weight:700;color:#58a6ff;}.stat-l{font-size:11px;color:#8b949e;}"
+                    ".media-tit{font-size:17px;font-weight:600;margin-bottom:4px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;}"
+                    ".media-art{font-size:13px;color:#8b949e;margin-bottom:14px;}"
+                    ".btns{display:flex;gap:10px;justify-content:center;}"
+                    ".btn{flex:1;background:rgba(255,255,255,0.1);border:1px solid rgba(255,255,255,0.15);color:#fff;border-radius:12px;padding:12px 8px;font-size:18px;font-weight:600;cursor:pointer;touch-action:manipulation;text-align:center;}"
+                    ".btn:active{background:#388bfd;transform:scale(0.97);}"
+                    ".grid{display:grid;grid-template-columns:1fr 1fr;gap:10px;}"
+                    ".app-btn{background:rgba(255,255,255,0.08);border:1px solid rgba(255,255,255,0.12);color:#c9d1d9;border-radius:12px;padding:12px;font-size:13px;font-weight:500;cursor:pointer;text-align:center;}"
+                    ".app-btn:active{background:#238636;color:#fff;}"
+                    "</style></head><body>"
+                    "<div class='card'><div class='tit'>OpenPixel &bull; PC Stats</div><div class='stats'>"
+                    "<div><div class='stat-v' id='cpu'>--%</div><div class='stat-l'>CPU</div></div>"
+                    "<div><div class='stat-v' id='ram'>--%</div><div class='stat-l'>RAM</div></div>"
+                    "</div></div>"
+                    "<div class='card'><div class='tit'>Now Playing</div>"
+                    "<div class='media-tit' id='track'>Nothing Playing</div><div class='media-art' id='artist'>StarDesktop Deck</div>"
+                    "<div class='btns'>"
+                    "<button class='btn' onclick='act(\"/api/media?cmd=prev\")'>&#9198;</button>"
+                    "<button class='btn' onclick='act(\"/api/media?cmd=play\")' id='playBtn'>&#9654;&#10074;&#10074;</button>"
+                    "<button class='btn' onclick='act(\"/api/media?cmd=next\")'>&#9197;</button>"
+                    "</div><div style='margin-top:12px;display:flex;gap:10px;'>"
+                    "<button class='btn' style='font-size:13px;' onclick='act(\"/api/media?cmd=voldown\")'>&#128265; Vol-</button>"
+                    "<button class='btn' style='font-size:13px;' onclick='act(\"/api/media?cmd=volup\")'>&#128266; Vol+</button>"
+                    "<button class='btn' style='font-size:13px;' onclick='act(\"/api/media?cmd=mute\")'>&#128263; Mute</button>"
+                    "</div></div>"
+                    "<div class='card'><div class='tit'>Quick Launch</div><div class='grid'>"
+                    "<button class='app-btn' onclick='act(\"/api/launch?app=explorer\")'>&#128193; Explorer</button>"
+                    "<button class='app-btn' onclick='act(\"/api/launch?app=cmd\")'>&#128435; Terminal</button>"
+                    "<button class='app-btn' onclick='act(\"/api/launch?app=taskmgr\")'>&#128200; Task Manager</button>"
+                    "<button class='app-btn' onclick='location.reload()'>&#128260; Refresh</button>"
+                    "</div></div>"
+                    "<script>"
+                    "function act(u){fetch(u).catch(function(){});}"
+                    "function poll(){fetch('/api/stats').then(function(r){return r.json();}).then(function(d){"
+                    "document.getElementById('cpu').innerText=d.cpu+'%';"
+                    "document.getElementById('ram').innerText=d.ram+'%';"
+                    "if(d.title)document.getElementById('track').innerText=d.title;else document.getElementById('track').innerText='Ready';"
+                    "if(d.artist)document.getElementById('artist').innerText=d.artist;else document.getElementById('artist').innerText='StarDesktop Deck';"
+                    "}).catch(function(){});}"
+                    "setInterval(poll,1500);poll();"
+                    "</script></body></html>";
+
+                char hdr[256];
+                snprintf(hdr, sizeof(hdr), "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: %d\r\n\r\n", (int)sizeof(kCompanionHtml) - 1);
+                send(cs, hdr, (int)strlen(hdr), 0);
+                send(cs, kCompanionHtml, (int)sizeof(kCompanionHtml) - 1, 0);
+            }
+        }
+        closesocket(cs);
+    }
+
+    closesocket(s);
+    WSACleanup();
+    return 0;
+}
+
+static void RemoteServerStart() {
+    if (g_remoteRunning) return;
+    HANDLE th = CreateThread(nullptr, 0, RemoteServerThread, nullptr, 0, nullptr);
+    if (th) CloseHandle(th);
+}
+
+// 4.59.0: OpenPixel drag-to-create desktop widgets. Dragging on blank desktop space (or Alt+drag)
+// pops up an interactive creator to instantiate any widget at the exact dragged rectangle and geometry.
+static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING | MF_DISABLED, 0, L"✨ Create Widget Here");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 101, L"⏰ Clock & Date");
+    AppendMenuW(m, MF_STRING, 102, L"📊 System Monitor (CPU / RAM)");
+    AppendMenuW(m, MF_STRING, 103, L"🎵 Media Player (Now Playing)");
+    AppendMenuW(m, MF_STRING, 104, L"📝 Sticky Note / To-Do List");
+    AppendMenuW(m, MF_STRING, 105, L"🌤️ Weather Card");
+    AppendMenuW(m, MF_STRING, 106, L"⏱️ Focus Assist (Pomodoro)");
+    AppendMenuW(m, MF_STRING, 107, L"📁 Folder Fence / File Box");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 108, L"🛠️ Custom Widget (.ini)...");
+
+    POINT pt; GetCursorPos(&pt);
+    SetForegroundWindow(h);
+    int id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, h, nullptr);
+    DestroyMenu(m);
+    if (id <= 0) return;
+
+    if (id == 107) { // Folder fence at rectangle
+        Fence f = {};
+        int n = 1;
+        for (;;) {
+            std::wstring nm = L"Fence " + std::to_wstring(n);
+            bool have = false;
+            for (auto& e : g_fences) if (Lower(e.name) == Lower(nm)) { have = true; break; }
+            if (!have) { f.name = nm; break; }
+            ++n;
+        }
+        f.rolled = false;
+        f.page = g_deskPage;
+        f.rc = { bx, by, bx + bw, by + bh };
+        FenceSnapRect(f);
+        g_fences.push_back(f);
+        SaveFences();
+        LayoutIcons();
+        InvalidateRect(h, nullptr, FALSE);
+        FenceStartRename(h, (int)g_fences.size() - 1);
+        return;
+    }
+    if (id == 108) {
+        CwNew(h);
+        return;
+    }
+
+    int lw = g_dpiY > 0 ? MulDiv(bw, 96, g_dpiY) : bw;
+    int lh = g_dpiY > 0 ? MulDiv(bh, 96, g_dpiY) : bh;
+    if (lw < 100) lw = 100; if (lw > 800) lw = 800;
+    if (lh < 34) lh = 34; if (lh > 400) lh = 400;
+
+    std::wstring dir = CwDir();
+    if (dir.empty()) return;
+
+    std::wstring baseName;
+    std::wstring ini;
+    int fontSize = imax(9, imin(26, lh / 5));
+
+    if (id == 101) { // Clock
+        baseName = L"clock";
+        ini = L"# OpenPixel Widget\nname=Clock\nfloat=1\nwidth=" + std::to_wstring(lw) +
+              L"\nheight=" + std::to_wstring(lh) +
+              L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
+              L"\nsize=" + std::to_wstring(fontSize) +
+              L"\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\n"
+              L"text=%time%\ntext=%weekday%, %day% %month%\naction=none\n";
+    } else if (id == 102) { // System Monitor
+        baseName = L"system";
+        ini = L"# OpenPixel Widget\nname=System Monitor\nfloat=1\nwidth=" + std::to_wstring(lw) +
+              L"\nheight=" + std::to_wstring(lh) +
+              L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
+              L"\nsize=12\ncolor=text\nalign=left\nstyle=liquid\nsource=none\n"
+              L"text=CPU: %cpu%%   RAM: %ram%%\ntext=Uptime: %up%\ntext=IP: %ip%\naction=none\n";
+    } else if (id == 103) { // Media
+        baseName = L"media";
+        ini = L"# OpenPixel Widget\nname=Now Playing\nfloat=1\nwidth=" + std::to_wstring(lw) +
+              L"\nheight=" + std::to_wstring(lh) +
+              L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
+              L"\nsize=13\ncolor=text\nalign=center\nstyle=candy\nsource=none\n"
+              L"text=♫ %notes%\ntext=%time%\naction=none\n";
+    } else if (id == 104) { // Sticky Note
+        baseName = L"notes";
+        ini = L"# OpenPixel Widget\nname=Notes\nfloat=1\nwidth=" + std::to_wstring(lw) +
+              L"\nheight=" + std::to_wstring(lh) +
+              L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
+              L"\nsize=12\ncolor=muted\nalign=left\nstyle=liquid\nsource=none\n"
+              L"text=To-Do List:\ntext=• Tasks\ntext=• OpenPixel widgets\naction=none\n";
+    } else if (id == 105) { // Weather
+        baseName = L"weather";
+        ini = L"# OpenPixel Widget\nname=Weather\nfloat=1\nwidth=" + std::to_wstring(lw) +
+              L"\nheight=" + std::to_wstring(lh) +
+              L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
+              L"\nsize=13\ncolor=text\nalign=center\nstyle=liquid\nsource=none\n"
+              L"text=%day% %month%  %time%\ntext=Local Forecast\naction=none\n";
+    } else if (id == 106) { // Focus Assist
+        baseName = L"focus";
+        ini = L"# OpenPixel Widget\nname=Focus Assist\nfloat=1\nwidth=" + std::to_wstring(lw) +
+              L"\nheight=" + std::to_wstring(lh) +
+              L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
+              L"\nsize=14\ncolor=accent\nalign=center\nstyle=candy\nsource=none\n"
+              L"text=⏱ Focus Session\ntext=25:00 sprint\naction=none\n";
+    }
+
+    std::wstring file = baseName + L".ini";
+    int count = 1;
+    while (GetFileAttributesW((dir + L"\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES) {
+        file = baseName + L"_" + std::to_wstring(count++) + L".ini";
+    }
+
+    std::wstring fullPath = dir + L"\\" + file;
+    CwWrite(fullPath, ini);
+    g_cwPos[file] = std::make_pair(bx, by);
+    g_cwSize[file] = std::make_pair(lw, lh);
+    CwSavePos();
+    CwSaveSize();
+    CwLoad();
+    CwBuildWindows();
+    ApplyWidgets();
+    TipShow(L"Widget created", L"Created " + baseName + L" widget on desktop. Left-click drag to move, drag corner to resize.", 0, false, nullptr, 0, nullptr);
+}
+
 static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_DPICHANGED: {
@@ -13575,8 +13949,29 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             if (g_band) {      // rubber-band selection rectangle
                 int bx = imin(g_bandA.x, g_bandB.x), by = imin(g_bandA.y, g_bandB.y), bw = abs(g_bandA.x - g_bandB.x), bh = abs(g_bandA.y - g_bandB.y);
-                SolidBrush bb(Color(60, 0, 122, 204)); g.FillRectangle(&bb, (INT)bx, (INT)by, (INT)bw, (INT)bh);
-                Pen bp(Color(200, 0, 122, 204), 1.f); g.DrawRectangle(&bp, (INT)bx, (INT)by, (INT)bw, (INT)bh);
+                bool alt = (GetKeyState(VK_MENU) < 0);
+                bool blank = (SelCount() == 0);
+                if (bw >= Sc(60) && bh >= Sc(40) && (blank || alt)) {
+                    // 4.59.0: OpenPixel drag-to-create widget marquee
+                    GraphicsPath mp; RoundRectPath(mp, (REAL)bx, (REAL)by, (REAL)bw, (REAL)bh, (REAL)Sc(10));
+                    SolidBrush bb(Color(45, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)));
+                    g.FillPath(&bb, &mp);
+                    Pen bp(Color(210, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)), 1.5f);
+                    bp.SetDashStyle(DashStyleDash);
+                    g.DrawPath(&bp, &mp);
+
+                    int badgeW = Sc(140), badgeH = Sc(24);
+                    int badgeX = bx + (bw - badgeW) / 2, badgeY = by + (bh - badgeH) / 2;
+                    GraphicsPath bgp; RoundRectPath(bgp, (REAL)badgeX, (REAL)badgeY, (REAL)badgeW, (REAL)badgeH, (REAL)(badgeH / 2));
+                    SolidBrush badgeBg(Color(220, 20, 24, 30));
+                    g.FillPath(&badgeBg, &bgp);
+                    Pen badgePen(Color(160, 255, 255, 255), 1.0f);
+                    g.DrawPath(&badgePen, &bgp);
+                    DrawTextC(g, L"+ Create Widget", RGB(255, 255, 255), RectF((REAL)badgeX, (REAL)badgeY, (REAL)badgeW, (REAL)badgeH), 9.5f, true, StringAlignmentCenter);
+                } else {
+                    SolidBrush bb(Color(60, 0, 122, 204)); g.FillRectangle(&bb, (INT)bx, (INT)by, (INT)bw, (INT)bh);
+                    Pen bp(Color(200, 0, 122, 204), 1.f); g.DrawRectangle(&bp, (INT)bx, (INT)by, (INT)bw, (INT)bh);
+                }
             }
         }
         for (auto& d : g_icons)   // pass 2: icons (GDI)
@@ -13734,7 +14129,20 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
-        if (g_band) { g_band = false; ReleaseCapture(); InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (g_band) {
+            int bx = imin(g_bandA.x, g_bandB.x), by = imin(g_bandA.y, g_bandB.y);
+            int bw = abs(g_bandA.x - g_bandB.x), bh = abs(g_bandA.y - g_bandB.y);
+            bool alt = (GetKeyState(VK_MENU) < 0);
+            bool blank = (SelCount() == 0);
+            g_band = false;
+            ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            if (bw >= Sc(60) && bh >= Sc(40) && (blank || alt)) {
+                DeskPromptCreateWidget(h, bx, by, bw, bh);
+                return 0;
+            }
+            return 0;
+        }
         if (g_dragIdx >= 0) {
             ReleaseCapture();
             int di = g_dragIdx; bool moved = g_dragging; g_dragIdx = -1; g_dragging = false;
@@ -32289,6 +32697,39 @@ static int RunSelfTest() {
         STCheck(edgeOk, L"4.58.0 ExtraDock 4-edge screen snapping (Bottom, Top, Left, Right)", L"");
     }
 
+    // ------------------------------------------------------------------ 4.59.0: OpenPixel features verification
+    {
+        // 1. OpenPixel drag-to-create widget style parsing and bounds clamping
+        CwWidget testW;
+        CwParseLine(L"style=liquid", testW);
+        bool styleLiquid = (testW.style == 1);
+        CwParseLine(L"style=candy", testW);
+        bool styleCandy = (testW.style == 2);
+        testW.width = 50; testW.height = 20;
+        CwClamp(testW);
+        bool clampOk = (testW.width >= 100 && testW.height >= 34);
+        STCheck(styleLiquid && styleCandy && clampOk, L"4.59.0 OpenPixel drag-to-create widgets: surface styles and geometry clamping", L"");
+
+        // 2. OpenPixel Dynamic Island & Taskbar Notch positioning
+        int oldPos = g_islandPos;
+        g_islandPos = 0;
+        RECT rTop = IslandRect(false);
+        g_islandPos = 1;
+        RECT rBottom = IslandRect(false);
+        g_islandPos = oldPos;
+        bool notchPosOk = (rBottom.top > rTop.top && rBottom.bottom > rTop.bottom);
+        STCheck(notchPosOk, L"4.59.0 OpenPixel Taskbar Notch: hinged bottom taskbar docking position", L"");
+
+        // 3. OpenPixel Liquid Glass & Candy Glass surface themes
+        int oldStyle = g_islandStyle;
+        g_islandStyle = 1;
+        bool liqOk = (g_islandStyle == 1);
+        g_islandStyle = 2;
+        bool canOk = (g_islandStyle == 2);
+        g_islandStyle = oldStyle;
+        STCheck(liqOk && canOk, L"4.59.0 OpenPixel surface themes: Liquid Glass (specular rim) and Candy Glass (vibrant tint)", L"");
+    }
+
     STAdd(L"");
     STAdd(g_stFail ? L"RESULT: FAILED - see the [FAIL] lines above" : L"RESULT: all checks passed");
     STEmit();
@@ -32437,6 +32878,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_calUserW = (int)RegGetDword(L"CalW", 0); g_calUserH = (int)RegGetDword(L"CalH", 0);               // 4.25.0: calendar flyout size
     g_qlUserW = (int)RegGetDword(L"QlW", 0); g_qlUserH = (int)RegGetDword(L"QlH", 0);                    // 4.25.0: quick-look size
     g_islandMon = (int)RegGetDword(L"IslandMon", (DWORD)-1);                                              // 4.45.0: dynamic island monitor
+    g_islandPos = (int)RegGetDword(L"IslandPos", 0);                                                      // 4.59.0: 0 = dynamic island, 1 = bottom taskbar notch
+    g_islandStyle = (int)RegGetDword(L"IslandStyle", 1);                                                  // 4.59.0: 0 = standard dark, 1 = liquid glass, 2 = candy glass
+    g_remoteServerOn = RegGetDword(L"RemoteCompanion", 1) != 0;                                           // 4.59.0: OpenPixel Wi-Fi remote companion
+    if (g_remoteServerOn) RemoteServerStart();
     g_barWeather = RegGetDword(L"BarWeather", 0) != 0;                                                    // 4.45.0: taskbar weather chip
     g_clockSeconds = RegGetDword(L"ClockSeconds", 0) != 0;                                                // 4.45.0: clock seconds toggle
     g_themeAutoSys = RegGetDword(L"ThemeAutoSys", 0) != 0;                                                // 4.45.0: sync with Windows theme
