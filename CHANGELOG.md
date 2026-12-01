@@ -1,5 +1,19 @@
 # StarDesktop changelog
 
+## 4.60.0
+- **Visual Add Desktop Widget Picker (`CLS_WPICK`, `Win+W` / `Ctrl+Alt+W`).** Replaced the raw Win32 drag-to-create popup menu with a native GDI+ keyboard-first 2×4 card picker with Segoe MDL2 icons, descriptions, and a live **Surface** selector (`Dark Glass` / `Liquid Glass` / `Candy Glass`). Press **1–8** to create a widget in one keystroke, **Arrows + Enter/Space** to select, **Tab** to cycle glass style, or **Esc** to cancel. Accessible via **Win+W**, **Ctrl+Alt+W**, dragging blank desktop space (now showing live `W×H` dimensions and `Esc to cancel`), desktop right-click menu, or `:widget` in the launcher.
+- **Live Widget Fixes & Full Management.** Fixed floating widget templates and runtime updates:
+  - Added real live template tokens (`%media%`, `%track%`, `%artist%`, `%media_status%`, `%weather%`, `%temp%`, `%city%`, `%focus%`) and click actions (`action=media` play/pause, `action=focus` start/pause Pomodoro, `action=weather` refresh).
+  - Kept weather (`EnsureWeather(true)`), media (`SampleMedia`), drives, IP, and the Focus Timer countdown ticking live for floating widgets even when the docked sidebar panel is hidden.
+  - Creating a **Sticky Note** now spawns a real editable floating sticky note (`NoteNewAt`) at the exact dragged rectangle; creating a **Folder Fence** automatically enables Fences mode so it appears immediately.
+  - Fixed live resize rendering in `SkinRender` / `CwDrawCard` (`overrideH`), updated `SkinSaveSize` in-memory immediately, added a subtle bottom-right resize grip hint, and fixed multi-monitor placement via `ClientToScreen`.
+  - Upgraded the floating widget right-click menu (`CwMenu`) with live **Surface style** switching (`Standard Dark`, `Liquid Glass`, `Candy Glass`, `Solid`), **Add another widget**, **Duplicate widget**, **Edit (.ini)**, **Refresh**, **Hide**, and **Delete widget**.
+- **Updated Settings Window & 5-Tab Interactive Tutorial (`F2` / `F1`).**
+  - Expanded Settings → General **Start menu layout** to cycle all 7 layouts; added Settings → Desktop controls for **Dynamic island placement**, **OpenPixel glass surface**, **Wi-Fi Remote Companion** (`:8973` start/stop), **ExtraDock visual theme**, **ExtraDock screen edge**, and **Space-aware Live Dock**; added live Remote Companion URL and an **Open Tutorial & Walkthrough (F2)** button to Settings → About.
+  - Enlarged the interactive `F2` tutorial to `680×510` with all 7 Start menu layouts (adding Windows 10 Live Tiles), startup & auto-search toggles, OpenPixel glass surface selector, ExtraDock themes & 4-edge snapping, Dynamic Island / Taskbar Notch toggle, and Wi-Fi Remote Deck controls.
+- **New Keyboard Shortcuts & Launcher Commands.** Added rebindable `HK_TABLE` shortcuts (`Win+W` Add Desktop Widget, `Win+Shift+P` Toggle Widget Panel, `Win+Shift+N` Toggle Dynamic Island / Notch, `Win+Shift+I` Open StarDesktop Settings), global `Ctrl+Alt+W` / `Ctrl+Alt+S` quick keys, launcher commands (`:widget`, `:widgets`, `:notch`, `:remote`), and refreshed the **Win+?** Shortcut Guide overlay and `README.md`.
+- Verified by the self-test — 48 visual render passes, 0 failures, 0 hotkey collisions.
+
 ## 4.59.0
 - **Drag-to-Create Desktop Widgets.** Implemented interactive rubber-band drag on blank desktop space (or Alt+drag) to instantly create desktop widgets. When released on an empty area, an interactive creation menu prompts to spawn any widget sized and positioned to the dragged geometry:
   - *Clock & Date*: Digital or analog clock with live date and calendar.

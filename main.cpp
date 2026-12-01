@@ -267,6 +267,8 @@ static const UINT WM_APP_ZONEDROP  = WM_APP + 47;    // 4.28.0: a window was let
 static const UINT WM_APP_ICONCACHE = WM_APP + 51;    // 4.35.0: Ctrl+Alt+I - throw the icon and thumbnail caches away, then refresh
 static const UINT WM_APP_NEWTEXT   = WM_APP + 52;    // 4.35.0: Ctrl+Alt+N - a new text document on the desktop
 static const UINT WM_APP_TERM      = WM_APP + 53;    // 4.36.0: Ctrl+Alt+T - a terminal in the foreground window's folder
+static const UINT WM_APP_WIDGETPICK= WM_APP + 54;    // 4.59.0: Ctrl+Alt+W / Win+W - open the visual widget picker
+static const UINT WM_APP_SETTINGS  = WM_APP + 55;    // 4.59.0: Ctrl+Alt+S - open StarDesktop Settings window
 static const UINT WM_APP_INSTOFF   = WM_APP + 72;    // 4.54.0: Ctrl+Shift+T - instant power off (NtShutdownSystem)
 static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - instant restart (NtShutdownSystem)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // Everything worker -> launcher window: a file search finished
@@ -333,6 +335,10 @@ static void ShowTranslate();                                 // 4.31.0: the stri
 static void ShowSnippets();                                 // 4.31.0: the clipboard snippet library
 static void ShowRules();                                    // 4.31.0: per-program window rules
 static void ShowTour(int page = 0);                                     // 4.34.0: the beginner walkthrough & live settings
+static void ShowWidgetPicker(HWND owner = nullptr, bool hasRect = false, int bx = 0, int by = 0, int bw = 0, int bh = 0);
+static void ToggleWidgetPanel();
+static void ToggleNotchPlacement();
+static void OpenRemoteCompanion();
 static void RuleAddWindowDlg(HWND w);                       // 4.32.0: a rule for one window, by its title
 static HWND g_mcWnd;                                      // 4.27.0: mission control (created in wWinMain, filled when it opens)
 static void ToggleMission();                              // 4.27.0: every window of this desktop, spread out (see "mission control")
@@ -352,6 +358,12 @@ static void DockAnchored();                               // 4.22.0: re-anchor a
 static void DockRehomeAll();                              // 4.24.0: the screens changed - re-place every dock
 static void DockPlace(bool show);
 static void DockFocus();
+static int  DockGetStyle();
+static void DockSetStyle(int s);
+static int  DockGetEdge();
+static void DockSetEdge(int e);
+static bool DockGetSpaceAware();
+static void DockSetSpaceAware(bool on);
 static void ShowSettings(int tab = 0, bool keepOpen = false);   // tab 3 = Keys (the ":hotkey" command opens it there)
 static bool g_searchOnLaunch = true;
 static bool g_ctrlVolAdjust = true;
@@ -5364,6 +5376,10 @@ static const LCmd g_lcmds[] = {
     { L"everything", L"", L"Set up file search (voidtools Everything)", LC_LIST },
     { L"autostart", L"", L"Launch StarDesktop on Windows startup", LC_ACT },
     { L"tutorial", L"", L"Comprehensive tutorial and walkthrough (F2)", LC_ACT },
+    { L"widget", L"", L"Open the Add Desktop Widget picker (Win+W / Ctrl+Alt+W)", LC_ACT },
+    { L"widgets", L"", L"Show or hide the docked widget panel (Win+Shift+P)", LC_ACT },
+    { L"notch", L"", L"Toggle Top Dynamic Island / Bottom Taskbar Notch (Win+Shift+N)", LC_ACT },
+    { L"remote", L"", L"Open the Local Wi-Fi Remote Companion deck (:8973)", LC_ACT },
     { L"cmd", L"<command>", L"Run a command in Command Prompt (same as >)", LC_CMD },
     { L"ps", L"<command>", L"Run a command in PowerShell (same as >>)", LC_CMD },
 };
@@ -6384,51 +6400,54 @@ static LRESULT CALLBACK ShortcutsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             ScSection sec[3] = {
                 { L"Window Management & Aero", {
                     { L"Alt+Tab / Win+Tab", L"Switcher with search filter" },
+                    { L"Win+Z / Win+Alt+1..9", L"Snap layouts & custom zones" },
                     { L"Titlebar Shake", L"Aero Shake (min/restore others)" },
                     { L"Top-Edge Drag", L"Snap Assist Bar (4 layouts)" },
-                    { L"Bottom-Right Sliver", L"Show Desktop / Hover for Aero Peek" },
                     { L"Win+Ctrl+T", L"Toggle Always-on-Top" },
                     { L"Win+Ctrl+O", L"Recover off-screen windows" },
-                    { L"Win+Ctrl+PgUp/Dn", L"Increase / decrease opacity" }
+                    { L"Win+Ctrl+PgUp/Dn", L"Increase / decrease opacity" },
+                    { L"Win+Shift+W", L"Mission Control Overview" },
+                    { L"Win+Ctrl+\u2190 / \u2192", L"Switch virtual desktops" }
                 }},
                 { L"System & Navigation", {
                     { L"Win / Ctrl+Esc", L"StarDesktop Start Menu & Search" },
                     { L"Alt+Space / Win+S", L"Command Launcher & Calculator" },
-                    { L"Ctrl+\u2190 / Ctrl+\u2192", L"Default Volume Adjust Down / Up" },
+                    { L"Win+Shift+I / Ctrl+Alt+S", L"Open StarDesktop Settings" },
                     { L"F2 / F1", L"Comprehensive Tutorial & Guide" },
-                    { L"Win+N", L"Notification Center & Clock" },
+                    { L"Ctrl+\u2190 / Ctrl+\u2192", L"Master Volume Down / Up" },
+                    { L"Win+Shift+D", L"Show / hide ExtraDock bars" },
                     { L"Win+Shift+B", L"Launchpad Fullscreen Grid" },
-                    { L"Win+Shift+W", L"Mission Control Overview" },
+                    { L"Win+N / Win+A", L"Notifications / Quick Settings" },
                     { L"Ctrl+Alt+R", L"Restart StarDesktop" },
-                    { L"Ctrl+Shift+T", L"Instant Power Off (press twice if guarded)" },
-                    { L"Ctrl+Shift+R", L"Instant Restart (press twice if guarded)" },
-                    { L"Win+1..9", L"Switch virtual desktops" }
+                    { L"Ctrl+Shift+T / R", L"Instant Power Off / Restart" }
                 }},
-                { L"Desktop, Fences & Productivity", {
+                { L"Widgets, Fences & Productivity", {
+                    { L"Win+W / Ctrl+Alt+W", L"Add Desktop Widget Picker (1\u20138)" },
+                    { L"Drag Blank Desktop", L"Draw marquee to create widget" },
+                    { L"Win+Shift+P", L"Toggle docked widget panel" },
+                    { L"Win+Shift+N", L"Toggle Dynamic Island / Notch" },
+                    { L"Win+Shift+G", L"New editable Sticky Note" },
                     { L"Win+? / :shortcuts", L"Open this Shortcut Guide" },
-                    { L":fences organize", L"Auto-sort icons into Fences" },
                     { L"Ctrl+Alt+T", L"Open Terminal in current folder" },
-                    { L"Ctrl+Alt+N", L"Create new text document" },
-                    { L"Ctrl+Alt+I", L"Clear icon & thumbnail caches" },
-                    { L"Pomodoro Widget", L"25/5 min focus timer with DND" },
-                    { L"Quick Settings", L"Master & per-app volume mixer" }
+                    { L"Ctrl+Alt+N / I", L"New text file / Clear icon cache" },
+                    { L"Win+V / Win+Shift+V", L"Clipboard history / Snippets" }
                 }}
             };
 
             for (int c = 0; c < 3; ++c) {
                 int cx = 24 + c * (colW + 16);
                 int cy = colY;
-                FillRectC(g, C_CONTROL, cx, cy, colW, 28);
-                DrawTextC(g, sec[c].title, C_ACCENT, RectF((REAL)cx + 8.f, (REAL)cy + 4.f, (REAL)colW - 16.f, 20.f), 9.5f, true);
-                cy += 34;
+                FillRectC(g, C_CONTROL, cx, cy, colW, 26);
+                DrawTextC(g, sec[c].title, C_ACCENT, RectF((REAL)cx + 8.f, (REAL)cy + 3.f, (REAL)colW - 16.f, 20.f), 9.2f, true);
+                cy += 32;
 
                 for (const auto& item : sec[c].items) {
-                    FillRectRound(g, C_BG, cx + 4, cy, colW - 8, 42, 220);
+                    FillRectRound(g, C_BG, cx + 4, cy, colW - 8, 38, 220);
                     Pen p(ToColor(C_BORDER), 1.f);
-                    g.DrawRectangle(&p, cx + 4, cy, colW - 9, 41);
-                    DrawTextC(g, item.key, C_TEXT, RectF((REAL)cx + 10.f, (REAL)cy + 4.f, (REAL)colW - 20.f, 18.f), 9.f, true);
-                    DrawTextC(g, item.desc, C_MUTED, RectF((REAL)cx + 10.f, (REAL)cy + 22.f, (REAL)colW - 20.f, 16.f), 8.5f);
-                    cy += 48;
+                    g.DrawRectangle(&p, cx + 4, cy, colW - 9, 37);
+                    DrawTextC(g, item.key, C_TEXT, RectF((REAL)cx + 10.f, (REAL)cy + 3.f, (REAL)colW - 20.f, 17.f), 8.8f, true);
+                    DrawTextC(g, item.desc, C_MUTED, RectF((REAL)cx + 10.f, (REAL)cy + 20.f, (REAL)colW - 20.f, 15.f), 8.0f);
+                    cy += 43;
                 }
             }
         }
@@ -6450,7 +6469,7 @@ static void ShowShortcutGuide() {
             HideShortcutGuide();
             return;
         }
-        int w = Sc(760), h = Sc(490);
+        int w = Sc(800), h = Sc(560);
         int x = (g_scrW - w) / 2, y = (g_scrH - h) / 2;
         SetWindowPos(g_scGuideWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         SetForegroundWindow(g_scGuideWnd);
@@ -6577,6 +6596,10 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     else if (n == L"shellsettings") ShowSettings();
     else if (n == L"notifications") ToggleNotifCenter();
     else if (n == L"island") SetIslandOn(!g_islandOn);
+    else if (n == L"widget" || n == L"addwidget") ShowWidgetPicker(g_desktop);
+    else if (n == L"widgets") ToggleWidgetPanel();
+    else if (n == L"notch") ToggleNotchPlacement();
+    else if (n == L"remote") OpenRemoteCompanion();
     else if (n == L"autostart" || n == L"startup") { AutoStartSet(!AutoStartEnabled()); }
     else if (n == L"tutorial" || n == L"tour" || n == L"guide") { ShowTour(); }
     else if (n == L"hotkey") ShowSettings(3);
@@ -7071,8 +7094,11 @@ enum {
     T_G_FM_PICK,
     T_D_POWERGUARD, T_D_POWERGUARD_H, T_D_INSTPOWER, T_D_INSTPOWER_H, T_D_SMOOTHSCROLL, T_D_SMOOTHSCROLL_H,   // 4.55.0
     T_D_AUTOSTART, T_D_AUTOSTART_H, T_D_SEARCHLAUNCH, T_D_SEARCHLAUNCH_H, T_D_CTRLVOL, T_D_CTRLVOL_H,
+    T_D_ISLAND_POS, T_D_ISLAND_POS_H, T_D_ISLAND_STYLE, T_D_ISLAND_STYLE_H, T_D_REMOTE, T_D_REMOTE_H,         // 4.59.0: OpenPixel
+    T_D_DOCK_STYLE, T_D_DOCK_STYLE_H, T_D_DOCK_EDGE, T_D_DOCK_EDGE_H, T_D_DOCK_SPACE, T_D_DOCK_SPACE_H,       // 4.58.0: ExtraDock
+    T_A_TOUR,
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
-    T_N = T_HK_BASE + 40
+    T_N = T_HK_BASE + 44
 };
 struct TrStr { const wchar_t* en; const wchar_t* zh; };
 static const TrStr TR_TABLE[T_N] = {
@@ -7119,7 +7145,7 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_UPDATE        */ { L"Check for updates at startup", L"\u542f\u52a8\u65f6\u68c0\u67e5\u66f4\u65b0" },
     /* T_D_UPDATE_H      */ { L"checks gitflic.ru on startup", L"\u542f\u52a8\u65f6\u68c0\u67e5 gitflic.ru" },
     /* T_D_ISLAND        */ { L"Dynamic island (media pill)", L"\u7075\u52a8\u5c9b (\u5a92\u4f53\u80f6\u56ca)" },
-    /* T_D_ISLAND_H      */ { L"floating now-playing pill at top of screen", L"\u5c4f\u5e55\u9876\u90e8\u6d6e\u52a8\u64ad\u653e\u80f6\u56ca" },
+    /* T_D_ISLAND_H      */ { L"floating media pill (top island or bottom taskbar notch)", L"\u6d6e\u52a8\u5a92\u4f53\u80f6\u56ca\uff08\u9876\u90e8\u7075\u52a8\u5c9b\u6216\u5e95\u90e8\u4efb\u52a1\u680f\u5218\u6d77\uff09" },
     /* T_D_FLIP3D        */ { L"3D Flip Alt+Tab (Vista-style cascade)", L"3D \u7ffb\u8f6c Alt+Tab\uff08Vista \u98ce\u683c\u53e0\u5c42\uff09" },
     /* T_D_FLIP3D_H      */ { L"stacked window cards instead of a grid", L"\u7a97\u53e3\u5361\u7247\u5806\u53e0\u800c\u975e\u7f51\u683c" },
     /* T_D_METROTILES    */ { L"Metro tiles on desktop", L"\u684c\u9762 Metro \u78c1\u8d34" },
@@ -7172,7 +7198,7 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_G_MENUSIZE      */ { L"Start menu size", L"\u5f00\u59cb\u83dc\u5355\u5927\u5c0f" },
     /* T_G_MENUSIZE_H    */ { L"drag its bottom-right corner", L"\u62d6\u52a8\u53f3\u4e0b\u89d2\u5373\u53ef\u8c03\u6574" },
     /* T_G_UIMODE        */ { L"Start menu layout", L"\u5f00\u59cb\u83dc\u5355\u5e03\u5c40" },
-    /* T_G_UIMODE_H      */ { L"Win+Shift+U cycles the three", L"Win+Shift+U \u5faa\u73af\u5207\u6362" },
+    /* T_G_UIMODE_H      */ { L"Win+Shift+U cycles all 7 layouts", L"Win+Shift+U \u5faa\u73af\u5207\u6362\u5168\u90e8 7 \u79cd\u5e03\u5c40" },
     /* T_RECENT          */ { L"Recent strip", L"\u6700\u8fd1\u4f7f\u7528" },
     /* T_RECENT_H        */ { L"how many apps the strip shows; pin favourites from its right-click menu", L"\u663e\u793a\u591a\u5c11\u4e2a\u5e94\u7528\uff1b\u53f3\u952e\u83dc\u5355\u53ef\u56fa\u5b9a\u5230\u6807\u7b7e" },
     /* T_TRANSLATE       */ { L"Translate the interface...", L"\u7ffb\u8bd1\u754c\u9762..." },
@@ -7222,6 +7248,19 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_SEARCHLAUNCH_H*/ { L"cursor automatically goes to search bar on startup", L"\u542f\u52a8\u65f6\u5149\u6807\u81ea\u52a8\u8fdb\u5165\u641c\u7d22\u6846" },
     /* T_D_CTRLVOL       */ { L"Default volume adjust (Ctrl+Left/Right)", L"\u9ed8\u8ba4\u97f3\u91cf\u8c03\u8282 (Ctrl+\u5de6/\u53f3\u7bad\u5934)" },
     /* T_D_CTRLVOL_H     */ { L"use Ctrl+Right for volume up, Ctrl+Left for volume down", L"\u4f7f\u7528 Ctrl+\u53f3\u952e\u589e\u5927\u97f3\u91cf\uff0cCtrl+\u5de6\u952e\u51cf\u5c0f\u97f3\u91cf" },
+    /* T_D_ISLAND_POS    */ { L"Dynamic island placement", L"\u7075\u52a8\u5c9b\u4f4d\u7f6e" },
+    /* T_D_ISLAND_POS_H  */ { L"top Dynamic Island or bottom Taskbar Notch", L"\u9876\u90e8\u7075\u52a8\u5c9b\u6216\u5e95\u90e8\u4efb\u52a1\u680f\u5218\u6d77" },
+    /* T_D_ISLAND_STYLE  */ { L"OpenPixel glass surface", L"OpenPixel \u73bb\u7483\u8d28\u611f" },
+    /* T_D_ISLAND_STYLE_H*/ { L"Standard Dark, Liquid Glass, or Candy Glass", L"\u6807\u51c6\u6df1\u8272\u3001\u6db2\u6001\u73bb\u7483\u6216\u7cd6\u679c\u73bb\u7483" },
+    /* T_D_REMOTE        */ { L"Wi-Fi Remote Companion", L"Wi-Fi \u8fdc\u7a0b\u63a7\u5236\u52a9\u624b" },
+    /* T_D_REMOTE_H      */ { L"local phone deck at http://<ip>:8973/", L"\u5c40\u57df\u7f51\u624b\u673a\u63a7\u5236\u53f0 http://<ip>:8973/" },
+    /* T_D_DOCK_STYLE    */ { L"ExtraDock visual theme", L"ExtraDock \u89c6\u89c9\u4e3b\u9898" },
+    /* T_D_DOCK_STYLE_H  */ { L"Frosted Dark, Liquid Glass, Neon Glow, Clean", L"\u78e8\u7802\u6df1\u8272\u3001\u6db2\u6001\u73bb\u7483\u3001\u9713\u8679\u5149\u6655\u3001\u6e05\u723d\u900f\u660e" },
+    /* T_D_DOCK_EDGE     */ { L"ExtraDock screen edge", L"ExtraDock \u5c4f\u5e55\u505c\u9760\u8fb9\u7f18" },
+    /* T_D_DOCK_EDGE_H   */ { L"4-edge snapping: bottom, top, left, or right", L"\u56db\u8fb9\u5438\u9644\uff1a\u5e95\u90e8\u3001\u9876\u90e8\u3001\u5de6\u4fa7\u6216\u53f3\u4fa7" },
+    /* T_D_DOCK_SPACE    */ { L"Space-aware Live Dock", L"\u7a7a\u95f4\u611f\u77e5\u5b9e\u65f6\u7a0b\u5e8f\u575e" },
+    /* T_D_DOCK_SPACE_H  */ { L"mirror only apps on the current virtual desktop", L"\u4ec5\u663e\u793a\u5f53\u524d\u865a\u62df\u684c\u9762\u4e0a\u8fd0\u884c\u7684\u5e94\u7528" },
+    /* T_A_TOUR          */ { L"Open Tutorial & Walkthrough (F2)", L"\u6253\u5f00\u4ea4\u4e92\u5f0f\u6559\u7a0b (F2)" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -7263,6 +7302,10 @@ static const TrStr TR_TABLE[T_N] = {
     { L"Mission Control (every window)", L"\u4efb\u52a1\u63a7\u5236\uff08\u6240\u6709\u7a97\u53e3\uff09" },
     { L"Clipboard snippets", L"\u526a\u8d34\u677f\u7247\u6bb5" },
     { L"Window rules", L"\u7a97\u53e3\u89c4\u5219" },
+    { L"Add desktop widget", L"\u6dfb\u52a0\u684c\u9762\u5c0f\u7ec4\u4ef6" },
+    { L"Toggle widget panel", L"\u663e\u793a/\u9690\u85cf\u5c0f\u7ec4\u4ef6\u9762\u677f" },
+    { L"Toggle Dynamic Island / Notch", L"\u663e\u793a/\u9690\u85cf\u7075\u52a8\u5c9b/\u4efb\u52a1\u680f\u5218\u6d77" },
+    { L"Open StarDesktop Settings", L"\u6253\u5f00 StarDesktop \u8bbe\u7f6e" },
 };
 static int g_lang = 0;                                        // 0 = English, 1 = Chinese (simplified)
 static const int LANG_COUNT = 2;
@@ -7334,6 +7377,10 @@ enum {
     HK_MISSION,                                                        // 4.27.0: Win+Shift+W - every window at once
     HK_SNIPPETS,                                                       // 4.31.0: Win+Shift+V - the clipboard snippet library
     HK_RULES,                                                         // 4.31.0: Win+Shift+R - per-program window rules
+    HK_WIDGETPICK,                                                    // 4.59.0: Win+W - visual Add Desktop Widget picker
+    HK_WIDGETPANEL,                                                   // 4.59.0: Win+Shift+P - toggle docked widget panel
+    HK_NOTCH,                                                         // 4.59.0: Win+Shift+N - toggle Dynamic Island / Taskbar Notch
+    HK_SHELLSETTINGS,                                                 // 4.59.0: Win+Shift+I - open StarDesktop Settings
     HK_N
 };
 static_assert(T_N - T_HK_BASE == HK_N, "Each hotkey needs a translated label");
@@ -7381,6 +7428,10 @@ static const HKDef HK_TABLE[HK_N] = {
     { L"HkMission",       'W',        HK_SHIFT },   // 4.27.0: Win+Shift+W - every window of this desktop, spread out
     { L"HkSnippets",      'V',        HK_SHIFT },   // 4.31.0: Win+Shift+V - reusable text snippets
     { L"HkRules",         'R',        HK_SHIFT },   // 4.31.0: Win+Shift+R - per-program window rules
+    { L"HkWidgetPick",    'W',        0        },   // 4.59.0: Win+W - open visual Add Desktop Widget picker
+    { L"HkWidgetPanel",   'P',        HK_SHIFT },   // 4.59.0: Win+Shift+P - toggle docked widget panel
+    { L"HkNotch",         'N',        HK_SHIFT },   // 4.59.0: Win+Shift+N - toggle Dynamic Island / Taskbar Notch
+    { L"HkShellSettings", 'I',        HK_SHIFT },   // 4.59.0: Win+Shift+I - open StarDesktop Settings
 };
 static DWORD g_hk[HK_N];              // (mods << 16) | vk; HK_UNSET = the default in the table, 0 = off
 static int g_hkCapture = -1;          // row the settings window is waiting for a key to bind (-1 = not capturing)
@@ -7502,6 +7553,10 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false, bool alt = false) {
     case HK_MISSION:        ToggleMission(); break;    // 4.27.0: every window of this desktop, spread out
     case HK_SNIPPETS:       ShowSnippets(); break;     // 4.31.0: the clipboard snippet library
     case HK_RULES:          ShowRules(); break;        // 4.31.0: per-program window rules
+    case HK_WIDGETPICK:     ShowWidgetPicker(g_desktop); break;   // 4.59.0: visual widget picker
+    case HK_WIDGETPANEL:    ToggleWidgetPanel(); break;           // 4.59.0: docked widget sidebar
+    case HK_NOTCH:          SetIslandOn(!g_islandOn); break;      // 4.59.0: Dynamic Island / Taskbar Notch
+    case HK_SHELLSETTINGS:  ShowSettings(); break;                // 4.59.0: StarDesktop Settings window
     case HK_SCHEME_NEXT:    NextBarScheme(1); break;
     case HK_SCHEME_PREV:    NextBarScheme(-1); break;
     case HK_OPACITY_UP:     SetBarOpacity(g_barOpacity + 10, true); break;
@@ -7711,6 +7766,18 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
             // ---- Ctrl+Alt+T: a terminal, opened in the folder of the window you are looking at (4.36.0)
             if (down && k->vkCode == 'T' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
                 PostMessageW(g_taskbar, WM_APP_TERM, 0, 0);
+                InjectMask();
+                return 1;
+            }
+            // ---- Ctrl+Alt+W: open the visual Add Desktop Widget picker (4.59.0)
+            if (down && k->vkCode == 'W' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+                PostMessageW(g_taskbar, WM_APP_WIDGETPICK, 0, 0);
+                InjectMask();
+                return 1;
+            }
+            // ---- Ctrl+Alt+S: open StarDesktop Settings window (4.59.0)
+            if (down && k->vkCode == 'S' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+                PostMessageW(g_taskbar, WM_APP_SETTINGS, 0, 0);
                 InjectMask();
                 return 1;
             }
@@ -8676,6 +8743,21 @@ static void NoteNew(const COLORREF& col, int w = 0, int h = 0) {
     NoteSave();
     NoteCreate((int)g_notes.size() - 1);
 }
+static void NoteNewAt(const COLORREF& col, int x, int y, int w, int h) {
+    StickyNote n;
+    n.w = imax(Sc(160), imin(Sc(520), w > 0 ? w : Sc(240)));
+    n.h = imax(Sc(120), imin(Sc(420), h > 0 ? h : Sc(180)));
+    n.col = col;
+    POINT pt = { x, y };
+    RECT mr = MonRect(MonAt(pt));
+    n.x = imax((int)mr.left + MARGIN, imin(x, imax((int)mr.left + MARGIN, (int)mr.right - n.w - MARGIN)));
+    n.y = imax((int)mr.top + MARGIN,  imin(y, imax((int)mr.top + MARGIN,  (int)mr.bottom - n.h - MARGIN)));
+    g_notes.push_back(n);
+    NoteSave();
+    HWND nw = NoteCreate((int)g_notes.size() - 1);
+    if (nw) SetForegroundWindow(nw);
+    if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+}
 static bool g_noteInited = false;
 static void NoteNewDefault() {                               // the hotkey / menu entry: one fresh yellow note
     NoteNew(kNotePal[0]);
@@ -9388,8 +9470,8 @@ static DWORD WINAPI WxThread(LPVOID) {
     if (!g_desktop || !PostMessageW(g_desktop, WM_APP_WX, 0, (LPARAM)p)) delete p;
     return 0;
 }
-static void EnsureWeather() {
-    if (!g_wOn[WA_WEATHER] || g_wxBusy) return;
+static void EnsureWeather(bool force = false) {
+    if ((!force && !g_wOn[WA_WEATHER]) || g_wxBusy) return;
     if (g_wxOkTick && GetTickCount64() - g_wxOkTick < 30ULL * 60 * 1000) return;
     if (g_wxFailTick && GetTickCount64() - g_wxFailTick < 5ULL * 60 * 1000) return;      // offline: retry every 5 min
     g_wxBusy = true;
@@ -10544,6 +10626,20 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 
+static void ApplyIslandVisuals() {
+    if (g_islandWnd && g_islandOn) {
+        RECT r = IslandRect(g_islandExpanded);
+        SetWindowPos(g_islandWnd, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+        IslandRender(g_islandWnd);
+    }
+}
+static void ToggleNotchPlacement() {
+    if (!g_islandOn) { SetIslandOn(true); return; }
+    g_islandPos = g_islandPos ? 0 : 1;
+    RegSetDword(L"IslandPos", (DWORD)g_islandPos);
+    ApplyIslandVisuals();
+}
+
 static HWND IslandMakeWindow() {
     if (!g_inst) return nullptr;
     RECT r = IslandRect(g_islandExpanded);
@@ -10755,6 +10851,11 @@ static void LoadWidgets() {
 }
 static void LayoutIcons();         // defined later; needed by ApplyWidgets
 static void ApplyWidgets() { LayoutIcons(); if (g_desktop) { EnsureSmtc(); InvalidateRect(g_desktop, nullptr, FALSE); } }
+static void ToggleWidgetPanel() {
+    g_widgetsOn = g_widgetsOn ? 0 : 1;
+    RegSetDword(L"Widgets", g_widgetsOn);
+    ApplyWidgets();
+}
 static RECT WidgetPanelRect() {
     RECT r; int W = Sc(g_widgetW);
     if (g_widgetDock == 0) { r.left = WorkLeft() + MARGIN; r.right = r.left + W; }
@@ -11130,7 +11231,8 @@ static void WidgetClick(HWND h, int applet, int action) {
 // the widget menu: applets are switched on and off here, plus the panel's own dock/width/clock choices
 static void WidgetMenu(HWND h, POINT pt, int focusedApplet = -1) {
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING | (g_widgetsOn ? MF_CHECKED : 0), 70, L"Show the widget panel");
+    AppendMenuW(m, MF_STRING, 195, L"Add desktop widget...\tWin+W");
+    AppendMenuW(m, MF_STRING | (g_widgetsOn ? MF_CHECKED : 0), 70, L"Show the widget panel\tWin+Shift+P");
     HMENU am = CreatePopupMenu();
     for (int a = 0; a < WA_COUNT; ++a) {
         std::wstring t = g_widgetNames[a];
@@ -11212,6 +11314,7 @@ static void WidgetMenu(HWND h, POINT pt, int focusedApplet = -1) {
     else if (id == 192) { CwOpenFolder(h); }
     else if (id == 193) { int i = focusedApplet - CW_BASE; if (i >= 0 && i < (int)g_cws.size()) CwEdit(CwDir() + L"\\" + g_cws[i].file); }
     else if (id == 194) { int i = focusedApplet - CW_BASE; if (i >= 0 && i < (int)g_cws.size()) CwRefresh(i); }
+    else if (id == 195) { ShowWidgetPicker(h); }
     else if (id >= 200 && id < 200 + (int)g_cws.size()) { CwToggle(id - 200); }
 }
 
@@ -11323,7 +11426,11 @@ static void CwParseLine(const std::wstring& line, CwWidget& w) {
     else if (k == L"align") { std::wstring a = CwLower(v); w.align = (a == L"center" || a == L"centre") ? 1 : (a == L"right" ? 2 : 0); }
     else if (k == L"source" || k == L"type") { std::wstring a = CwLower(v); w.source = a == L"file" ? 1 : ((a == L"command" || a == L"cmd" || a == L"shell") ? 2 : 0); }
     else if (k == L"path" || k == L"file") w.path = v;
-    else if (k == L"action") { std::wstring a = CwLower(v); w.action = a == L"run" ? 1 : ((a == L"url" || a == L"open") ? 2 : (a == L"copy" ? 3 : 0)); }
+    else if (k == L"action") {
+        std::wstring a = CwLower(v);
+        w.action = a == L"run" ? 1 : ((a == L"url" || a == L"open") ? 2 : (a == L"copy" ? 3 :
+                   (a == L"media" ? 4 : (a == L"focus" ? 5 : (a == L"weather" ? 6 : 0)))));
+    }
     else if (k == L"actionarg" || k == L"arg" || k == L"target") w.actionArg = v;
     else if (k == L"text" || k == L"body" || k == L"line") { if (!w.text.empty()) w.text += L'\n'; w.text += v; }
     else if (k == L"on" || k == L"enabled") w.on = _wtoi(v.c_str()) != 0;
@@ -11542,6 +11649,45 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
     if (k == L"up" || k == L"uptime") { out = UptimeText(); return true; }
     if (k == L"ip")     { out = g_ipAddr; return true; }
     if (k == L"notes")  { out = std::to_wstring(g_notes.size()); return true; }
+    if (k == L"media" || k == L"track") {
+        EnsureSmtc();
+        std::wstring tit = g_mediaTitle.empty() ? g_mediaTrack : g_mediaTitle;
+        if (tit.empty()) out = L"Nothing playing";
+        else if (!g_mediaArtist.empty() && tit.find(g_mediaArtist) == std::wstring::npos) out = tit + L" \u2014 " + g_mediaArtist;
+        else out = tit;
+        return true;
+    }
+    if (k == L"artist") {
+        EnsureSmtc();
+        out = !g_mediaArtist.empty() ? g_mediaArtist : (!g_mediaApp.empty() ? g_mediaApp : L"Click to Play / Pause");
+        return true;
+    }
+    if (k == L"media_status") { out = g_mediaPlaying ? L"\u25B6 Playing" : L"\u23F8 Paused"; return true; }
+    if (k == L"weather") {
+        EnsureWeather(true);
+        if (g_wx.temp != INT_MIN) {
+            out = std::to_wstring(g_wx.temp) + L"\u00B0C";
+            if (!g_wx.desc.empty()) out += L" \u00B7 " + g_wx.desc;
+        } else out = L"Loading weather...";
+        return true;
+    }
+    if (k == L"temp") {
+        EnsureWeather(true);
+        out = g_wx.temp != INT_MIN ? (std::to_wstring(g_wx.temp) + L"\u00B0C") : L"--\u00B0C";
+        return true;
+    }
+    if (k == L"city") {
+        EnsureWeather(true);
+        out = !g_wx.city.empty() ? g_wx.city : (!g_wxPlace.empty() ? g_wxPlace : L"Local Forecast");
+        return true;
+    }
+    if (k == L"focus") {
+        wchar_t buf[64];
+        swprintf_s(buf, L"%02d:%02d  \u00B7  %s", g_focusSecsLeft / 60, g_focusSecsLeft % 60,
+                   g_focusRunning ? (g_focusBreak ? L"Break" : L"Focusing") : L"Paused");
+        out = buf;
+        return true;
+    }
     if (k == L"name")   { out = w.name; return true; }
     if (k == L"data")   { out = w.data; return true; }
     if (k == L"user" || k == L"host") {
@@ -11687,9 +11833,10 @@ static void CwTick(HWND h) {                                    // the widget ti
     (void)h;
 }
 // ---- painting
-static void CwDrawCard(Graphics& g, const CwWidget& c, int x, int y, int w, int applet) {
+static void CwDrawCard(Graphics& g, const CwWidget& c, int x, int y, int w, int applet, int overrideH = 0) {
+    int ch = overrideH > 0 ? overrideH : Sc(c.height);
     RECT card = { x, y, x + w, y };
-    WidgetCard(g, card, Sc(c.height), applet, 0, c.style);           // applet < 0: paint only, this card is its own window
+    WidgetCard(g, card, ch, applet, 0, c.style);           // applet < 0: paint only, this card is its own window
     StringAlignment al = c.align == 1 ? StringAlignmentCenter : (c.align == 2 ? StringAlignmentFar : StringAlignmentNear);
     int ty = card.top + Sc(10);
     if (!c.name.empty()) {
@@ -11699,7 +11846,7 @@ static void CwDrawCard(Graphics& g, const CwWidget& c, int x, int y, int w, int 
     COLORREF col = c.colKind == 1 ? C_MUTED : (c.colKind == 2 ? C_ACCENT : (c.colKind == 3 ? c.colLit : C_TEXT));
     std::wstring body = CwExpand(c.text, c);
     if (Trim(body).empty()) body = L" ";
-    DrawTextC(g, body, col, RectF((REAL)(x + Sc(12)), (REAL)ty, (REAL)(w - Sc(24)), (REAL)(card.bottom - ty - Sc(8))),
+    DrawTextC(g, body, col, RectF((REAL)(x + Sc(12)), (REAL)ty, (REAL)(w - Sc(24)), (REAL)imax(Sc(14), (int)(card.bottom - ty - Sc(8)))),
               (float)c.size, false, al, true);
 }
 static void CwDraw(Graphics& g, int x, int y, int w, bool gapFirst) {
@@ -11731,6 +11878,76 @@ static void CwToggle(int idx) {
     ApplyWidgets();
     CwRebuildWindows();                                      // 4.24.0: a hidden floating skin loses its window too
 }
+static void CwSetStyle(int idx, int newStyle) {
+    if (idx < 0 || idx >= (int)g_cws.size()) return;
+    std::wstring path = CwDir() + L"\\" + g_cws[idx].file;
+    std::wstring raw;
+    static const wchar_t* names[4] = { L"dark", L"liquid", L"candy", L"solid" };
+    std::wstring sv = names[(newStyle >= 0 && newStyle < 4) ? newStyle : 1];
+    if (CwRead(path, raw)) {
+        std::wstring out, line;
+        bool replaced = false;
+        for (size_t i = 0; i <= raw.size(); ++i) {
+            wchar_t ch = i < raw.size() ? raw[i] : L'\n';
+            if (ch == L'\r') continue;
+            if (ch == L'\n') {
+                std::wstring tr = Trim(line);
+                size_t eq = tr.find(L'=');
+                std::wstring k = eq != std::wstring::npos ? CwLower(Trim(tr.substr(0, eq))) : L"";
+                if (k == L"style" || k == L"theme" || k == L"surface") {
+                    out += L"style=" + sv + L"\n";
+                    replaced = true;
+                } else if (i < raw.size() || !line.empty()) {
+                    out += line + L"\n";
+                }
+                line.clear();
+            } else line.push_back(ch);
+        }
+        if (!replaced) out += L"style=" + sv + L"\n";
+        CwWrite(path, out);
+    }
+    g_cws[idx].style = newStyle;
+    if (g_cws[idx].wnd) InvalidateRect(g_cws[idx].wnd, nullptr, FALSE);
+    if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+}
+static void CwDelete(int idx) {
+    if (idx < 0 || idx >= (int)g_cws.size()) return;
+    std::wstring file = g_cws[idx].file;
+    std::wstring path = CwDir() + L"\\" + file;
+    DeleteFileW(path.c_str());
+    g_cwPos.erase(file); CwSavePos();
+    g_cwSize.erase(file); CwSaveSize();
+    for (size_t i = 0; i < g_cwOff.size(); ++i)
+        if (_wcsicmp(g_cwOff[i].c_str(), file.c_str()) == 0) { g_cwOff.erase(g_cwOff.begin() + i); break; }
+    RegSetMulti(L"CwOff", g_cwOff);
+    CwLoad();
+    ApplyWidgets();
+}
+static void CwDuplicate(int idx) {
+    if (idx < 0 || idx >= (int)g_cws.size()) return;
+    std::wstring dir = CwDir();
+    if (dir.empty()) return;
+    std::wstring srcPath = dir + L"\\" + g_cws[idx].file;
+    std::wstring raw;
+    if (!CwRead(srcPath, raw)) return;
+    std::wstring stem = g_cws[idx].file;
+    size_t dot = stem.find_last_of(L'.');
+    if (dot != std::wstring::npos) stem = stem.substr(0, dot);
+    std::wstring dstFile;
+    int n = 2;
+    do { dstFile = stem + L"_" + std::to_wstring(n++) + L".ini"; }
+    while (GetFileAttributesW((dir + L"\\" + dstFile).c_str()) != INVALID_FILE_ATTRIBUTES);
+    CwWrite(dir + L"\\" + dstFile, raw);
+    if (g_cws[idx].floatOn) {
+        int x = g_cws[idx].x != INT_MIN ? g_cws[idx].x + Sc(28) : Sc(80);
+        int y = g_cws[idx].y != INT_MIN ? g_cws[idx].y + Sc(28) : Sc(80);
+        g_cwPos[dstFile] = std::make_pair(x, y);
+        if (g_cws[idx].width > 0) g_cwSize[dstFile] = std::make_pair(g_cws[idx].width, g_cws[idx].height);
+        CwSavePos(); CwSaveSize();
+    }
+    CwLoad();
+    ApplyWidgets();
+}
 static void CwClick(HWND h, int idx) {
     if (idx < 0 || idx >= (int)g_cws.size()) return;
     CwWidget& c = g_cws[idx];
@@ -11739,6 +11956,23 @@ static void CwClick(HWND h, int idx) {
     if (c.action == 3) {
         CopyText(h, CwExpand(c.text, c));
         TipShow(L"Copied", c.name, cp.x, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (c.action == 4) {                                            // live media play/pause
+        SmtcMediaCommand(2);
+        if (c.wnd) InvalidateRect(c.wnd, nullptr, FALSE);
+        return;
+    }
+    if (c.action == 5) {                                            // live focus timer start/pause
+        g_focusRunning = !g_focusRunning;
+        if (g_focusRunning && !g_focusBreak) g_dnd = true;
+        if (c.wnd) InvalidateRect(c.wnd, nullptr, FALSE);
+        if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+        return;
+    }
+    if (c.action == 6) {                                            // live weather refresh
+        g_wxOkTick = 0; g_wxFailTick = 0; EnsureWeather(true);
+        if (c.wnd) InvalidateRect(c.wnd, nullptr, FALSE);
         return;
     }
     std::wstring arg = CwExpand(c.actionArg, c);
@@ -11751,13 +11985,23 @@ static void CwClick(HWND h, int idx) {
 static void CwMenu(HWND h, POINT pt, int idx) {
     if (idx < 0 || idx >= (int)g_cws.size()) return;
     HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING, 1, L"Edit this widget...");
-    AppendMenuW(m, MF_STRING, 2, L"Read its source again");
-    AppendMenuW(m, MF_STRING, 3, L"Hide this widget");
+    HMENU sm = CreatePopupMenu();
+    AppendMenuW(sm, MF_STRING | (g_cws[idx].style == 0 ? MF_CHECKED : 0), 20, L"Standard Dark Glass");
+    AppendMenuW(sm, MF_STRING | (g_cws[idx].style == 1 ? MF_CHECKED : 0), 21, L"Liquid Glass (Specular Rim)");
+    AppendMenuW(sm, MF_STRING | (g_cws[idx].style == 2 ? MF_CHECKED : 0), 22, L"Candy Glass (Accent Tint)");
+    AppendMenuW(sm, MF_STRING | (g_cws[idx].style == 3 ? MF_CHECKED : 0), 23, L"Solid");
+    AppendMenuW(m, MF_POPUP, (UINT_PTR)sm, L"Surface style");
+    AppendMenuW(m, MF_STRING, 1, L"Edit this widget (.ini)...");
+    AppendMenuW(m, MF_STRING, 2, L"Refresh now");
+    AppendMenuW(m, MF_STRING, 7, L"Duplicate widget");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 4, L"New widget...");
-    AppendMenuW(m, MF_STRING, 5, L"Reload widgets");
+    AppendMenuW(m, MF_STRING, 9, L"Add another widget...\tWin+W");
+    AppendMenuW(m, MF_STRING, 4, L"New custom .ini widget...");
+    AppendMenuW(m, MF_STRING, 5, L"Reload all widgets");
     AppendMenuW(m, MF_STRING, 6, L"Open the widgets folder");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 3, L"Hide this widget");
+    AppendMenuW(m, MF_STRING, 8, L"Delete this widget");
     SetForegroundWindow(h);
     int id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, h, nullptr);
     DestroyMenu(m);
@@ -11767,6 +12011,10 @@ static void CwMenu(HWND h, POINT pt, int idx) {
     else if (id == 4) CwNew(h);
     else if (id == 5) { CwLoad(); ApplyWidgets(); }
     else if (id == 6) CwOpenFolder(h);
+    else if (id == 7) CwDuplicate(idx);
+    else if (id == 8) CwDelete(idx);
+    else if (id == 9) ShowWidgetPicker(g_desktop);
+    else if (id >= 20 && id <= 23) CwSetStyle(idx, id - 20);
 }
 static void CwNew(HWND h) {
     std::wstring nm = L"My widget";
@@ -11820,7 +12068,11 @@ static void SkinRender(HWND h) {
         { Graphics g(mdc);
           g.SetSmoothingMode(SmoothingModeAntiAlias);
           g.Clear(Color(0, 0, 0, 0));                            // the rounded corners stay transparent
-          CwDrawCard(g, g_cws[(size_t)idx], 0, 0, w, -1); }
+          CwDrawCard(g, g_cws[(size_t)idx], 0, 0, w, -1, ht);
+          // Subtle bottom-right resize grip ticks so users immediately see floating widgets are resizable
+          Pen gp(Color(90, 255, 255, 255), 1.2f);
+          for (int k = 1; k <= 3; ++k)
+              g.DrawLine(&gp, w - Sc(4) - Sc(3) * k, ht - Sc(4), w - Sc(4), ht - Sc(4) - Sc(3) * k); }
         SelectObject(mdc, old);
         {   // ST_SKIN_SHOT=<file.png>: keep a picture of a floating skin, once, for eyeballing (like ST_WIDGET_SHOT)
             static bool dumped = false;
@@ -11852,7 +12104,10 @@ static void SkinSaveSize(HWND h, int idx) {                    // 4.25.0: rememb
     RECT cr; GetClientRect(h, &cr);
     int lw = g_dpiY > 0 ? MulDiv(cr.right, 96, g_dpiY) : cr.right;
     int lh = g_dpiY > 0 ? MulDiv(cr.bottom, 96, g_dpiY) : cr.bottom;
-    g_cwSize[g_cws[(size_t)idx].file] = std::make_pair(lw, lh);
+    g_cws[(size_t)idx].width = lw;
+    g_cws[(size_t)idx].height = lh;
+    CwClamp(g_cws[(size_t)idx]);
+    g_cwSize[g_cws[(size_t)idx].file] = std::make_pair(g_cws[(size_t)idx].width, g_cws[(size_t)idx].height);
     CwSaveSize();
 }
 static HWND SkinMakeWindow(int i) {
@@ -13148,7 +13403,7 @@ enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, I
        ID_GROUP0 = 50, ID_STACKS_CLOSE = 54, ID_STACKS_OPEN = 55, ID_FENCE_NEW = 57, ID_FENCE_ORGANIZE = 58, ID_REFRESH = 40, ID_PIN_APP = 41, ID_TASKMGR = 42, ID_FM = 43, ID_ARRANGE = 44, ID_RESTART = 45,
        ID_ICONCACHE = 46, ID_NEWTEXT = 47,                  // 4.35.0: Ctrl+Alt+I and Ctrl+Alt+N
        ID_NEWFOLDER = 48, ID_NEWSHORTCUT = 49, ID_TERMINAL = 64,   // 4.36.0: the New submenu and Ctrl+Alt+T
-       ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80, ID_REMOTE_COMPANION = 83,
+       ID_WIDGETS = 76, ID_LAUNCHPAD = 77, ID_MISSION = 78, ID_EXPORT = 79, ID_IMPORT = 80, ID_REMOTE_COMPANION = 83, ID_ADD_WIDGET = 84,
        ID_REGBAK = 81, ID_REGRES = 82,                     // 4.30.0: full registry backup / restore
        ID_PAGEWP_SET = 62, ID_PAGEWP_CLEAR = 63,           // 4.34.0: the wallpaper of one desktop page
        ID_WP_SOLID0 = 340, ID_WP_SOLID_PICK = 346,         // 4.38.0: a solid colour background
@@ -13216,6 +13471,7 @@ static void DesktopMenu(HWND h, POINT pt) {
         AppendMenuW(nm, MF_STRING, ID_NEWFOLDER, L"Folder");
         AppendMenuW(nm, MF_STRING, ID_NEWSHORTCUT, L"Shortcut to a program or file...");
         AppendMenuW(nm, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(nm, MF_STRING, ID_ADD_WIDGET, L"Desktop Widget...\tWin+W");
         AppendMenuW(nm, MF_STRING, ID_FENCE_NEW, L"Fence");
         AppendMenuW(m, MF_POPUP, (UINT_PTR)nm, L"New");
     }
@@ -13257,6 +13513,7 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);                              // 4.30.0
     AppendMenuW(m, MF_STRING, ID_REGBAK, L"Back up all settings...");
     AppendMenuW(m, MF_STRING, ID_REGRES, L"Restore all settings...");
+    AppendMenuW(m, MF_STRING, ID_ADD_WIDGET, L"Add desktop widget...\tWin+W");
     AppendMenuW(m, MF_STRING | (g_widgetsOn ? MF_CHECKED : 0), ID_WIDGETS, L"Widgets and applets...");
     AppendMenuW(m, MF_STRING, ID_REMOTE_COMPANION, (L"Remote Companion (Wi-Fi " + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973)").c_str());
     {
@@ -13380,6 +13637,7 @@ static void DesktopMenu(HWND h, POINT pt) {
     else if (id == ID_STACKS_CLOSE) SetAllStacks(h, true);
     else if (id == ID_STACKS_OPEN) SetAllStacks(h, false);
     else if (id == ID_WIDGETS) WidgetMenu(h, pt);
+    else if (id == ID_ADD_WIDGET) ShowWidgetPicker(h);
     else if (id == ID_REMOTE_COMPANION) {
         std::wstring u = L"http://" + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973/";
         ShellExecuteW(h, L"open", u.c_str(), nullptr, nullptr, SW_SHOW);
@@ -13729,6 +13987,7 @@ static DWORD WINAPI RemoteServerThread(LPVOID) {
         closesocket(cs);
     }
 
+    InterlockedExchange(&g_remoteRunning, 0);
     closesocket(s);
     WSACleanup();
     return 0;
@@ -13740,29 +13999,60 @@ static void RemoteServerStart() {
     if (th) CloseHandle(th);
 }
 
-// 4.59.0: OpenPixel drag-to-create desktop widgets. Dragging on blank desktop space (or Alt+drag)
-// pops up an interactive creator to instantiate any widget at the exact dragged rectangle and geometry.
-static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
-    HMENU m = CreatePopupMenu();
-    AppendMenuW(m, MF_STRING | MF_DISABLED, 0, L"✨ Create Widget Here");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 101, L"⏰ Clock & Date");
-    AppendMenuW(m, MF_STRING, 102, L"📊 System Monitor (CPU / RAM)");
-    AppendMenuW(m, MF_STRING, 103, L"🎵 Media Player (Now Playing)");
-    AppendMenuW(m, MF_STRING, 104, L"📝 Sticky Note / To-Do List");
-    AppendMenuW(m, MF_STRING, 105, L"🌤️ Weather Card");
-    AppendMenuW(m, MF_STRING, 106, L"⏱️ Focus Assist (Pomodoro)");
-    AppendMenuW(m, MF_STRING, 107, L"📁 Folder Fence / File Box");
-    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-    AppendMenuW(m, MF_STRING, 108, L"🛠️ Custom Widget (.ini)...");
+static void RemoteServerStop() {
+    InterlockedExchange(&g_remoteRunning, 0);
+}
+static void OpenRemoteCompanion() {
+    if (!g_remoteServerOn) {
+        g_remoteServerOn = true;
+        RegSetDword(L"RemoteCompanion", 1);
+        RemoteServerStart();
+    }
+    std::wstring u = L"http://" + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973/";
+    ShellExecuteW(g_desktop, L"open", u.c_str(), nullptr, nullptr, SW_SHOW);
+    TipShow(L"Remote Companion active", L"Point any phone/device on Wi-Fi to " + u + L" to control PC and media.", 0, false, nullptr, 0, nullptr);
+}
 
-    POINT pt; GetCursorPos(&pt);
-    SetForegroundWindow(h);
-    int id = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, h, nullptr);
-    DestroyMenu(m);
-    if (id <= 0) return;
+// 4.59.0: Intuitive visual GDI+ Widget Picker + drag-to-create desktop widgets.
+// Accessible by dragging on blank desktop space (or Alt+drag), pressing Win+W / Ctrl+Alt+W,
+// right-clicking the desktop, or typing :widget in the launcher.
+static const wchar_t* CLS_WPICK = L"StarDesktopWidgetPicker";
+static HWND g_wpickWnd = nullptr;
+static bool g_wpickHasRect = false;
+static int  g_wpickBx = 0, g_wpickBy = 0, g_wpickBw = 0, g_wpickBh = 0;
+static int  g_wpickSel = 0, g_wpickHot = -1;
+static int  g_wpickStyle = 1; // 0 = Dark Glass, 1 = Liquid Glass, 2 = Candy Glass
+static int  g_wpickCascade = 0;
 
-    if (id == 107) { // Folder fence at rectangle
+static void DeskCreateWidgetOfKind(HWND owner, int kind, int style, bool hasRect, int sx, int sy, int sw, int sh) {
+    HWND desk = g_desktop ? g_desktop : owner;
+    // Pick smart non-overlapping screen coordinates & default size when created via shortcut/menu
+    int defW[8] = { 260, 280, 290, 240, 250, 260, 320, 260 };
+    int defH[8] = { 126, 134, 118, 180, 120, 124, 240, 120 };
+    int idx = (kind >= 0 && kind < 8) ? kind : 0;
+    int bw = hasRect ? sw : Sc(defW[idx]);
+    int bh = hasRect ? sh : Sc(defH[idx]);
+    int bx = sx, by = sy;
+    if (!hasRect) {
+        POINT cp; GetCursorPos(&cp);
+        RECT mr = MonRect(MonAt(cp));
+        int step = (g_wpickCascade++ % 6) * Sc(28);
+        bx = mr.right - bw - Sc(48) - step;
+        by = mr.top + Sc(64) + step;
+        if (bx < mr.left + Sc(24)) bx = mr.left + Sc(48) + step;
+        if (by + bh > mr.bottom - Sc(64)) by = mr.top + Sc(64);
+    }
+
+    if (idx == 3) { // Real editable floating Sticky Note at the exact rectangle
+        NoteNewAt(kNotePal[0], bx, by, bw, bh);
+        TipShow(L"Sticky Note created", L"Type directly in your note. Drag the title bar to move or the corner to resize.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+
+    if (idx == 6) { // Folder Fence — auto-enable Fences mode so it appears immediately
+        if (g_deskGroup != 4 && desk) SetDeskGroup(desk, 4);
+        POINT ptDesk = { bx, by };
+        if (desk) ScreenToClient(desk, &ptDesk);
         Fence f = {};
         int n = 1;
         for (;;) {
@@ -13774,17 +14064,15 @@ static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
         }
         f.rolled = false;
         f.page = g_deskPage;
-        f.rc = { bx, by, bx + bw, by + bh };
+        f.rc = { ptDesk.x, ptDesk.y, ptDesk.x + imax(bw, CellW() * 2 + 2 * FENCE_PAD), ptDesk.y + imax(bh, STACK_HDR_H + CellH() + 2 * FENCE_PAD) };
         FenceSnapRect(f);
         g_fences.push_back(f);
         SaveFences();
         LayoutIcons();
-        InvalidateRect(h, nullptr, FALSE);
-        FenceStartRename(h, (int)g_fences.size() - 1);
-        return;
-    }
-    if (id == 108) {
-        CwNew(h);
+        if (desk) {
+            InvalidateRect(desk, nullptr, FALSE);
+            FenceStartRename(desk, (int)g_fences.size() - 1);
+        }
         return;
     }
 
@@ -13793,62 +14081,99 @@ static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
     if (lw < 100) lw = 100; if (lw > 800) lw = 800;
     if (lh < 34) lh = 34; if (lh > 400) lh = 400;
 
+    static const wchar_t* styleNames[3] = { L"dark", L"liquid", L"candy" };
+    std::wstring stName = styleNames[(style >= 0 && style < 3) ? style : 1];
+
+    if (idx == 7) { // Custom Widget (.ini) — honors dragged rectangle and glass style
+        std::wstring nm = L"My Widget";
+        if (!PromptText(desk, L"New custom widget", L"Name your widget. It opens in your editor and reloads automatically when saved.", nm)) return;
+        nm = Trim(nm);
+        if (nm.empty()) nm = L"Widget";
+        std::wstring stem;
+        for (wchar_t c : nm) if (iswalnum(c) || c == L' ' || c == L'-' || c == L'_') stem.push_back(c);
+        stem = Trim(stem);
+        if (stem.empty()) stem = L"widget";
+        std::wstring dir = CwDir();
+        if (dir.empty()) return;
+        std::wstring file = stem + L".ini";
+        int cnt = 2;
+        while (GetFileAttributesW((dir + L"\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES)
+            file = stem + L"_" + std::to_wstring(cnt++) + L".ini";
+        std::wstring fullPath = dir + L"\\" + file;
+        std::wstring ini = L"# StarDesktop OpenPixel Widget - save to reload live\n"
+                           L"name=" + nm + L"\nfloat=1\nwidth=" + std::to_wstring(lw) +
+                           L"\nheight=" + std::to_wstring(lh) +
+                           L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
+                           L"\nsize=13\ncolor=text\nalign=left\nstyle=" + stName + L"\nsource=none\n"
+                           L"text=%time%\ntext=%date%\naction=none\n";
+        CwWrite(fullPath, ini);
+        g_cwPos[file] = std::make_pair(bx, by);
+        g_cwSize[file] = std::make_pair(lw, lh);
+        CwSavePos(); CwSaveSize();
+        CwLoad(); ApplyWidgets();
+        CwEdit(fullPath);
+        return;
+    }
+
     std::wstring dir = CwDir();
     if (dir.empty()) return;
 
-    std::wstring baseName;
-    std::wstring ini;
-    int fontSize = imax(9, imin(26, lh / 5));
+    std::wstring baseName, titleName, ini;
+    int clockPt = imax(11, imin(28, lh / 5));
 
-    if (id == 101) { // Clock
-        baseName = L"clock";
+    if (idx == 0) { // Clock & Date
+        baseName = L"clock"; titleName = L"Clock & Date";
         ini = L"# OpenPixel Widget\nname=Clock\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=" + std::to_wstring(fontSize) +
-              L"\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\n"
+              L"\nsize=" + std::to_wstring(clockPt) +
+              L"\ncolor=accent\nalign=center\nstyle=" + stName + L"\nsource=none\n"
               L"text=%time%\ntext=%weekday%, %day% %month%\naction=none\n";
-    } else if (id == 102) { // System Monitor
-        baseName = L"system";
+    } else if (idx == 1) { // System Monitor
+        baseName = L"system"; titleName = L"System Monitor";
         ini = L"# OpenPixel Widget\nname=System Monitor\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=12\ncolor=text\nalign=left\nstyle=liquid\nsource=none\n"
+              L"\nsize=12\ncolor=text\nalign=left\nstyle=" + stName + L"\nsource=none\n"
               L"text=CPU: %cpu%%   RAM: %ram%%\ntext=Uptime: %up%\ntext=IP: %ip%\naction=none\n";
-    } else if (id == 103) { // Media
-        baseName = L"media";
+    } else if (idx == 2) { // Media Player (live SMTC track + click to play/pause)
+        baseName = L"media"; titleName = L"Media Player";
+        EnsureSmtc();
         ini = L"# OpenPixel Widget\nname=Now Playing\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=13\ncolor=text\nalign=center\nstyle=candy\nsource=none\n"
-              L"text=♫ %notes%\ntext=%time%\naction=none\n";
-    } else if (id == 104) { // Sticky Note
-        baseName = L"notes";
-        ini = L"# OpenPixel Widget\nname=Notes\nfloat=1\nwidth=" + std::to_wstring(lw) +
-              L"\nheight=" + std::to_wstring(lh) +
-              L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=12\ncolor=muted\nalign=left\nstyle=liquid\nsource=none\n"
-              L"text=To-Do List:\ntext=• Tasks\ntext=• OpenPixel widgets\naction=none\n";
-    } else if (id == 105) { // Weather
-        baseName = L"weather";
+              L"\nsize=12\ncolor=text\nalign=center\nstyle=" + stName + L"\nsource=none\n"
+              L"text=%media%\ntext=%media_status%\naction=media\n";
+    } else if (idx == 4) { // Weather Card (live wttr.in + click to refresh)
+        baseName = L"weather"; titleName = L"Weather Card";
+        EnsureWeather(true);
         ini = L"# OpenPixel Widget\nname=Weather\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=13\ncolor=text\nalign=center\nstyle=liquid\nsource=none\n"
-              L"text=%day% %month%  %time%\ntext=Local Forecast\naction=none\n";
-    } else if (id == 106) { // Focus Assist
-        baseName = L"focus";
+              L"\nsize=13\ncolor=text\nalign=center\nstyle=" + stName + L"\nsource=none\n"
+              L"text=%weather%\ntext=%city%\naction=weather\n";
+    } else { // Focus Timer (idx == 5, live ticking Pomodoro + click to Start/Pause)
+        baseName = L"focus"; titleName = L"Focus Timer";
         ini = L"# OpenPixel Widget\nname=Focus Assist\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=14\ncolor=accent\nalign=center\nstyle=candy\nsource=none\n"
-              L"text=⏱ Focus Session\ntext=25:00 sprint\naction=none\n";
+              L"\nsize=14\ncolor=accent\nalign=center\nstyle=" + stName + L"\nsource=none\n"
+              L"text=%focus%\ntext=Click to Start / Pause\naction=focus\n";
     }
 
     std::wstring file = baseName + L".ini";
-    int count = 1;
+    int count = 2;
     while (GetFileAttributesW((dir + L"\\" + file).c_str()) != INVALID_FILE_ATTRIBUTES) {
         file = baseName + L"_" + std::to_wstring(count++) + L".ini";
+    }
+
+    // Ensure the freshly created widget is never suppressed by a stale CwOff entry
+    for (size_t i = 0; i < g_cwOff.size(); ++i) {
+        if (_wcsicmp(g_cwOff[i].c_str(), file.c_str()) == 0) {
+            g_cwOff.erase(g_cwOff.begin() + i);
+            RegSetMulti(L"CwOff", g_cwOff);
+            break;
+        }
     }
 
     std::wstring fullPath = dir + L"\\" + file;
@@ -13858,9 +14183,206 @@ static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
     CwSavePos();
     CwSaveSize();
     CwLoad();
-    CwBuildWindows();
     ApplyWidgets();
-    TipShow(L"Widget created", L"Created " + baseName + L" widget on desktop. Left-click drag to move, drag corner to resize.", 0, false, nullptr, 0, nullptr);
+    TipShow(titleName + L" added", L"Drag to move, drag bottom-right corner to resize, or right-click to change glass style or delete.", 0, false, nullptr, 0, nullptr);
+}
+
+static void HideWidgetPicker() {
+    if (g_wpickWnd && IsWindowVisible(g_wpickWnd)) ShowWindow(g_wpickWnd, SW_HIDE);
+}
+static RECT WPickStyleRect(int s, int w) {
+    int pw = Sc(96), gap = Sc(6), sx = w - Sc(18) - 3 * pw - 2 * gap;
+    int x = sx + s * (pw + gap);
+    return { x, Sc(54), x + pw, Sc(80) };
+}
+static RECT WPickCardRect(int idx, int w) {
+    int pad = Sc(16), gapX = Sc(10), gapY = Sc(9);
+    int colW = (w - 2 * pad - gapX) / 2;
+    int rowH = Sc(64);
+    int col = idx % 2, row = idx / 2;
+    int x = pad + col * (colW + gapX);
+    int y = Sc(92) + row * (rowH + gapY);
+    return { x, y, x + colW, y + rowH };
+}
+static LRESULT CALLBACK WPickProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
+    static const wchar_t* kIcons[8]  = { L"\uE823", L"\uE9D9", L"\uE8D6", L"\uE70B", L"\uE753", L"\uE916", L"\uE8B7", L"\uE90F" };
+    static const wchar_t* kNames[8]  = { L"Clock & Date", L"System Monitor", L"Media Player", L"Sticky Note", L"Weather Card", L"Focus Timer", L"Folder Fence", L"Custom Widget" };
+    static const wchar_t* kDescs[8]  = {
+        L"Live digital clock & calendar",
+        L"Live CPU %, RAM %, uptime & IP",
+        L"Now Playing \u00B7 click Play/Pause",
+        L"Editable floating note right here",
+        L"Live local temp & sky forecast",
+        L"25/5 Pomodoro \u00B7 click Start/Pause",
+        L"Collapsible desktop file box",
+        L"Create & edit a custom .ini skin"
+    };
+    static const wchar_t* kStyles[3] = { L"Dark Glass", L"Liquid Glass", L"Candy Glass" };
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_ACTIVATE:
+        if (LOWORD(w) == WA_INACTIVE) { HideWidgetPicker(); return 0; }
+        break;
+    case WM_MOUSEMOVE: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        RECT cr; GetClientRect(h, &cr);
+        int nh = -1;
+        for (int i = 0; i < 8; ++i) { RECT r = WPickCardRect(i, cr.right); if (PtInRect(&r, pt)) { nh = i; break; } }
+        if (nh != g_wpickHot) { g_wpickHot = nh; if (nh >= 0) g_wpickSel = nh; InvalidateRect(h, nullptr, FALSE); }
+        return 0; }
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE) { HideWidgetPicker(); return 0; }
+        if (w == VK_TAB) { g_wpickStyle = (g_wpickStyle + 1) % 3; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w >= '1' && w <= '8') {
+            int pick = (int)(w - '1');
+            HideWidgetPicker();
+            DeskCreateWidgetOfKind(g_desktop, pick, g_wpickStyle, g_wpickHasRect, g_wpickBx, g_wpickBy, g_wpickBw, g_wpickBh);
+            return 0;
+        }
+        if (w == VK_RIGHT) { g_wpickSel = (g_wpickSel + 1) % 8; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_LEFT)  { g_wpickSel = (g_wpickSel + 7) % 8; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_DOWN)  { g_wpickSel = (g_wpickSel + 2) % 8; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_UP)    { g_wpickSel = (g_wpickSel + 6) % 8; InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (w == VK_RETURN || w == VK_SPACE) {
+            int pick = g_wpickSel;
+            HideWidgetPicker();
+            DeskCreateWidgetOfKind(g_desktop, pick, g_wpickStyle, g_wpickHasRect, g_wpickBx, g_wpickBy, g_wpickBw, g_wpickBh);
+            return 0;
+        }
+        return 0;
+    case WM_LBUTTONUP: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
+        RECT cr; GetClientRect(h, &cr);
+        // Close button top-right
+        RECT closeR = { cr.right - Sc(36), Sc(12), cr.right - Sc(12), Sc(36) };
+        if (PtInRect(&closeR, pt)) { HideWidgetPicker(); return 0; }
+        // Style pills
+        for (int s = 0; s < 3; ++s) {
+            RECT sr = WPickStyleRect(s, cr.right);
+            if (PtInRect(&sr, pt)) { g_wpickStyle = s; InvalidateRect(h, nullptr, FALSE); return 0; }
+        }
+        // Widget cards
+        for (int i = 0; i < 8; ++i) {
+            RECT r = WPickCardRect(i, cr.right);
+            if (PtInRect(&r, pt)) {
+                HideWidgetPicker();
+                DeskCreateWidgetOfKind(g_desktop, i, g_wpickStyle, g_wpickHasRect, g_wpickBx, g_wpickBy, g_wpickBw, g_wpickBh);
+                return 0;
+            }
+        }
+        return 0; }
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
+        RECT cr; GetClientRect(h, &cr);
+        int W = cr.right, H = cr.bottom;
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        {
+            Graphics g(mem);
+            g.SetSmoothingMode(SmoothingModeAntiAlias);
+            g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+
+            SolidBrush bg(Color(255, 18, 22, 30)); g.FillRectangle(&bg, 0, 0, W, H);
+            Pen brd(Color(70, 255, 255, 255), 1.f); g.DrawRectangle(&brd, 0, 0, W - 1, H - 1);
+            FillRectC(g, C_ACCENT, 0, 0, W, Sc(3));
+
+            DrawTextC(g, L"Add Desktop Widget", RGB(242, 246, 252), RectF((REAL)Sc(18), (REAL)Sc(12), (REAL)(W - Sc(64)), (REAL)Sc(24)), 12.f, true);
+            std::wstring sub = g_wpickHasRect
+                ? (L"Placing at " + std::to_wstring(g_wpickBw) + L" \u00D7 " + std::to_wstring(g_wpickBh) + L" px  \u00B7  Keys 1\u20138, Tab style, Esc cancel")
+                : L"Click a widget or press 1\u20138  \u00B7  Tab changes glass style  \u00B7  Esc closes";
+            DrawTextC(g, sub, RGB(150, 164, 182), RectF((REAL)Sc(18), (REAL)Sc(35), (REAL)(W - Sc(64)), (REAL)Sc(16)), 8.2f);
+
+            RECT closeR = { W - Sc(36), Sc(12), W - Sc(12), Sc(36) };
+            FillRectC(g, RGB(255, 255, 255), closeR.left, closeR.top, closeR.right - closeR.left, closeR.bottom - closeR.top, 30);
+            DrawTextC(g, L"\u2715", RGB(205, 215, 228), RectF((REAL)closeR.left, (REAL)closeR.top, (REAL)(closeR.right - closeR.left), (REAL)(closeR.bottom - closeR.top)), 9.5f, true, StringAlignmentCenter);
+
+            DrawTextC(g, L"Surface:", RGB(165, 178, 195), RectF((REAL)Sc(18), (REAL)Sc(58), (REAL)Sc(120), (REAL)Sc(20)), 8.8f, true);
+            for (int s = 0; s < 3; ++s) {
+                RECT sr = WPickStyleRect(s, W);
+                bool act = (g_wpickStyle == s);
+                GraphicsPath sp; RoundRectPath(sp, (REAL)sr.left, (REAL)sr.top, (REAL)(sr.right - sr.left), (REAL)(sr.bottom - sr.top), (REAL)Sc(6));
+                SolidBrush sb(act ? ToColor(C_ACCENT, 215) : Color(28, 255, 255, 255)); g.FillPath(&sb, &sp);
+                Pen pen(act ? ToColor(C_ACCENT) : Color(55, 255, 255, 255), 1.f); g.DrawPath(&pen, &sp);
+                DrawTextC(g, kStyles[s], act ? RGB(255, 255, 255) : RGB(190, 200, 214),
+                          RectF((REAL)sr.left, (REAL)sr.top, (REAL)(sr.right - sr.left), (REAL)(sr.bottom - sr.top)), 8.5f, act, StringAlignmentCenter);
+            }
+
+            for (int i = 0; i < 8; ++i) {
+                RECT r = WPickCardRect(i, W);
+                bool sel = (i == g_wpickSel), hot = (i == g_wpickHot);
+                GraphicsPath cp; RoundRectPath(cp, (REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top), (REAL)Sc(8));
+                SolidBrush cb(sel ? ToColor(C_ACCENT, hot ? 58 : 42) : Color(hot ? 42 : 24, 255, 255, 255));
+                g.FillPath(&cb, &cp);
+                Pen cpen(sel ? ToColor(C_ACCENT) : Color(hot ? 85 : 42, 255, 255, 255), sel ? 1.8f : 1.f);
+                g.DrawPath(&cpen, &cp);
+
+                // Icon box
+                GraphicsPath ip; RoundRectPath(ip, (REAL)(r.left + Sc(10)), (REAL)(r.top + Sc(12)), (REAL)Sc(38), (REAL)Sc(38), (REAL)Sc(8));
+                SolidBrush ib(sel ? ToColor(C_ACCENT, 190) : Color(36, 255, 255, 255)); g.FillPath(&ib, &ip);
+                DrawTextC(g, kIcons[i], RGB(255, 255, 255), RectF((REAL)(r.left + Sc(10)), (REAL)(r.top + Sc(12)), (REAL)Sc(38), (REAL)Sc(38)), 13.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+
+                // Title & description
+                DrawTextC(g, kNames[i], RGB(242, 246, 252), RectF((REAL)(r.left + Sc(56)), (REAL)(r.top + Sc(10)), (REAL)(r.right - r.left - Sc(86)), (REAL)Sc(20)), 9.5f, true);
+                DrawTextC(g, kDescs[i], RGB(155, 168, 184), RectF((REAL)(r.left + Sc(56)), (REAL)(r.top + Sc(31)), (REAL)(r.right - r.left - Sc(66)), (REAL)Sc(26)), 8.0f, false, StringAlignmentNear, true);
+
+                // Keycap badge 1..8
+                wchar_t kb[4] = { (wchar_t)(L'1' + i), 0 };
+                RECT kr = { r.right - Sc(26), r.top + Sc(8), r.right - Sc(8), r.top + Sc(24) };
+                GraphicsPath kp; RoundRectPath(kp, (REAL)kr.left, (REAL)kr.top, (REAL)(kr.right - kr.left), (REAL)(kr.bottom - kr.top), (REAL)Sc(4));
+                SolidBrush kbg(Color(45, 255, 255, 255)); g.FillPath(&kbg, &kp);
+                DrawTextC(g, kb, RGB(215, 224, 236), RectF((REAL)kr.left, (REAL)kr.top, (REAL)(kr.right - kr.left), (REAL)(kr.bottom - kr.top)), 7.8f, true, StringAlignmentCenter);
+            }
+
+            DrawTextC(g, L"Tip: Drag blank desktop space (or Alt+drag) to draw a widget at any size.  Shortcut: Win+W / Ctrl+Alt+W",
+                      RGB(142, 155, 172), RectF((REAL)Sc(18), (REAL)(H - Sc(26)), (REAL)(W - Sc(36)), (REAL)Sc(18)), 8.0f);
+        }
+        BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        EndPaint(h, &ps);
+        return 0; }
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+static LRESULT CALLBACK WPickProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    __try { return WPickProcImpl(h, m, w, l); }
+    __except (CrashFilter(GetExceptionInformation(), L"widget picker")) { return DefWindowProcW(h, m, w, l); }
+}
+static void ShowWidgetPicker(HWND owner, bool hasRect, int bx, int by, int bw, int bh) {
+    if (g_wpickWnd && IsWindowVisible(g_wpickWnd) && !hasRect) {
+        HideWidgetPicker();
+        return;
+    }
+    g_wpickHasRect = hasRect;
+    g_wpickBx = bx; g_wpickBy = by; g_wpickBw = bw; g_wpickBh = bh;
+    g_wpickSel = 0; g_wpickHot = -1;
+    g_wpickStyle = (g_islandStyle >= 0 && g_islandStyle <= 2) ? g_islandStyle : 1;
+    int W = Sc(496), H = Sc(414);
+    POINT anchor;
+    if (hasRect) anchor = { bx + bw / 2, by + bh / 2 };
+    else GetCursorPos(&anchor);
+    RECT mr = MonRect(MonAt(anchor));
+    int x = hasRect ? (bx + bw + Sc(12)) : (mr.left + (mr.right - mr.left - W) / 2);
+    int y = hasRect ? by : (mr.top + (mr.bottom - mr.top - H) / 2);
+    if (hasRect && x + W > mr.right - Sc(12)) x = bx - W - Sc(12);
+    if (x < mr.left + Sc(12)) x = mr.left + (mr.right - mr.left - W) / 2;
+    if (y + H > mr.bottom - Sc(12)) y = mr.bottom - H - Sc(12);
+    if (y < mr.top + Sc(12)) y = mr.top + Sc(12);
+    if (!g_wpickWnd) {
+        g_wpickWnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_WPICK, L"", WS_POPUP, 0, 0, W, H, nullptr, nullptr, g_inst, nullptr);
+        if (g_wpickWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_wpickWnd, 33, &pref, sizeof(pref)); }
+    }
+    if (g_wpickWnd) {
+        SetWindowPos(g_wpickWnd, HWND_TOPMOST, x, y, W, H, SWP_SHOWWINDOW);
+        ForceForeground(g_wpickWnd);
+        InvalidateRect(g_wpickWnd, nullptr, FALSE);
+    }
+    (void)owner;
+}
+static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
+    POINT pt = { bx, by };
+    if (h) ClientToScreen(h, &pt);
+    ShowWidgetPicker(h, true, pt.x, pt.y, bw, bh);
 }
 
 static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -13951,23 +14473,31 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int bx = imin(g_bandA.x, g_bandB.x), by = imin(g_bandA.y, g_bandB.y), bw = abs(g_bandA.x - g_bandB.x), bh = abs(g_bandA.y - g_bandB.y);
                 bool alt = (GetKeyState(VK_MENU) < 0);
                 bool blank = (SelCount() == 0);
-                if (bw >= Sc(60) && bh >= Sc(40) && (blank || alt)) {
-                    // 4.59.0: OpenPixel drag-to-create widget marquee
+                if (bw >= Sc(70) && bh >= Sc(45) && (blank || alt)) {
+                    // 4.59.0: OpenPixel drag-to-create widget marquee with live dimensions & cancel hint
                     GraphicsPath mp; RoundRectPath(mp, (REAL)bx, (REAL)by, (REAL)bw, (REAL)bh, (REAL)Sc(10));
-                    SolidBrush bb(Color(45, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)));
+                    SolidBrush bb(Color(48, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)));
                     g.FillPath(&bb, &mp);
-                    Pen bp(Color(210, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)), 1.5f);
+                    Pen bp(Color(220, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)), 1.6f);
                     bp.SetDashStyle(DashStyleDash);
                     g.DrawPath(&bp, &mp);
 
-                    int badgeW = Sc(140), badgeH = Sc(24);
-                    int badgeX = bx + (bw - badgeW) / 2, badgeY = by + (bh - badgeH) / 2;
-                    GraphicsPath bgp; RoundRectPath(bgp, (REAL)badgeX, (REAL)badgeY, (REAL)badgeW, (REAL)badgeH, (REAL)(badgeH / 2));
-                    SolidBrush badgeBg(Color(220, 20, 24, 30));
-                    g.FillPath(&badgeBg, &bgp);
-                    Pen badgePen(Color(160, 255, 255, 255), 1.0f);
-                    g.DrawPath(&badgePen, &bgp);
-                    DrawTextC(g, L"+ Create Widget", RGB(255, 255, 255), RectF((REAL)badgeX, (REAL)badgeY, (REAL)badgeW, (REAL)badgeH), 9.5f, true, StringAlignmentCenter);
+                    int badgeW = imin(bw - Sc(8), Sc(192)), badgeH = Sc(bh >= Sc(72) ? 38 : 24);
+                    if (badgeW >= Sc(96)) {
+                        int badgeX = bx + (bw - badgeW) / 2, badgeY = by + (bh - badgeH) / 2;
+                        GraphicsPath bgp; RoundRectPath(bgp, (REAL)badgeX, (REAL)badgeY, (REAL)badgeW, (REAL)badgeH, (REAL)Sc(8));
+                        SolidBrush badgeBg(Color(228, 18, 22, 30));
+                        g.FillPath(&badgeBg, &bgp);
+                        Pen badgePen(Color(165, 255, 255, 255), 1.0f);
+                        g.DrawPath(&badgePen, &bgp);
+                        std::wstring cap = L"+ Add Widget  (" + std::to_wstring(bw) + L"\u00D7" + std::to_wstring(bh) + L")";
+                        if (bh >= Sc(72)) {
+                            DrawTextC(g, cap, RGB(255, 255, 255), RectF((REAL)badgeX, (REAL)(badgeY + Sc(3)), (REAL)badgeW, (REAL)Sc(18)), 9.0f, true, StringAlignmentCenter);
+                            DrawTextC(g, L"Release to pick  \u00B7  Esc to cancel", RGB(175, 188, 204), RectF((REAL)badgeX, (REAL)(badgeY + Sc(20)), (REAL)badgeW, (REAL)Sc(15)), 7.5f, false, StringAlignmentCenter);
+                        } else {
+                            DrawTextC(g, cap, RGB(255, 255, 255), RectF((REAL)badgeX, (REAL)badgeY, (REAL)badgeW, (REAL)badgeH), 8.5f, true, StringAlignmentCenter);
+                        }
+                    }
                 } else {
                     SolidBrush bb(Color(60, 0, 122, 204)); g.FillRectangle(&bb, (INT)bx, (INT)by, (INT)bw, (INT)bh);
                     Pen bp(Color(200, 0, 122, 204), 1.f); g.DrawRectangle(&bp, (INT)bx, (INT)by, (INT)bw, (INT)bh);
@@ -14137,7 +14667,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_band = false;
             ReleaseCapture();
             InvalidateRect(h, nullptr, FALSE);
-            if (bw >= Sc(60) && bh >= Sc(40) && (blank || alt)) {
+            if (bw >= Sc(70) && bh >= Sc(45) && (blank || alt)) {
                 DeskPromptCreateWidget(h, bx, by, bw, bh);
                 return 0;
             }
@@ -14254,6 +14784,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_KEYDOWN: {
         bool ctrl = GetKeyState(VK_CONTROL) < 0;
+        if (w == VK_ESCAPE && g_band) { g_band = false; ReleaseCapture(); InvalidateRect(h, nullptr, FALSE); return 0; }
         if (w == VK_F1) { ShowTour(); return 0; }
         else if (w == VK_F5) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
         else if (w == VK_F2 && !ctrl) {
@@ -14319,8 +14850,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 SampleCpu(); g_memPct = CurMemPct();
                 CwTick(h);                                                     // 4.23.0: skins - re-scan the folder, refresh sources
                 if (g_wOn[WA_KEYS]) SampleKeys();
-                if (heavy) { if (g_wOn[WA_DRIVES]) SampleDrives(false); if (g_wOn[WA_IP]) SampleIp(false); }
-                if (g_wOn[WA_MEDIA] || g_islandOn) SampleMedia();       // 4.34.0: title bar scan; 4.43.0: feeds island too
+                if (heavy) { if (g_wOn[WA_DRIVES] || floaty) SampleDrives(false); if (g_wOn[WA_IP] || floaty) SampleIp(false); }
+                if (g_wOn[WA_MEDIA] || g_islandOn || floaty) SampleMedia();       // 4.34.0: title bar scan; 4.43.0: feeds island too
                 if (g_islandWnd && IsWindowVisible(g_islandWnd)) IslandRender(g_islandWnd);
                 EnsureWeather();                                              // 4.33.0: refresh the weather card when it is stale
                 if (g_wOn[WA_TIMER] && g_timerEnd && GetTickCount64() >= g_timerEnd) {
@@ -14330,7 +14861,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                         MessageBeep(MB_ICONINFORMATION);
                     }
                 } else if (g_timerEnd) g_timerFired = false;
-                if (g_wOn[WA_FOCUS] && g_focusRunning) {
+                if (g_focusRunning) {
                     if (--g_focusSecsLeft <= 0) {
                         if (!g_focusBreak) {
                             g_focusBreak = true;
@@ -17751,7 +18282,7 @@ static std::vector<StHit> g_stRes;                            // the search resu
 static const int ST_TAB_IDS[5] = { T_TAB_GENERAL, T_TAB_TASKBAR, T_TAB_DESKTOP, T_TAB_KEYS, T_TAB_ABOUT };
 // row types: 0 toggle, 1 button, 3 choice (cycle), 4 stepper (cycle); label / hint are string-table ids (-1 = none)
 struct SetRow { int label; int hint; int type; int nOpts; };
-static const SetRow ST_ROWS[3][20] = {
+static const SetRow ST_ROWS[3][28] = {
     {   // General
         { T_G_THEME,      T_G_THEME_H,      3, 3 },
         { T_G_ACCENT,     T_G_ACCENT_H,     0, 0 },
@@ -17764,7 +18295,7 @@ static const SetRow ST_ROWS[3][20] = {
         { T_TRANSLATE,    T_TRANSLATE_H,    1, 0 },   // 4.31.0: the string editor
         { T_G_MENUSIZE,   T_G_MENUSIZE_H,   4, 4 },
         { T_RECENT,       T_RECENT_H,       4, 5 },   // 4.31.0: the Recent strip: hidden / 3 / 6 / 9 / 12
-        { T_G_UIMODE,     T_G_UIMODE_H,     4, 3 },   // 4.19.0: classic / Metro / Windows 7
+        { T_G_UIMODE,     T_G_UIMODE_H,     4, 7 },   // 4.19.0 / 4.59.0: all 7 start menu layouts
         { T_G_FM_PICK,    T_G_FM_H,         1, 0 },
         { -1,             -1,               0, 0 },
     },
@@ -17777,7 +18308,7 @@ static const SetRow ST_ROWS[3][20] = {
         { T_T_VD,         T_T_VD_H,         4, 9 },
         { -1,             -1,               0, 0 },   // 4.36.0: the end of the list (the rows after it were drawn as phantoms)
     },
-    {   // Desktop (robustness options)
+    {   // Desktop (robustness, OpenPixel & ExtraDock options)
         { T_D_CRASH,      T_D_CRASH_H,      0, 0 },
         { T_D_HANG,       -1,               0, 0 },
         { T_D_SAFE,       T_D_SAFE_H,       0, 0 },
@@ -17796,11 +18327,17 @@ static const SetRow ST_ROWS[3][20] = {
         { T_D_AUTOSTART,  T_D_AUTOSTART_H,  0, 0 },
         { T_D_SEARCHLAUNCH, T_D_SEARCHLAUNCH_H, 0, 0 },
         { T_D_CTRLVOL,    T_D_CTRLVOL_H,    0, 0 },
+        { T_D_ISLAND_POS,   T_D_ISLAND_POS_H,   3, 2 }, // 4.59.0: Top Dynamic Island / Bottom Taskbar Notch
+        { T_D_ISLAND_STYLE, T_D_ISLAND_STYLE_H, 3, 3 }, // 4.59.0: Standard Dark / Liquid Glass / Candy Glass
+        { T_D_REMOTE,       T_D_REMOTE_H,       0, 0 }, // 4.59.0: Local Wi-Fi Remote Companion (:8973)
+        { T_D_DOCK_STYLE,   T_D_DOCK_STYLE_H,   3, 4 }, // 4.58.0: ExtraDock visual theme
+        { T_D_DOCK_EDGE,    T_D_DOCK_EDGE_H,    3, 4 }, // 4.58.0: ExtraDock 4-edge screen snapping
+        { T_D_DOCK_SPACE,   T_D_DOCK_SPACE_H,   0, 0 }, // 4.58.0: ExtraDock space-aware Live Dock
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
-static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 20; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
-static int ST_NRows(int tab) { if (tab <= 2) return ST_RowCount(tab); if (tab == 3) return HK_N + 1; return 3; }   // Keys: one row per shortcut, then "Reset all"
+static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 28; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
+static int ST_NRows(int tab) { if (tab <= 2) return ST_RowCount(tab); if (tab == 3) return HK_N + 1; return 4; }   // Keys: one row per shortcut, then "Reset all"
 static int ST_MaxScroll(int tab) {                    // every tab scrolls now, the list is longer than a short panel
     if (!g_setQuery.empty()) return imax(0, (int)g_stRes.size() * ST_ROWH - (StH() - ST_TOP));
     int n = ST_NRows(tab);
@@ -17860,10 +18397,14 @@ static const wchar_t* ST_OptText(int tab, int row, int v) {
     if (tab == 0 && row == 7) return Tr(T_O_ENGLISH + (v >= 0 && v < LANG_COUNT ? v : 0));
     if (tab == 0 && row == 9) { static const wchar_t* t[4] = { L"Auto", L"Small", L"Medium", L"Large" }; return t[v < 4 ? v : 0]; }
     if (tab == 0 && row == 10) { static const wchar_t* t[5] = { L"Hidden", L"3", L"6", L"9", L"12" }; return t[v < 5 ? v : 2]; }   // 4.31.0
-    if (tab == 0 && row == 11) { static const wchar_t* t[3] = { L"Classic", L"Metro", L"Windows 7" }; return t[v < 3 ? v : 0]; }   // 4.19.0
+    if (tab == 0 && row == 11) { static const wchar_t* t[7] = { L"Classic", L"Metro", L"Windows 7", L"Windows XP", L"Windows Vista", L"Windows 11", L"Windows 10" }; return t[(v >= 0 && v < 7) ? v : 0]; }
     if (tab == 1 && row == 0) { static const wchar_t* t[6] = { L"32 px", L"40 px", L"48 px", L"56 px", L"64 px", L"80 px" }; return t[v < 6 ? v : 1]; }
     if (tab == 1 && row == 1) return v ? Tr(T_O_BOTTOM) : Tr(T_O_TOP);
     if (tab == 1 && row == 5) { static const wchar_t* t[9] = { L"1 (off)", L"2", L"3", L"4", L"5", L"6", L"7", L"8", L"9" }; return v < 9 ? (v == 0 ? Tr(T_O_VD_OFF) : t[v]) : t[3]; }
+    if (tab == 2 && row == 18) { static const wchar_t* t[2] = { L"Top Dynamic Island", L"Bottom Taskbar Notch" }; return t[(v >= 0 && v < 2) ? v : 0]; }
+    if (tab == 2 && row == 19) { static const wchar_t* t[3] = { L"Standard Dark", L"Liquid Glass", L"Candy Glass" }; return t[(v >= 0 && v < 3) ? v : 1]; }
+    if (tab == 2 && row == 21) { static const wchar_t* t[4] = { L"Frosted Dark", L"Liquid Glass", L"Neon Glow", L"Clean Transparent" }; return t[(v >= 0 && v < 4) ? v : 0]; }
+    if (tab == 2 && row == 22) { static const wchar_t* t[4] = { L"Bottom", L"Top", L"Left", L"Right" }; return t[(v >= 0 && v < 4) ? v : 0]; }
     return L"";
 }
 static int ST_Value(int tab, int row) {
@@ -17913,6 +18454,12 @@ static int ST_Value(int tab, int row) {
         if (row == 15) return AutoStartEnabled() ? 1 : 0;
         if (row == 16) return g_searchOnLaunch ? 1 : 0;
         if (row == 17) return g_ctrlVolAdjust ? 1 : 0;
+        if (row == 18) return g_islandPos;
+        if (row == 19) return g_islandStyle;
+        if (row == 20) return g_remoteServerOn ? 1 : 0;
+        if (row == 21) return DockGetStyle();
+        if (row == 22) return DockGetEdge();
+        if (row == 23) return DockGetSpaceAware() ? 1 : 0;
     }
     return 0;
 }
@@ -17947,6 +18494,8 @@ static void ST_ApplyToggle(int tab, int row) {
         case 15: AutoStartSet(!AutoStartEnabled()); break;
         case 16: g_searchOnLaunch = !g_searchOnLaunch; RegSetDword(L"SearchOnLaunch", g_searchOnLaunch ? 1 : 0); break;
         case 17: g_ctrlVolAdjust = !g_ctrlVolAdjust; RegSetDword(L"CtrlVolAdjust", g_ctrlVolAdjust ? 1 : 0); break;
+        case 20: g_remoteServerOn = !g_remoteServerOn; RegSetDword(L"RemoteCompanion", g_remoteServerOn ? 1 : 0); if (g_remoteServerOn) RemoteServerStart(); else RemoteServerStop(); break;
+        case 23: DockSetSpaceAware(!DockGetSpaceAware()); break;
         }
     }
 }
@@ -17958,7 +18507,7 @@ static void ST_ApplyCycle(int tab, int row) {
         else if (row == 6) { g_fmMode = v; RegSetDword(L"FileManagerMode", (DWORD)v); }
         else if (row == 7) { g_lang = v; RegSetDword(L"Lang", (DWORD)v); LangApply(); }
         else if (row == 9) { if (v == 0) MenuSizeAuto(); else MenuSizeApply(MENU_PRESET_W[v - 1], MENU_PRESET_H[v - 1]); }
-        else if (row == 11) SetUIMode(v);                             // 4.19.0: classic / Metro / Windows 7
+        else if (row == 11) SetUIMode(v);                             // 4.19.0 / 4.59.0: all 7 layouts
         else if (row == 10) {                                       // 4.31.0: the Recent strip
             static const int rc[5] = { 0, 3, 6, 9, 12 };
             int nv = rc[v < 5 ? v : 2];
@@ -17971,13 +18520,19 @@ static void ST_ApplyCycle(int tab, int row) {
         if (row == 0) SetBarHeight(bh[v], true);
         else if (row == 1) { g_barTop = v == 0; RegSetDword(L"BarTop", g_barTop ? 1 : 0); ApplyBarSettings(); }
         else if (row == 5) VdSetCount(v + 1);
+    } else if (tab == 2) {
+        if (row == 18) { g_islandPos = v; RegSetDword(L"IslandPos", (DWORD)v); ApplyIslandVisuals(); }
+        else if (row == 19) { g_islandStyle = v; RegSetDword(L"IslandStyle", (DWORD)v); ApplyIslandVisuals(); }
+        else if (row == 21) DockSetStyle(v);
+        else if (row == 22) DockSetEdge(v);
     }
 }
 static void ST_Run(int tab, int row) {
     if (tab == 4) {           // About: the buttons
         if (row == 0) ShowAbout();
         else if (row == 1) { wchar_t lp[MAX_PATH]; if (LogFilePath(L"crash.log", lp)) { std::wstring a = L"\"" + std::wstring(lp) + L"\""; ShellExecuteW(nullptr, L"open", L"notepad.exe", a.c_str(), nullptr, SW_SHOWNORMAL); } }
-        else if (row == 2) { HideSettings(); RequestRestart(); }
+        else if (row == 2) { HideSettings(); ShowTour(); }
+        else if (row == 3) { HideSettings(); RequestRestart(); }
         return;
     }
     if (tab == 3) {           // Keys: the last row resets everything, the others start a capture
@@ -18030,7 +18585,7 @@ static int ST_Hit(int x, int y) {
         }
         return -1;
     }
-    if (g_setTab == 4) { for (int i = 0; i < 3; ++i) { int ry = ST_TOP + 118 + i * 40; if (y >= ry && y < ry + 30) return i; } return -1; }
+    if (g_setTab == 4) { for (int i = 0; i < 4; ++i) { int ry = ST_TOP + 132 + i * 38; if (y >= ry && y < ry + 30) return i; } return -1; }
     int n = ST_NRows(g_setTab);
     for (int i = 0; i < n; ++i) {
         int ry = ST_TOP + i * ST_ROWH - g_setScroll;
@@ -18319,12 +18874,13 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 { EnterCriticalSection(&g_startCs); nStart = (unsigned)g_startIdx.size(); LeaveCriticalSection(&g_startCs); }
                 std::wstring body = std::wstring(L"StarDesktop ") + MS_VER_WSTR + L"   (built " + MS_WIDEN(__DATE__) + L")\n" +
                     L"File search: voidtools Everything " + EverythingVersion() + (g_ev.mod ? L" (DLL loaded)" : L" (no DLL - the launcher offers to download it)") + L"\n" +
-                    L"Start-menu index: " + std::to_wstring(nStart) + L" programs" +
+                    L"Start-menu index: " + std::to_wstring(nStart) + L" programs\n" +
+                    L"Wi-Fi Remote Companion: " + (g_remoteServerOn ? (L"http://" + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973/ (active)") : L"off (enable in Desktop tab)") +
                     (ShellRegisteredOurs() ? L"\nRegistered as the Windows shell: yes (this user)" : L"\nRegistered as the Windows shell: no");
-                DrawTextC(g, body, C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)(ST_TOP), (REAL)(StW() - ST_TABW - 28), 116.f), 9.5f, false, StringAlignmentNear, true);
-                static const int btns[3] = { T_A_ABOUT, T_A_LOG, T_A_RESTART };
-                for (int i = 0; i < 3; ++i) {
-                    int ry = ST_TOP + 118 + i * 40;
+                DrawTextC(g, body, C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)(ST_TOP), (REAL)(StW() - ST_TABW - 28), 126.f), 9.5f, false, StringAlignmentNear, true);
+                static const int btns[4] = { T_A_ABOUT, T_A_LOG, T_A_TOUR, T_A_RESTART };
+                for (int i = 0; i < 4; ++i) {
+                    int ry = ST_TOP + 132 + i * 38;
                     bool hot = g_setHot == i;
                     if (hot) FillRectC(g, C_HOVER, ST_TABW + 10, ry, StW() - ST_TABW - 26, 30);
                     { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry, StW() - ST_TABW - 27, 29); }
@@ -22405,6 +22961,12 @@ static void DockPlace(bool show) {
     InvalidateRect(Dk().wnd, nullptr, FALSE);
 }
 static void DockRefresh() { DockSave(); if (Dk().on) DockPlace(false); }
+static int  DockGetStyle() { return Dk().style; }
+static void DockSetStyle(int s) { Dk().style = (s >= 0 && s <= 3) ? s : 0; DockRefresh(); }
+static int  DockGetEdge() { return Dk().edge; }
+static void DockSetEdge(int e) { Dk().edge = (e >= 0 && e <= 3) ? e : 0; Dk().floating = false; DockRefresh(); }
+static bool DockGetSpaceAware() { return Dk().spaceAware; }
+static void DockSetSpaceAware(bool on) { Dk().spaceAware = on; DockRefresh(); }
 static void DockShow(bool on) {                             // one dock
     Dk().on = on;
     if (!Dk().wnd) return;
@@ -24851,7 +25413,7 @@ static const wchar_t* TOUR_TABS[5] = {
     L"Start menu",
     L"Taskbar & desktop",
     L"Appearance",
-    L"Dock & tools"
+    L"Dock & OpenPixel"
 };
 
 static const COLORREF TOUR_ACCENTS[7] = {
@@ -24874,12 +25436,12 @@ static std::wstring TourBind(const wchar_t* key) {              // the live bind
 }
 
 static RECT TourCloseRect() {
-    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    int w = g_tourW > 0 ? g_tourW : Sc(680);
     RECT r = { w - Sc(38), Sc(14), w - Sc(14), Sc(38) };
     return r;
 }
 static RECT TourTabRect(int page) {
-    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    int w = g_tourW > 0 ? g_tourW : Sc(680);
     int gap = Sc(5), pad = Sc(16);
     int tabW = (w - 2 * pad - (TOUR_PAGES - 1) * gap) / TOUR_PAGES;
     int x = pad + page * (tabW + gap);
@@ -24887,12 +25449,12 @@ static RECT TourTabRect(int page) {
     return r;
 }
 static RECT TourBackBtnRect() {
-    int w = g_tourW > 0 ? g_tourW : Sc(640), h = g_tourH > 0 ? g_tourH : Sc(460);
+    int w = g_tourW > 0 ? g_tourW : Sc(680), h = g_tourH > 0 ? g_tourH : Sc(510);
     RECT r = { w - Sc(224), h - Sc(44), w - Sc(124), h - Sc(14) };
     return r;
 }
 static RECT TourNextBtnRect() {
-    int w = g_tourW > 0 ? g_tourW : Sc(640), h = g_tourH > 0 ? g_tourH : Sc(460);
+    int w = g_tourW > 0 ? g_tourW : Sc(680), h = g_tourH > 0 ? g_tourH : Sc(510);
     RECT r = { w - Sc(114), h - Sc(44), w - Sc(14), h - Sc(14) };
     return r;
 }
@@ -24902,20 +25464,20 @@ static RECT TourBtnRect() {   // backward compatibility for STRenderTour
 
 enum TourTask { TOUR_SETTINGS, TOUR_FILE_MANAGER, TOUR_QUICK_SETTINGS };
 static RECT TourTaskRect(int task) {
-    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    int w = g_tourW > 0 ? g_tourW : Sc(680);
     int y = Sc(124 + 51 * task);
     return { Sc(18), y, w - Sc(18), y + Sc(44) };
 }
 static RECT TourSkipRect() {
-    int h = g_tourH > 0 ? g_tourH : Sc(460);
+    int h = g_tourH > 0 ? g_tourH : Sc(510);
     return { Sc(18), h - Sc(44), Sc(94), h - Sc(14) };
 }
 
 static RECT TourMenuCardRect(int idx) {
-    int w = g_tourW > 0 ? g_tourW : Sc(640);
+    int w = g_tourW > 0 ? g_tourW : Sc(680);
     int pad = Sc(16), gapX = Sc(12), gapY = Sc(8);
     int colW = (w - 2 * pad - gapX) / 2;
-    int rowH = Sc(74);
+    int rowH = Sc(66);
     int col = idx % 2;
     int row = idx / 2;
     int x = pad + col * (colW + gapX);
@@ -24943,7 +25505,7 @@ static void TourDrawPill(Graphics& g, const wchar_t* text, RECT r, bool active, 
 }
 
 static void TourPaint(HDC dc) {
-    int w = g_tourW > 0 ? g_tourW : Sc(640), h = g_tourH > 0 ? g_tourH : Sc(460);
+    int w = g_tourW > 0 ? g_tourW : Sc(680), h = g_tourH > 0 ? g_tourH : Sc(510);
     HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, w, h); HGDIOBJ old = SelectObject(mem, bmp);
     {
         Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
@@ -24953,7 +25515,7 @@ static void TourPaint(HDC dc) {
 
         // Window header
         DrawTextC(g, L"Welcome to StarDesktop", RGB(240, 244, 250), RectF((REAL)Sc(18), (REAL)Sc(12), (REAL)(w - Sc(70)), (REAL)Sc(26)), 13.5f, true);
-        DrawTextC(g, L"Try a common task or use the tabs to personalize your desktop.", RGB(150, 162, 178),
+        DrawTextC(g, L"Try a quick action or explore the tabs to customize layouts, ExtraDock, widgets, and OpenPixel glass.", RGB(150, 162, 178),
                   RectF((REAL)Sc(18), (REAL)Sc(38), (REAL)(w - Sc(70)), (REAL)Sc(18)), 8.5f);
 
         // Top right close button (X)
@@ -24983,9 +25545,9 @@ static void TourPaint(HDC dc) {
                       RectF((REAL)Sc(18), (REAL)Sc(101), (REAL)(w - Sc(36)), (REAL)Sc(20)), 9.f);
             const wchar_t* titles[TOUR_TASKS] = { L"Open Settings", L"Choose a file manager", L"Open Quick Settings" };
             const wchar_t* descriptions[TOUR_TASKS] = {
-                L"Press F2 on the desktop. Drag a window edge to make more room.",
-                L"Pick an app for opening folders and using the file-manager shortcut.",
-                L"Adjust Windows volume or brightness and control the current track."
+                L"Configure themes, ExtraDock, OpenPixel glass, startup, hotkeys, and caches.",
+                L"Pick an app for Win+E and opening folders from the StarDesktop desktop.",
+                L"Adjust Windows volume or brightness, Wi-Fi, Night Light, and media playback."
             };
             for (int i = 0; i < TOUR_TASKS; ++i) {
                 RECT rect = TourTaskRect(i);
@@ -25000,26 +25562,43 @@ static void TourPaint(HDC dc) {
                 DrawTextC(g, L"\u203A", RGB(230, 238, 247),
                           RectF((REAL)rect.right - Sc(32), (REAL)rect.top, (REAL)Sc(28), (REAL)(rect.bottom - rect.top)), 15.f, true, StringAlignmentCenter);
             }
-            const std::wstring shortcuts = L"Vol: Ctrl+\u2190 / \u2192  |  Search: Alt+Space  |  Guide: F2  |  Files: " + TourBind(L"HkFileManager") + L"  |  Snaps: Win+Z";
-            DrawTextC(g, shortcuts, RGB(180, 192, 208),
-                      RectF((REAL)Sc(18), (REAL)Sc(277), (REAL)(w - Sc(36)), (REAL)Sc(20)), 8.5f);
-            DrawTextC(g, L"Launch on Windows startup & auto-search on launch are available in Settings. Press F2 anytime for this guide.",
-                      RGB(160, 172, 188), RectF((REAL)Sc(18), (REAL)Sc(300), (REAL)(w - Sc(36)), (REAL)Sc(22)), 8.5f);
+            const std::wstring shortcuts = L"Widgets: Win+W / Ctrl+Alt+W  |  Settings: Win+Shift+I  |  Vol: Ctrl+\u2190/\u2192  |  Search: Alt+Space  |  Cheat Sheet: Win+?";
+            DrawTextC(g, shortcuts, RGB(195, 208, 224),
+                      RectF((REAL)Sc(18), (REAL)Sc(280), (REAL)(w - Sc(36)), (REAL)Sc(20)), 8.3f);
+            if (h >= Sc(460)) {
+                int boxY = Sc(306), boxH = h - Sc(54) - boxY;
+                FillRectC(g, C_CONTROL, Sc(18), boxY, w - Sc(36), boxH, 100);
+                Pen bp(Color(45, 255, 255, 255), 1.f);
+                g.DrawRectangle(&bp, Sc(18), boxY, w - Sc(36) - 1, boxH - 1);
+                DrawTextC(g, L"New Highlights & Power Tips", RGB(235, 242, 250),
+                          RectF((REAL)Sc(30), (REAL)(boxY + Sc(8)), (REAL)(w - Sc(60)), (REAL)Sc(18)), 9.f, true);
+                const wchar_t* tips[4] = {
+                    L"\u2022  Add Widgets Fast: Press Win+W (or Ctrl+Alt+W) or drag blank desktop space, then hit 1\u20138.",
+                    L"\u2022  OpenPixel Notch & Glass: Win+Shift+N toggles Top Dynamic Island or Bottom Taskbar Notch.",
+                    L"\u2022  ExtraDock & File Shelf: Win+Shift+D toggles docks; right-click for themes, 4-edge snap, or Shelf.",
+                    L"\u2022  Wi-Fi Remote Companion: Control media & view live PC stats from your phone at port 8973."
+                };
+                for (int t = 0; t < 4; ++t) {
+                    DrawTextC(g, tips[t], RGB(168, 180, 196),
+                              RectF((REAL)Sc(30), (REAL)(boxY + Sc(30 + t * 24)), (REAL)(w - Sc(60)), (REAL)Sc(22)), 8.3f);
+                }
+            }
         } else if (g_tourPage == 1) {
-            // ---- Page 1: Start Menu Layout Selector (Live)
-            DrawTextC(g, L"Select your preferred Start Menu layout. Click any card to apply it instantly:", RGB(160, 172, 188),
+            // ---- Page 1: Start Menu Layout Selector (All 7 Live Layouts)
+            DrawTextC(g, L"Select any of the 7 Start Menu layouts. Click a card to apply it instantly:", RGB(160, 172, 188),
                       RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
             struct MenuCard { int mode; const wchar_t* title; const wchar_t* desc; };
-            const MenuCard cards[6] = {
-                { 5, L"\u229E  Windows 11 Centered", L"Modern centered card layout with pinned apps, recommendations, and search" },
-                { 2, L"\u229E  Windows 7 (OpenShell)", L"Classic dual-column start menu with jump lists, quick search, and Aero glass" },
-                { 3, L"\u229E  Windows XP Luna",     L"Two-tone Luna style start menu with pinned favorites and classic green orb" },
-                { 4, L"\u229E  Windows Vista Aero",    L"Sleek Aero glass layout with integrated live search field and category links" },
-                { 1, L"\u229E  Metro Tablet Mode",     L"Full-screen responsive live tile layout optimized for touch and tablet mode" },
-                { 0, L"\u229E  Classic Minimalist",    L"Lightweight, distraction-free classic start menu for instant access" }
+            const MenuCard cards[7] = {
+                { 5, L"\u229E  Windows 11 Centered",  L"Modern centered card with pinned apps, recommended items, and search" },
+                { 6, L"\u229E  Windows 10 Live Tiles", L"Left navigation rail, alphabetical app list, and grouped live tiles" },
+                { 2, L"\u229E  Windows 7 (OpenShell)", L"Classic dual-column layout with jump lists, quick search, and glass" },
+                { 3, L"\u229E  Windows XP Luna",       L"Two-tone Luna blue start menu with pinned favorites and green orb" },
+                { 4, L"\u229E  Windows Vista Aero",    L"Dark Aero glass layout with integrated bottom search and system links" },
+                { 1, L"\u229E  Metro Tablet Mode",     L"Full-screen responsive tile grid with bokeh wallpaper for touch" },
+                { 0, L"\u229E  Classic Minimalist",    L"Lightweight single-column app list with Recent strip and instant search" }
             };
             int curMode = UIMode();
-            for (int i = 0; i < 6; ++i) {
+            for (int i = 0; i < 7; ++i) {
                 RECT crd = TourMenuCardRect(i);
                 bool active = (curMode == cards[i].mode);
                 GraphicsPath cp; RoundRectPath(cp, (REAL)crd.left, (REAL)crd.top, (REAL)(crd.right - crd.left), (REAL)(crd.bottom - crd.top), (REAL)Sc(8));
@@ -25031,39 +25610,52 @@ static void TourPaint(HDC dc) {
                     Pen bp(Color(45, 255, 255, 255), 1.0f); g.DrawPath(&bp, &cp);
                 }
                 DrawTextC(g, cards[i].title, active ? RGB(255, 255, 255) : RGB(230, 238, 248),
-                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(10)), (REAL)(crd.right - crd.left - Sc(90)), (REAL)Sc(22)), 10.0f, true);
+                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(8)), (REAL)(crd.right - crd.left - Sc(86)), (REAL)Sc(20)), 9.5f, true);
                 if (active) {
-                    RECT badge = { crd.right - Sc(76), crd.top + Sc(10), crd.right - Sc(10), crd.top + Sc(28) };
+                    RECT badge = { crd.right - Sc(72), crd.top + Sc(8), crd.right - Sc(10), crd.top + Sc(25) };
                     TourDrawPill(g, L"\u25CF Active", badge, true);
                 }
                 DrawTextC(g, cards[i].desc, RGB(145, 158, 175),
-                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(32)), (REAL)(crd.right - crd.left - Sc(24)), (REAL)Sc(36)), 8.5f);
+                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(29)), (REAL)(crd.right - crd.left - Sc(24)), (REAL)Sc(32)), 8.2f, false, StringAlignmentNear, true);
+            }
+            // 8th slot: quick tip card
+            {
+                RECT crd = TourMenuCardRect(7);
+                GraphicsPath cp; RoundRectPath(cp, (REAL)crd.left, (REAL)crd.top, (REAL)(crd.right - crd.left), (REAL)(crd.bottom - crd.top), (REAL)Sc(8));
+                SolidBrush b(Color(18, 255, 255, 255)); g.FillPath(&b, &cp);
+                Pen bp(Color(35, 255, 255, 255), 1.0f); g.DrawPath(&bp, &cp);
+                DrawTextC(g, L"\u2328  Tip: Win+Shift+U & Resize", RGB(210, 222, 236),
+                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(8)), (REAL)(crd.right - crd.left - Sc(24)), (REAL)Sc(20)), 9.2f, true);
+                DrawTextC(g, L"Press Win+Shift+U anytime to cycle all 7 layouts, or drag the bottom-right corner to resize.", RGB(145, 158, 175),
+                          RectF((REAL)(crd.left + Sc(12)), (REAL)(crd.top + Sc(29)), (REAL)(crd.right - crd.left - Sc(24)), (REAL)Sc(32)), 8.2f, false, StringAlignmentNear, true);
             }
         } else if (g_tourPage == 2) {
-            // ---- Page 2: Taskbar & Desktop Layout
-            DrawTextC(g, L"Configure taskbar screen edge, button alignment, and desktop icon organization:", RGB(160, 172, 188),
+            // ---- Page 2: Taskbar, Desktop & Startup Layout
+            DrawTextC(g, L"Configure taskbar placement, desktop organization, startup, and auto-search:", RGB(160, 172, 188),
                       RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
             struct OptRow { const wchar_t* label; const wchar_t* p1; const wchar_t* p2; bool act2; };
             const OptRow rows[] = {
-                { L"Taskbar Button Alignment:",   L"\u2B05 Left-Aligned",     L"\u23FA Centered (Win 11)", g_barCenter },
-                { L"Taskbar Screen Position:",     L"\u2B07 Bottom of Screen", L"\u2B06 Top of Screen",     g_barTop },
-                { L"Auto-hide Taskbar:",           L"Always Visible",          L"Auto-hide on Idle",        g_autoHide },
-                { L"Window Button Grouping:",      L"Group by Program",        L"One per Window",           !g_groupTasks },
-                { L"Desktop Icon Organization:",   L"Standard Grid",           L"Desktop Fences",           g_deskGroup == 4 }
+                { L"Taskbar Button Alignment:",    L"\u2B05 Left-Aligned",     L"\u23FA Centered (Win 11)", g_barCenter },
+                { L"Taskbar Screen Position:",      L"\u2B07 Bottom of Screen", L"\u2B06 Top of Screen",     g_barTop },
+                { L"Auto-hide Taskbar:",            L"Always Visible",          L"Auto-hide on Idle",        g_autoHide },
+                { L"Window Button Grouping:",       L"Group by Program",        L"One per Window",           !g_groupTasks },
+                { L"Desktop Icon Organization:",    L"Standard Grid",           L"Desktop Fences",           g_deskGroup == 4 },
+                { L"Launch on Windows Startup:",    L"Manual Launch",           L"Start with Windows",       AutoStartEnabled() },
+                { L"Auto-Focus Search on Launch:",  L"Search Off",              L"Focus Search Bar",         g_searchOnLaunch }
             };
-            int y0 = Sc(126);
-            for (int i = 0; i < 5; ++i) {
-                FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
-                DrawTextC(g, rows[i].label, RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(240), (REAL)Sc(22)), 9.5f, true);
-                RECT r1 = { w - Sc(310), y0 + Sc(8), w - Sc(165), y0 + Sc(36) };
-                RECT r2 = { w - Sc(155), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
+            int y0 = Sc(124);
+            for (int i = 0; i < 7; ++i) {
+                FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(40), 120);
+                DrawTextC(g, rows[i].label, RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(10)), (REAL)Sc(250), (REAL)Sc(20)), 9.2f, true);
+                RECT r1 = { w - Sc(326), y0 + Sc(6), w - Sc(176), y0 + Sc(34) };
+                RECT r2 = { w - Sc(166), y0 + Sc(6), w - Sc(28),  y0 + Sc(34) };
                 TourDrawPill(g, rows[i].p1, r1, !rows[i].act2);
                 TourDrawPill(g, rows[i].p2, r2, rows[i].act2);
-                y0 += Sc(49);
+                y0 += Sc(45);
             }
         } else if (g_tourPage == 3) {
-            // ---- Page 3: Theme, Glass & Appearance
-            DrawTextC(g, L"Personalize theme lightness, Aero glass translucency, and accent colors:", RGB(160, 172, 188),
+            // ---- Page 3: Theme, Glass & OpenPixel Surfaces
+            DrawTextC(g, L"Personalize theme lightness, Aero glass, accent colors, and OpenPixel surfaces:", RGB(160, 172, 188),
                       RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
             // Row 0: Theme Mode
             int y0 = Sc(126);
@@ -25077,7 +25669,7 @@ static void TourPaint(HDC dc) {
             TourDrawPill(g, L"\u21BB Sync Win", rT2, g_themeAutoSys);
 
             // Row 1: Aero Glass
-            y0 += Sc(49);
+            y0 += Sc(50);
             FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
             DrawTextC(g, L"Glass & Translucency:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(220), (REAL)Sc(22)), 9.5f, true);
             RECT rG0 = { w - Sc(290), y0 + Sc(8), w - Sc(155), y0 + Sc(36) };
@@ -25086,7 +25678,7 @@ static void TourPaint(HDC dc) {
             TourDrawPill(g, L"Aero Glass Blur", rG1, g_barAero);
 
             // Row 2: Accent Swatches
-            y0 += Sc(49);
+            y0 += Sc(50);
             FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(48), 120);
             DrawTextC(g, L"Accent Highlight Color:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(14)), (REAL)Sc(220), (REAL)Sc(22)), 9.5f, true);
             int swX = w - Sc(300), swY = y0 + Sc(9), swD = Sc(30);
@@ -25106,7 +25698,7 @@ static void TourPaint(HDC dc) {
             }
 
             // Row 3: Desktop Wallpaper Background
-            y0 += Sc(53);
+            y0 += Sc(54);
             FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
             DrawTextC(g, L"Desktop Background:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(200), (REAL)Sc(22)), 9.5f, true);
             RECT rW0 = { w - Sc(360), y0 + Sc(8), w - Sc(275), y0 + Sc(36) };
@@ -25117,34 +25709,77 @@ static void TourPaint(HDC dc) {
             TourDrawPill(g, L"Solid",     rW1, g_wallKind == 1);
             TourDrawPill(g, L"Gradient",  rW2, g_wallKind == 2);
             TourDrawPill(g, L"Bing Feed", rW3, g_wallKind == 3);
+
+            // Row 4: OpenPixel Glass Surface Style
+            y0 += Sc(50);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
+            DrawTextC(g, L"OpenPixel Glass Surface:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(210), (REAL)Sc(22)), 9.5f, true);
+            RECT rS0 = { w - Sc(360), y0 + Sc(8), w - Sc(254), y0 + Sc(36) };
+            RECT rS1 = { w - Sc(246), y0 + Sc(8), w - Sc(140), y0 + Sc(36) };
+            RECT rS2 = { w - Sc(132), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
+            TourDrawPill(g, L"Standard Dark", rS0, g_islandStyle == 0);
+            TourDrawPill(g, L"Liquid Glass",  rS1, g_islandStyle == 1);
+            TourDrawPill(g, L"Candy Glass",   rS2, g_islandStyle == 2);
         } else if (g_tourPage == 4) {
-            // ---- Page 4: Mac Dock & Power Tools
-            DrawTextC(g, L"Enable macOS-inspired desktop power tools, gestures, and settings:", RGB(160, 172, 188),
+            // ---- Page 4: ExtraDock, OpenPixel Notch & Wi-Fi Remote Companion
+            DrawTextC(g, L"Configure ExtraDock themes, 4-edge snapping, Dynamic Island / Notch, and Remote Deck:", RGB(160, 172, 188),
                       RectF((REAL)Sc(18), (REAL)Sc(104), (REAL)(w - Sc(36)), (REAL)Sc(18)), 8.5f);
-            struct DockRow { const wchar_t* label; const wchar_t* p1; const wchar_t* p2; bool on; };
-            const DockRow drows[] = {
-                { L"macOS Application Dock:",         L"Dock Disabled",   L"Dock Enabled",       DockAnyOn() },
-                { L"Parabolic Magnification Glide:",  L"Zoom Off",        L"Parabolic Zoom On",  Dk().mag },
-                { L"Dynamic Island Status Pill:",     L"Island Hidden",   L"Dynamic Island On",  g_islandOn },
-                { L"Live Taskbar Weather Chip:",      L"Weather Hidden",  L"Show Weather Chip",  g_barWeather }
-            };
-            int y0 = Sc(126);
-            for (int i = 0; i < 4; ++i) {
-                FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(44), 120);
-                DrawTextC(g, drows[i].label, RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(12)), (REAL)Sc(240), (REAL)Sc(22)), 9.5f, true);
-                RECT r1 = { w - Sc(290), y0 + Sc(8), w - Sc(155), y0 + Sc(36) };
-                RECT r2 = { w - Sc(145), y0 + Sc(8), w - Sc(28),  y0 + Sc(36) };
-                TourDrawPill(g, drows[i].p1, r1, !drows[i].on);
-                TourDrawPill(g, drows[i].p2, r2, drows[i].on);
-                y0 += Sc(49);
+            int y0 = Sc(124);
+
+            // Row 0: ExtraDock On/Off
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(42), 120);
+            DrawTextC(g, L"ExtraDock Floating Bar:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(11)), (REAL)Sc(220), (REAL)Sc(20)), 9.2f, true);
+            TourDrawPill(g, L"Dock Hidden",  { w - Sc(306), y0 + Sc(7), w - Sc(170), y0 + Sc(35) }, !DockAnyOn());
+            TourDrawPill(g, L"Dock Enabled", { w - Sc(162), y0 + Sc(7), w - Sc(28),  y0 + Sc(35) }, DockAnyOn());
+
+            // Row 1: ExtraDock Visual Theme (4 themes)
+            y0 += Sc(47);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(42), 120);
+            DrawTextC(g, L"ExtraDock Theme:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(11)), (REAL)Sc(180), (REAL)Sc(20)), 9.2f, true);
+            const wchar_t* dTh[4] = { L"Frosted", L"Liquid", L"Neon", L"Clean" };
+            for (int k = 0; k < 4; ++k) {
+                int bx = w - Sc(358) + k * Sc(84);
+                TourDrawPill(g, dTh[k], { bx, y0 + Sc(7), bx + Sc(78), y0 + Sc(35) }, DockGetStyle() == k);
             }
+
+            // Row 2: ExtraDock 4-Edge Snapping
+            y0 += Sc(47);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(42), 120);
+            DrawTextC(g, L"ExtraDock Edge Snap:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(11)), (REAL)Sc(180), (REAL)Sc(20)), 9.2f, true);
+            const wchar_t* dEd[4] = { L"Bottom", L"Top", L"Left", L"Right" };
+            for (int k = 0; k < 4; ++k) {
+                int bx = w - Sc(358) + k * Sc(84);
+                TourDrawPill(g, dEd[k], { bx, y0 + Sc(7), bx + Sc(78), y0 + Sc(35) }, DockGetEdge() == k);
+            }
+
+            // Row 3: Dynamic Island / Taskbar Notch
+            y0 += Sc(47);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(42), 120);
+            DrawTextC(g, L"Dynamic Island / Notch:", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(11)), (REAL)Sc(200), (REAL)Sc(20)), 9.2f, true);
+            TourDrawPill(g, L"Off",           { w - Sc(358), y0 + Sc(7), w - Sc(268), y0 + Sc(35) }, !g_islandOn);
+            TourDrawPill(g, L"Top Island",    { w - Sc(260), y0 + Sc(7), w - Sc(148), y0 + Sc(35) }, g_islandOn && g_islandPos == 0);
+            TourDrawPill(g, L"Taskbar Notch", { w - Sc(140), y0 + Sc(7), w - Sc(28),  y0 + Sc(35) }, g_islandOn && g_islandPos == 1);
+
+            // Row 4: Wi-Fi Remote Companion
+            y0 += Sc(47);
+            FillRectC(g, C_CONTROL, Sc(18), y0, w - Sc(36), Sc(42), 120);
+            DrawTextC(g, L"Wi-Fi Remote Deck (:8973):", RGB(235, 242, 250), RectF((REAL)Sc(30), (REAL)(y0 + Sc(11)), (REAL)Sc(220), (REAL)Sc(20)), 9.2f, true);
+            TourDrawPill(g, L"Server Off",    { w - Sc(306), y0 + Sc(7), w - Sc(170), y0 + Sc(35) }, !g_remoteServerOn);
+            TourDrawPill(g, L"Server Active", { w - Sc(162), y0 + Sc(7), w - Sc(28),  y0 + Sc(35) }, g_remoteServerOn);
+
+            // Drag-to-Create Widgets + Remote Deck hint
+            y0 += Sc(48);
+            std::wstring tipLine = L"Drag blank desktop space (or Alt+drag) to create widgets.  Phone Deck: http://" +
+                (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973/";
+            DrawTextC(g, tipLine, RGB(165, 180, 198), RectF((REAL)Sc(20), (REAL)y0, (REAL)(w - Sc(40)), (REAL)Sc(20)), 8.2f);
+
             // Full settings window button
-            RECT setBtn = { Sc(18), y0 + Sc(6), w - Sc(18), y0 + Sc(44) };
+            RECT setBtn = { Sc(18), y0 + Sc(24), w - Sc(18), y0 + Sc(60) };
             GraphicsPath sbp; RoundRectPath(sbp, (REAL)setBtn.left, (REAL)setBtn.top, (REAL)(setBtn.right - setBtn.left), (REAL)(setBtn.bottom - setBtn.top), (REAL)Sc(8));
             SolidBrush sbb(Color(45, 255, 255, 255)); g.FillPath(&sbb, &sbp);
             Pen sbpPen(ToColor(C_ACCENT), 1.2f); g.DrawPath(&sbpPen, &sbp);
-            DrawTextC(g, L"\u2699  Open Complete Settings Window (Flyouts, Hotkeys, Widgets & Caches)", RGB(255, 255, 255),
-                      RectF((REAL)setBtn.left, (REAL)setBtn.top, (REAL)(setBtn.right - setBtn.left), (REAL)(setBtn.bottom - setBtn.top)), 9.5f, true, StringAlignmentCenter);
+            DrawTextC(g, L"\u2699  Open Complete Settings Window (Themes, Hotkeys, ExtraDock, OpenPixel & Caches)", RGB(255, 255, 255),
+                      RectF((REAL)setBtn.left, (REAL)setBtn.top, (REAL)(setBtn.right - setBtn.left), (REAL)(setBtn.bottom - setBtn.top)), 9.2f, true, StringAlignmentCenter);
         }
 
         TourDrawPill(g, L"Skip", TourSkipRect(), false);
@@ -25194,7 +25829,7 @@ static void ShowTour(int page) {
     }
     if (page >= 0 && page < TOUR_PAGES) g_tourPage = page;
     g_tourTask = -1;
-    int w = Sc(640), h = Sc(460); g_tourW = w; g_tourH = h; g_tourBtn = 0;
+    int w = Sc(680), h = Sc(510); g_tourW = w; g_tourH = h; g_tourBtn = 0;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
     if (!g_tourWnd) g_tourWnd = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_TOUR, L"", WS_POPUP, 0, 0, 1, 1, nullptr, nullptr, g_inst, nullptr);
     if (g_tourWnd) {
@@ -25237,7 +25872,7 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_LBUTTONUP: {
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
         g_tourBtn = 0;
-        int winW = g_tourW > 0 ? g_tourW : Sc(640);
+        int winW = g_tourW > 0 ? g_tourW : Sc(680);
 
         // Top right close button
         RECT cr = TourCloseRect();
@@ -25271,18 +25906,18 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (PtInRect(&task, pt)) { TourOpenTask(i); return 0; }
             }
         } else if (g_tourPage == 1) {
-            // Start Menu Style Cards
-            static const int modes[6] = { 5, 2, 3, 4, 1, 0 };
-            for (int i = 0; i < 6; ++i) {
+            // Start Menu Style Cards (all 7 layouts)
+            static const int modes[7] = { 5, 6, 2, 3, 4, 1, 0 };
+            for (int i = 0; i < 7; ++i) {
                 RECT crd = TourMenuCardRect(i);
                 if (PtInRect(&crd, pt)) { SetUIMode(modes[i]); InvalidateRect(h, nullptr, FALSE); return 0; }
             }
         } else if (g_tourPage == 2) {
-            // Taskbar & Desktop options
-            int y0 = Sc(126);
-            for (int i = 0; i < 5; ++i) {
-                RECT r1 = { winW - Sc(310), y0 + Sc(8), winW - Sc(165), y0 + Sc(36) };
-                RECT r2 = { winW - Sc(155), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
+            // Taskbar, Desktop & Startup options
+            int y0 = Sc(124);
+            for (int i = 0; i < 7; ++i) {
+                RECT r1 = { winW - Sc(326), y0 + Sc(6), winW - Sc(176), y0 + Sc(34) };
+                RECT r2 = { winW - Sc(166), y0 + Sc(6), winW - Sc(28),  y0 + Sc(34) };
                 if (PtInRect(&r1, pt) || PtInRect(&r2, pt)) {
                     bool choose2 = PtInRect(&r2, pt);
                     if (i == 0) { g_barCenter = choose2; RegSetDword(L"BarCenter", g_barCenter ? 1 : 0); InvalidateBar(); }
@@ -25290,13 +25925,15 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     else if (i == 2) { g_autoHide = choose2; RegSetDword(L"AutoHide", g_autoHide ? 1 : 0); ApplyBarSettings(); }
                     else if (i == 3) { g_groupTasks = !choose2; RegSetDword(L"GroupTasks", g_groupTasks ? 1 : 0); RefreshTasks(); InvalidateBar(); }
                     else if (i == 4) { g_deskGroup = choose2 ? 4 : 0; RegSetDword(L"DeskGroup", g_deskGroup); EnumDesktop(g_desktop); InvalidateRect(g_desktop, nullptr, FALSE); }
+                    else if (i == 5) { AutoStartSet(choose2); }
+                    else if (i == 6) { g_searchOnLaunch = choose2; RegSetDword(L"SearchOnLaunch", g_searchOnLaunch ? 1 : 0); }
                     InvalidateRect(h, nullptr, FALSE);
                     return 0;
                 }
-                y0 += Sc(49);
+                y0 += Sc(45);
             }
         } else if (g_tourPage == 3) {
-            // Theme, Glass & Appearance
+            // Theme, Glass & OpenPixel Surfaces
             int y0 = Sc(126);
             // Row 0: Theme Lightness
             RECT rT0 = { winW - Sc(350), y0 + Sc(8), winW - Sc(240), y0 + Sc(36) };
@@ -25307,7 +25944,7 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (PtInRect(&rT2, pt)) { g_themeAutoSys = true; RegSetDword(L"ThemeAutoSys", 1); ThemeAutoSysCheck(); ApplyPalette(); RefreshTheme(); InvalidateBar(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
 
             // Row 1: Aero Glass
-            y0 += Sc(49);
+            y0 += Sc(50);
             RECT rG0 = { winW - Sc(290), y0 + Sc(8), winW - Sc(155), y0 + Sc(36) };
             RECT rG1 = { winW - Sc(145), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
             if (PtInRect(&rG0, pt) || PtInRect(&rG1, pt)) {
@@ -25317,7 +25954,7 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
 
             // Row 2: Accent Swatches
-            y0 += Sc(49);
+            y0 += Sc(50);
             int swX = winW - Sc(300), swY = y0 + Sc(9), swD = Sc(30);
             for (int k = 0; k < 7; ++k) {
                 RECT sr = { swX, swY, swX + swD, swY + swD };
@@ -25331,7 +25968,7 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
 
             // Row 3: Desktop Background
-            y0 += Sc(53);
+            y0 += Sc(54);
             RECT rW0 = { winW - Sc(360), y0 + Sc(8), winW - Sc(275), y0 + Sc(36) };
             RECT rW1 = { winW - Sc(270), y0 + Sc(8), winW - Sc(190), y0 + Sc(36) };
             RECT rW2 = { winW - Sc(185), y0 + Sc(8), winW - Sc(105), y0 + Sc(36) };
@@ -25340,24 +25977,58 @@ static LRESULT CALLBACK TourProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (PtInRect(&rW1, pt)) { g_wallKind = 1; RegSetDword(L"WallKind", 1); FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
             if (PtInRect(&rW2, pt)) { g_wallKind = 2; RegSetDword(L"WallKind", 2); FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
             if (PtInRect(&rW3, pt)) { g_wallKind = 3; RegSetDword(L"WallKind", 3); FreeWallCache(); FeedStart(false); InvalidateRect(g_desktop, nullptr, FALSE); InvalidateRect(h, nullptr, FALSE); return 0; }
+
+            // Row 4: OpenPixel Glass Surface Style
+            y0 += Sc(50);
+            RECT rS0 = { winW - Sc(360), y0 + Sc(8), winW - Sc(254), y0 + Sc(36) };
+            RECT rS1 = { winW - Sc(246), y0 + Sc(8), winW - Sc(140), y0 + Sc(36) };
+            RECT rS2 = { winW - Sc(132), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
+            if (PtInRect(&rS0, pt)) { g_islandStyle = 0; RegSetDword(L"IslandStyle", 0); ApplyIslandVisuals(); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rS1, pt)) { g_islandStyle = 1; RegSetDword(L"IslandStyle", 1); ApplyIslandVisuals(); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rS2, pt)) { g_islandStyle = 2; RegSetDword(L"IslandStyle", 2); ApplyIslandVisuals(); InvalidateRect(h, nullptr, FALSE); return 0; }
         } else if (g_tourPage == 4) {
-            // Mac Dock & Power Tools
-            int y0 = Sc(126);
-            for (int i = 0; i < 4; ++i) {
-                RECT r1 = { winW - Sc(290), y0 + Sc(8), winW - Sc(155), y0 + Sc(36) };
-                RECT r2 = { winW - Sc(145), y0 + Sc(8), winW - Sc(28),  y0 + Sc(36) };
-                if (PtInRect(&r1, pt) || PtInRect(&r2, pt)) {
-                    bool turnOn = PtInRect(&r2, pt);
-                    if (i == 0) { DockShowAll(turnOn); }
-                    else if (i == 1) { Dk().mag = turnOn; DockRefresh(); }
-                    else if (i == 2) { SetIslandOn(turnOn); }
-                    else if (i == 3) { g_barWeather = turnOn; RegSetDword(L"BarWeather", g_barWeather ? 1 : 0); InvalidateBar(); }
-                    InvalidateRect(h, nullptr, FALSE);
-                    return 0;
-                }
-                y0 += Sc(49);
+            // ExtraDock, OpenPixel Notch & Wi-Fi Remote Companion
+            int y0 = Sc(124);
+            // Row 0: ExtraDock On/Off
+            RECT d0 = { winW - Sc(306), y0 + Sc(7), winW - Sc(170), y0 + Sc(35) };
+            RECT d1 = { winW - Sc(162), y0 + Sc(7), winW - Sc(28),  y0 + Sc(35) };
+            if (PtInRect(&d0, pt)) { DockShowAll(false); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&d1, pt)) { DockShowAll(true);  InvalidateRect(h, nullptr, FALSE); return 0; }
+
+            // Row 1: ExtraDock Visual Theme
+            y0 += Sc(47);
+            for (int k = 0; k < 4; ++k) {
+                int bx = winW - Sc(358) + k * Sc(84);
+                RECT tr = { bx, y0 + Sc(7), bx + Sc(78), y0 + Sc(35) };
+                if (PtInRect(&tr, pt)) { DockSetStyle(k); InvalidateRect(h, nullptr, FALSE); return 0; }
             }
-            RECT setBtn = { Sc(18), y0 + Sc(6), winW - Sc(18), y0 + Sc(44) };
+
+            // Row 2: ExtraDock 4-Edge Snapping
+            y0 += Sc(47);
+            for (int k = 0; k < 4; ++k) {
+                int bx = winW - Sc(358) + k * Sc(84);
+                RECT er = { bx, y0 + Sc(7), bx + Sc(78), y0 + Sc(35) };
+                if (PtInRect(&er, pt)) { DockSetEdge(k); InvalidateRect(h, nullptr, FALSE); return 0; }
+            }
+
+            // Row 3: Dynamic Island / Taskbar Notch
+            y0 += Sc(47);
+            RECT i0 = { winW - Sc(358), y0 + Sc(7), winW - Sc(268), y0 + Sc(35) };
+            RECT i1 = { winW - Sc(260), y0 + Sc(7), winW - Sc(148), y0 + Sc(35) };
+            RECT i2 = { winW - Sc(140), y0 + Sc(7), winW - Sc(28),  y0 + Sc(35) };
+            if (PtInRect(&i0, pt)) { SetIslandOn(false); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&i1, pt)) { g_islandPos = 0; RegSetDword(L"IslandPos", 0); SetIslandOn(true); ApplyIslandVisuals(); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&i2, pt)) { g_islandPos = 1; RegSetDword(L"IslandPos", 1); SetIslandOn(true); ApplyIslandVisuals(); InvalidateRect(h, nullptr, FALSE); return 0; }
+
+            // Row 4: Wi-Fi Remote Companion
+            y0 += Sc(47);
+            RECT rc0 = { winW - Sc(306), y0 + Sc(7), winW - Sc(170), y0 + Sc(35) };
+            RECT rc1 = { winW - Sc(162), y0 + Sc(7), winW - Sc(28),  y0 + Sc(35) };
+            if (PtInRect(&rc0, pt)) { g_remoteServerOn = false; RegSetDword(L"RemoteCompanion", 0); RemoteServerStop(); InvalidateRect(h, nullptr, FALSE); return 0; }
+            if (PtInRect(&rc1, pt)) { g_remoteServerOn = true;  RegSetDword(L"RemoteCompanion", 1); RemoteServerStart(); InvalidateRect(h, nullptr, FALSE); return 0; }
+
+            y0 += Sc(48);
+            RECT setBtn = { Sc(18), y0 + Sc(24), winW - Sc(18), y0 + Sc(60) };
             if (PtInRect(&setBtn, pt)) {
                 TourDone();
                 ShowSettings(0);
@@ -27283,6 +27954,8 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_ICONCACHE: IconCacheFlush(); return 0;
     case WM_APP_NEWTEXT: NewTextDocument(); return 0;
     case WM_APP_TERM: OpenTerminal(); return 0;                                 // 4.36.0: Ctrl+Alt+T
+    case WM_APP_WIDGETPICK: ShowWidgetPicker(g_desktop); return 0;             // 4.59.0: Ctrl+Alt+W
+    case WM_APP_SETTINGS: ShowSettings(); return 0;                            // 4.59.0: Ctrl+Alt+S
     case WM_APP_INSTOFF: InstantPower(0); return 0;                            // 4.54.0: Ctrl+Shift+T
     case WM_APP_INSTRST: InstantPower(1); return 0;                            // 4.54.0: Ctrl+Shift+R
     case WM_APP_SECREBUILD: SecRebuild(); return 0;
@@ -32728,6 +33401,18 @@ static int RunSelfTest() {
         bool canOk = (g_islandStyle == 2);
         g_islandStyle = oldStyle;
         STCheck(liqOk && canOk, L"4.59.0 OpenPixel surface themes: Liquid Glass (specular rim) and Candy Glass (vibrant tint)", L"");
+
+        // 4. Visual Widget Picker geometry, interactive widget actions, and live template tokens
+        RECT wp0 = WPickCardRect(0, Sc(496)), wp7 = WPickCardRect(7, Sc(496));
+        bool pickerGeom = (wp0.right > wp0.left) && (wp7.top > wp0.bottom);
+        CwWidget actW;
+        CwParseLine(L"action=media", actW); bool actMedia = (actW.action == 4);
+        CwParseLine(L"action=focus", actW); bool actFocus = (actW.action == 5);
+        CwParseLine(L"action=weather", actW); bool actWx = (actW.action == 6);
+        std::wstring exFocus = CwExpand(L"%focus%", actW);
+        bool tokOk = (exFocus.find(L":") != std::wstring::npos && exFocus.find(L"%focus%") == std::wstring::npos);
+        STCheck(pickerGeom && actMedia && actFocus && actWx && tokOk,
+                L"4.59.0 Visual Widget Picker geometry, live tokens (%media%/%weather%/%focus%), and interactive actions", exFocus);
     }
 
     STAdd(L"");
@@ -32889,7 +33574,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
 
     const wchar_t* barClass = CLS_BAR;
     if (!FindWindowW(L"Shell_TrayWnd", nullptr)) { barClass = L"Shell_TrayWnd"; g_trayOwner = true; }     // taskbar class programs look for to add tray icons
-    RegClass(CLS_ISLAND, IslandProc); RegClass(CLS_DESK, DeskProc, CS_DBLCLKS); RegClass(barClass, BarProc, CS_DBLCLKS); RegClass(CLS_MENU, MenuProc); RegClass(CLS_THUMB, ThumbProc); RegClass(CLS_PEEK, PeekProc); RegClass(CLS_SET, SetProc); RegClass(CLS_NOTIF, NotifPanelProc);
+    RegClass(CLS_ISLAND, IslandProc); RegClass(CLS_WPICK, WPickProc); RegClass(CLS_DESK, DeskProc, CS_DBLCLKS); RegClass(barClass, BarProc, CS_DBLCLKS); RegClass(CLS_MENU, MenuProc); RegClass(CLS_THUMB, ThumbProc); RegClass(CLS_PEEK, PeekProc); RegClass(CLS_SET, SetProc); RegClass(CLS_NOTIF, NotifPanelProc);
     RegClass(CLS_SWITCH, SwitchProc); RegClass(CLS_SNAP, SnapProc); RegClass(CLS_SNAPPV, SnapPvProc); RegClass(CLS_SNAPBAR, SnapBarProc); RegClass(CLS_SHORTCUTS, ShortcutsProc); RegClass(CLS_CAL, CalProc); RegClass(CLS_QS, QsProc); RegClass(CLS_LOOK, BarLookProc); RegClass(CLS_TIP, TipProc); RegClass(CLS_SECBAR, SecProc); RegClass(CLS_SECWALL, SecWallProc); RegClass(CLS_QL, QlProc, CS_DBLCLKS); RegClass(CLS_NOTE, NoteProc); RegClass(CLS_DOCK, DockProc); RegClass(CLS_SKIN, SkinProc); RegClass(CLS_LP, LpProc); RegClass(CLS_MC, McProc, CS_DBLCLKS); RegClass(CLS_ZONES, ZoneProc); RegClass(CLS_SNIP, SnipProc, CS_DBLCLKS); RegClass(CLS_RULE, RuleProc); RegClass(CLS_TOUR, TourProc); RegClass(CLS_CHEV, ChevProc); RegClass(CLS_FAN, FanProc); RegClass(CLS_GENIE, GenieProc); RegClass(CLS_TRAYOVERFLOW, TrayOverflowProc);   // 4.22.0: the dock, 4.24.0: floating widget skins, 4.26.0: the launchpad, 4.29.0: import preview, 4.31.0: the string editor, the snippets and the window rules, 4.34.0: the first-run tour and the chevron peek; 4.48.0: tray overflow
     RegClass(L"TrayNotifyWnd", StubProc); RegClass(L"TrayClockWClass", StubProc); RegClass(L"ReBarWindow32", StubProc); RegClass(L"MSTaskSwWClass", StubProc);
 
