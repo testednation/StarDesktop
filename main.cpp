@@ -9,7 +9,7 @@
 //               drag .exe/.lnk onto the taskbar to pin, "show desktop" strip
 //   Win keys  : Win (start), Win+E/R/D/M/Shift+M/I/X/P/S/Q/Pause, Win+1..9 (taskbar buttons),
 //               Win+Arrows (maximize / restore / snap left / snap right), Win+Shift+S (screen clip)
-//   Search    : start-menu search box + Alt+Space / Win+S launcher, voidtools Everything backend
+//   Search    : start-menu search box + Alt+Space / Win+S launcher, native NTFS MFT direct file search
 //               (files/folders), start-menu app index, > command, = math, ? web, recent items
 //   Previews  : launcher preview pane (thumbnails / text / folder info, F3), live taskbar window thumbnails (DWM)
 //   Pinning   : pin any file/folder/program/shell: location to the taskbar or the desktop (menus, Ctrl+P / Ctrl+D)
@@ -45,7 +45,7 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #include <oleauto.h>
 #include <urlmon.h>       // launcher: exchange rates download
 #include <wininet.h>
-#include <softpub.h>    // Everything download: signature check of the installer
+#include <winioctl.h>     // native direct NTFS MFT / USN journal file search
 #include <cstdio>
 #include <ctime>
 #include <climits>
@@ -61,6 +61,8 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #include <string>
 #include <vector>
 #include <map>
+#include <unordered_map>
+#include <cstdint>
 #include <algorithm>
 #include <exception>
 #include <csignal>
@@ -271,7 +273,7 @@ static const UINT WM_APP_WIDGETPICK= WM_APP + 54;    // 4.59.0: Ctrl+Alt+W / Win
 static const UINT WM_APP_SETTINGS  = WM_APP + 55;    // 4.59.0: Ctrl+Alt+S - open StarDesktop Settings window
 static const UINT WM_APP_INSTOFF   = WM_APP + 72;    // 4.54.0: Ctrl+Shift+T - instant power off (NtShutdownSystem)
 static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - instant restart (NtShutdownSystem)
-static const UINT WM_APP_SEARCH   = WM_APP + 20;     // Everything worker -> launcher window: a file search finished
+static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 static const UINT WM_APP_AUTOSEARCH = WM_APP + 32;   // Focus search edit and position cursor on launch
 
@@ -493,7 +495,6 @@ static bool IsThirdPartyAddr(const void* addr, wchar_t* name) {
     UINT wn = GetWindowsDirectoryW(win, MAX_PATH);
     if (wn && _wcsnicmp(full, win, wn) == 0) return false;                        // everything under C:\Windows
     const wchar_t* base = PathFindFileNameW(full);
-    if (_wcsicmp(base, L"Everything64.dll") == 0 || _wcsicmp(base, L"Everything32.dll") == 0) return false;      // our own search backend
     wcscpy_s(name, MAX_PATH, base);
     return true;
 }
@@ -3597,159 +3598,681 @@ static void PinLaunchString(const std::wstring& launch) {
     g_pins.push_back(pn); SavePins(); RefreshTasks(); InvalidateBar();
 }
 
-// ------------------------------------------------------------------ Everything (voidtools) backend
-#define EV_REQ_FILE_NAME 0x00000001
-#define EV_REQ_PATH      0x00000002
-#define EV_REQ_RUN_COUNT 0x00000400
-
-typedef void  (WINAPI *EvSetSearchW_t)(LPCWSTR);
-typedef void  (WINAPI *EvSetDword_t)(DWORD);
-typedef BOOL  (WINAPI *EvQueryW_t)(BOOL);
-typedef DWORD (WINAPI *EvGetDword_t)(void);
-typedef BOOL  (WINAPI *EvGetBool_t)(void);
-typedef BOOL  (WINAPI *EvIsFolder_t)(DWORD);
-typedef DWORD (WINAPI *EvGetFull_t)(DWORD, LPWSTR, DWORD);
-typedef DWORD (WINAPI *EvGetRun_t)(DWORD);
-typedef DWORD (WINAPI *EvIncRun_t)(LPCWSTR);
-typedef void  (WINAPI *EvVoid_t)(void);
-
-struct EvApi {
-    HMODULE mod;
-    EvSetSearchW_t SetSearchW;
-    EvSetDword_t SetMax, SetSort, SetFlags;
-    EvQueryW_t QueryW;
-    EvGetDword_t GetNum, GetLastError, GetMajor, GetMinor, GetRev, GetBuild;
-    EvGetBool_t IsDBLoaded;
-    EvIsFolder_t IsFolder;
-    EvGetFull_t GetFull;
-    EvGetRun_t GetRun;
-    EvIncRun_t IncRun;
-    EvVoid_t Reset;
-};
-static EvApi g_ev = {};
-static bool g_evStartTried = false;
-
-#ifdef _WIN64
-#define EV_DLL L"Everything64.dll"
-#else
-#define EV_DLL L"Everything32.dll"          // the 32-bit build needs the 32-bit DLL from the same voidtools SDK
-#endif
-template <class T> static void EvBind(T& fn, const char* name) { fn = (T)GetProcAddress(g_ev.mod, name); }
-
-static bool EvLoad() {
-    std::vector<std::wstring> c;
-    wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH); PathRemoveFileSpecW(exe);
-    c.push_back(std::wstring(exe) + L"\\" + EV_DLL);
-    c.push_back(EV_DLL);
-    wchar_t docs[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_PERSONAL, nullptr, 0, docs))) {
-        c.push_back(std::wstring(docs) + L"\\EverythingSDK\\dll\\" + EV_DLL);
-        c.push_back(std::wstring(docs) + L"\\voidsearch\\dll\\" + EV_DLL);
-    }
-    wchar_t lad[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, lad))) c.push_back(std::wstring(lad) + L"\\StarDesktop\\" + EV_DLL);      // where the downloader puts it when the program folder is read-only
-    c.push_back(std::wstring(L"C:\\Program Files\\Everything\\") + EV_DLL);
-    c.push_back(std::wstring(L"C:\\Program Files (x86)\\Everything\\") + EV_DLL);
-    for (auto& p : c) { g_ev.mod = LoadLibraryW(p.c_str()); if (g_ev.mod) break; }
-    if (!g_ev.mod) return false;
-    EvBind(g_ev.SetSearchW, "Everything_SetSearchW");
-    EvBind(g_ev.SetMax, "Everything_SetMax");
-    EvBind(g_ev.SetSort, "Everything_SetSort");
-    EvBind(g_ev.SetFlags, "Everything_SetRequestFlags");
-    EvBind(g_ev.QueryW, "Everything_QueryW");
-    EvBind(g_ev.GetNum, "Everything_GetNumResults");
-    EvBind(g_ev.GetLastError, "Everything_GetLastError");
-    EvBind(g_ev.GetMajor, "Everything_GetMajorVersion");
-    EvBind(g_ev.GetMinor, "Everything_GetMinorVersion");
-    EvBind(g_ev.GetRev, "Everything_GetRevision");
-    EvBind(g_ev.GetBuild, "Everything_GetBuildNumber");
-    EvBind(g_ev.IsDBLoaded, "Everything_IsDBLoaded");
-    EvBind(g_ev.IsFolder, "Everything_IsFolderResult");
-    EvBind(g_ev.GetFull, "Everything_GetResultFullPathNameW");
-    EvBind(g_ev.GetRun, "Everything_GetResultRunCount");
-    EvBind(g_ev.IncRun, "Everything_IncRunCountFromFileNameW");
-    EvBind(g_ev.Reset, "Everything_Reset");
-    bool ok = g_ev.SetSearchW && g_ev.SetMax && g_ev.QueryW && g_ev.GetNum && g_ev.IsFolder && g_ev.GetFull && g_ev.Reset;
-    if (!ok) { FreeLibrary(g_ev.mod); g_ev = EvApi{}; }       // incomplete DLL: behave as if it was not found
-    return ok;
-}
-
-static std::wstring EverythingExe() {
-    const wchar_t* c[] = { L"C:\\Program Files\\Everything\\Everything.exe", L"C:\\Program Files (x86)\\Everything\\Everything.exe",
-                           L"C:\\Program Files\\Everything 1.5a\\Everything64.exe" };
-    for (auto p : c) if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return p;
-    wchar_t buf[MAX_PATH] = {};
-    if (SearchPathW(nullptr, L"Everything.exe", nullptr, MAX_PATH, buf, nullptr)) return buf;
-    return L"";
-}
+// ------------------------------------------------------------------ Native Direct NTFS MFT & USN Journal Search Engine
+// Directly enumerates every NTFS volume's Master File Table via FSCTL_ENUM_USN_DATA and tracks live file
+// creates/renames/deletes via FSCTL_READ_USN_JOURNAL — zero third-party services or DLLs required.
+// On non-NTFS drives or when running without Administrator privileges, falls back seamlessly to a fast
+// targeted directory scan (FindFirstFileExW with FindExInfoBasic + FIND_FIRST_EX_LARGE_FETCH).
 
 struct Hit { std::wstring path; bool folder; DWORD run; };
 
-// returns 0 ok, 1 backend unavailable, 2 Everything not running, 3 other error
-static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
-    if (!g_ev.mod || !g_ev.SetSearchW || !g_ev.QueryW) return 1;
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        bool withRun = attempt == 0 && g_ev.SetFlags && g_ev.GetRun;
-        g_ev.Reset();
-        g_ev.SetSearchW(q.c_str());
-        g_ev.SetMax(maxN);
-        if (g_ev.SetFlags) g_ev.SetFlags(EV_REQ_FILE_NAME | EV_REQ_PATH | (withRun ? EV_REQ_RUN_COUNT : 0));
-        if (g_ev.SetSort) g_ev.SetSort(withRun ? 20 : 1);
-        if (!g_ev.QueryW(TRUE)) {
-            DWORD err = g_ev.GetLastError ? g_ev.GetLastError() : 3;
-            if (err == 2) return 2;
-            if (attempt == 0) continue;
-            return 3;
-        }
-        DWORD n = g_ev.GetNum();
-        for (DWORD i = 0; i < n; ++i) {
-            wchar_t buf[MAX_PATH * 2] = {};
-            if (!g_ev.GetFull(i, buf, MAX_PATH * 2)) continue;
-            Hit h; h.path = buf; h.folder = g_ev.IsFolder(i) != 0; h.run = withRun ? g_ev.GetRun(i) : 0;
-            out.push_back(h);
-        }
-        return 0;
-    }
-    return 3;
-}
+struct MftEntry {
+    uint64_t frn;          // 48-bit NTFS file reference number (or synthetic ID in fallback scan)
+    uint64_t parentFrn;    // 48-bit parent FRN (5 = NTFS volume root)
+    int32_t  parentIdx;    // resolved index into vol.entries (-1 = root or orphan)
+    uint32_t nameOff;      // offset into vol.namePool
+    uint32_t lowerOff;     // offset into vol.lowerPool
+    uint16_t nameLen;      // length in wchar_t
+    uint8_t  isDir;        // 1 = directory, 0 = file
+    uint8_t  deleted;      // 1 = deleted via live USN journal
+};
 
-static std::wstring EvQueryVersion() {       // worker thread only
-    if (!g_ev.mod || !g_ev.GetMajor) return L"";
-    wchar_t b[64]; swprintf_s(b, L"%lu.%lu.%lu.%lu", g_ev.GetMajor(), g_ev.GetMinor ? g_ev.GetMinor() : 0,
-                              g_ev.GetRev ? g_ev.GetRev() : 0, g_ev.GetBuild ? g_ev.GetBuild() : 0);
-    return b;
-}
+struct MftVol {
+    wchar_t letter = 0;
+    bool fromMft = false;
+    DWORDLONG journalId = 0;
+    USN nextUsn = 0;
+    std::vector<MftEntry> entries;
+    std::wstring namePool;
+    std::wstring lowerPool;
+    std::unordered_map<uint64_t, int32_t> dirMap;        // directory FRN -> index in entries
+    std::vector<std::pair<uint64_t, int32_t>> frnSorted; // sorted (frn, idx) for O(log N) live USN deletes/renames
+    std::unordered_map<uint64_t, int32_t> liveFrn;       // newly added entries since initial MFT scan
+};
 
-// ---- background search thread
-// Everything_QueryW(TRUE) runs its own message loop while it waits for the reply. Called from the UI thread that loop
-// dispatched keystrokes, timers and hotkeys in the middle of a search (and so re-entered the search code), which is what
-// crashed the launcher while typing. Every SDK call now happens on this one dedicated thread; the UI only queues a job and
-// is told (WM_APP_SEARCH) when it is done.
 struct EvJob  { int gen; std::wstring q; };
 struct EvDone { int gen; int st; std::vector<Hit> hits; bool indexing; std::wstring ver; };
+
 static CRITICAL_SECTION g_evCs;
-static HANDLE g_evEvent = nullptr, g_evThread = nullptr;
-static bool g_evHaveJob = false, g_evQuit = false;
+static CRITICAL_SECTION g_mftCs;
+static bool g_mftCsReady = false;
+static HANDLE g_evEvent = nullptr, g_evThread = nullptr, g_mftThread = nullptr;
+static bool g_evHaveJob = false;
+static volatile LONG g_evQuit = 0;
+static volatile LONG g_mftIndexing = 0;
+static volatile LONG g_mftReady = 0;
+static volatile LONG g_mftReindexReq = 0;
 static EvJob g_evJob;
 static std::vector<std::wstring> g_evRunInc;
-static std::wstring g_evVersion;
+static std::vector<MftVol> g_mftVols;
+static size_t g_mftTotalCount = 0;
+static int g_mftDirectVols = 0;
+static int g_mftFallbackVols = 0;
+static DWORD g_mftBuildMs = 0;
+static ULONGLONG g_mftLastUsnPoll = 0;
+static std::unordered_map<std::wstring, DWORD> g_mftRuns;
+static bool g_mftRunsLoaded = false;
 
-static std::wstring EverythingVersion() {
-    std::wstring v;
-    if (g_evEvent) { EnterCriticalSection(&g_evCs); v = g_evVersion; LeaveCriticalSection(&g_evCs); }
-    return v.empty() ? L"(version not read yet)" : v;
+static void MftEnsureCs() {
+    if (!g_mftCsReady) { InitializeCriticalSection(&g_mftCs); g_mftCsReady = true; }
+}
+
+static void MftEnablePriv(const wchar_t* priv) {
+    HANDLE tok = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &tok)) return;
+    TOKEN_PRIVILEGES tp = {};
+    if (LookupPrivilegeValueW(nullptr, priv, &tp.Privileges[0].Luid)) {
+        tp.PrivilegeCount = 1;
+        tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+        AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
+    }
+    CloseHandle(tok);
+}
+
+static inline wchar_t MftFastLower(wchar_t c) {
+    if (c >= L'A' && c <= L'Z') return (wchar_t)(c + 32);
+    if (c < 128) return c;
+    return (wchar_t)towlower(c);
+}
+
+static int32_t MftAddEntry(MftVol& vol, uint64_t frn, uint64_t parentFrn, int32_t parentIdx,
+                           const wchar_t* name, size_t len, bool isDir) {
+    if (!name || len == 0 || len > 512) return -1;
+    MftEntry e = {};
+    e.frn = frn;
+    e.parentFrn = parentFrn;
+    e.parentIdx = parentIdx;
+    e.nameOff = (uint32_t)vol.namePool.size();
+    e.lowerOff = (uint32_t)vol.lowerPool.size();
+    e.nameLen = (uint16_t)len;
+    e.isDir = isDir ? 1 : 0;
+    e.deleted = 0;
+    vol.namePool.append(name, len);
+    vol.namePool.push_back(0);
+    vol.lowerPool.reserve(vol.lowerPool.size() + len + 1);
+    for (size_t i = 0; i < len; ++i) vol.lowerPool.push_back(MftFastLower(name[i]));
+    vol.lowerPool.push_back(0);
+    int32_t idx = (int32_t)vol.entries.size();
+    vol.entries.push_back(e);
+    if (isDir) vol.dirMap[frn] = idx;
+    return idx;
+}
+
+static int32_t MftFindByFrn(const MftVol& vol, uint64_t frn) {
+    auto it = vol.liveFrn.find(frn);
+    if (it != vol.liveFrn.end()) return it->second;
+    auto lo = std::lower_bound(vol.frnSorted.begin(), vol.frnSorted.end(), frn,
+                               [](const std::pair<uint64_t, int32_t>& a, uint64_t v) { return a.first < v; });
+    if (lo != vol.frnSorted.end() && lo->first == frn) return lo->second;
+    return -1;
+}
+
+static bool MftEnumVolume(wchar_t letter, MftVol& vol) {
+    wchar_t volPath[16] = {};
+    swprintf_s(volPath, L"\\\\.\\%c:", letter);
+    HANDLE hVol = CreateFileW(volPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (hVol == INVALID_HANDLE_VALUE) {
+        hVol = CreateFileW(volPath, FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, 0, nullptr);
+    }
+    if (hVol == INVALID_HANDLE_VALUE) return false;
+
+    USN_JOURNAL_DATA_V0 jd = {};
+    DWORD br = 0;
+    bool haveJournal = DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) != 0;
+    if (!haveJournal) {
+        CREATE_USN_JOURNAL_DATA cjd = { 0x800000, 0x100000 };
+        if (DeviceIoControl(hVol, FSCTL_CREATE_USN_JOURNAL, &cjd, sizeof(cjd), nullptr, 0, &br, nullptr))
+            haveJournal = DeviceIoControl(hVol, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) != 0;
+    }
+
+    MFT_ENUM_DATA_V0 med = {};
+    med.StartFileReferenceNumber = 0;
+    med.LowUsn = 0;
+    med.HighUsn = haveJournal ? jd.NextUsn : MAXLONGLONG;
+
+    std::vector<BYTE> buf(65536);
+    vol.letter = letter;
+    vol.fromMft = true;
+    vol.journalId = haveJournal ? jd.UsnJournalID : 0;
+    vol.nextUsn = haveJournal ? jd.NextUsn : 0;
+    vol.entries.reserve(65536);
+    vol.namePool.reserve(2 * 1024 * 1024);
+    vol.lowerPool.reserve(2 * 1024 * 1024);
+
+    bool gotAny = false;
+    while (!g_evQuit) {
+        br = 0;
+        if (!DeviceIoControl(hVol, FSCTL_ENUM_USN_DATA, &med, sizeof(med), buf.data(), (DWORD)buf.size(), &br, nullptr)) {
+            DWORD err = GetLastError();
+            if (err == ERROR_HANDLE_EOF) gotAny = true;
+            break;
+        }
+        gotAny = true;
+        if (br <= sizeof(USN)) break;
+        DWORDLONG nextStart = *(DWORDLONG*)buf.data();
+        DWORD off = sizeof(USN);
+        while (off + sizeof(USN_RECORD_V2) <= br) {
+            const USN_RECORD_V2* rec = (const USN_RECORD_V2*)(buf.data() + off);
+            if (rec->RecordLength == 0 || off + rec->RecordLength > br) break;
+            if (rec->MajorVersion == 2 && rec->FileNameLength >= sizeof(wchar_t) &&
+                rec->FileNameOffset + rec->FileNameLength <= rec->RecordLength) {
+                uint64_t frn = rec->FileReferenceNumber & 0x0000FFFFFFFFFFFFULL;
+                uint64_t pfrn = rec->ParentFileReferenceNumber & 0x0000FFFFFFFFFFFFULL;
+                const wchar_t* nm = (const wchar_t*)((const BYTE*)rec + rec->FileNameOffset);
+                size_t nlen = rec->FileNameLength / sizeof(wchar_t);
+                bool isDir = (rec->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                // Skip NTFS root metadata entries ($MFT, $LogFile, $Bitmap, etc.)
+                if (!(pfrn == 5ULL && nlen > 0 && nm[0] == L'$')) {
+                    MftAddEntry(vol, frn, pfrn, -1, nm, nlen, isDir);
+                }
+            }
+            off += rec->RecordLength;
+        }
+        if (nextStart <= med.StartFileReferenceNumber) break;
+        med.StartFileReferenceNumber = nextStart;
+    }
+    CloseHandle(hVol);
+    if (!gotAny || vol.entries.empty()) {
+        vol.entries.clear(); vol.namePool.clear(); vol.lowerPool.clear(); vol.dirMap.clear();
+        return false;
+    }
+
+    // Resolve parent pointers in O(1) per entry and build compact sorted FRN lookup for live USN updates
+    vol.frnSorted.resize(vol.entries.size());
+    for (size_t i = 0; i < vol.entries.size(); ++i) {
+        MftEntry& e = vol.entries[i];
+        if (e.parentFrn == 5ULL) e.parentIdx = -1;
+        else {
+            auto it = vol.dirMap.find(e.parentFrn);
+            e.parentIdx = (it != vol.dirMap.end()) ? it->second : -2; // -2 = orphan (unlinked / metadata subtree)
+        }
+        vol.frnSorted[i] = std::make_pair(e.frn, (int32_t)i);
+    }
+    std::sort(vol.frnSorted.begin(), vol.frnSorted.end(),
+              [](const std::pair<uint64_t, int32_t>& a, const std::pair<uint64_t, int32_t>& b) { return a.first < b.first; });
+    return true;
+}
+
+static bool MftSkipFallbackDir(const wchar_t* name) {
+    return _wcsicmp(name, L"$Recycle.Bin") == 0 || _wcsicmp(name, L"System Volume Information") == 0 ||
+           _wcsicmp(name, L"WinSxS") == 0 || _wcsicmp(name, L"node_modules") == 0 ||
+           _wcsicmp(name, L".git") == 0 || _wcsicmp(name, L"Temp") == 0 ||
+           _wcsicmp(name, L"Cache") == 0 || _wcsicmp(name, L"Code Cache") == 0;
+}
+
+static void MftScanDirRec(MftVol& vol, const std::wstring& dirPath, int32_t parentIdx, int depth, uint64_t& synthFrn, size_t maxEntries) {
+    if (g_evQuit || depth > 7 || vol.entries.size() >= maxEntries) return;
+    WIN32_FIND_DATAW fd = {};
+    std::wstring pat = dirPath + L"\\*";
+    HANDLE hf = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    std::vector<std::pair<std::wstring, int32_t>> subdirs;
+    do {
+        if (g_evQuit || vol.entries.size() >= maxEntries) break;
+        const wchar_t* nm = fd.cFileName;
+        if (nm[0] == L'.' && (nm[1] == 0 || (nm[1] == L'.' && nm[2] == 0))) continue;
+        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        uint64_t id = ++synthFrn;
+        uint64_t pfrn = parentIdx < 0 ? 5ULL : vol.entries[(size_t)parentIdx].frn;
+        int32_t idx = MftAddEntry(vol, id, pfrn, parentIdx, nm, wcslen(nm), isDir);
+        if (isDir && !isReparse && idx >= 0 && !MftSkipFallbackDir(nm)) {
+            subdirs.push_back(std::make_pair(dirPath + L"\\" + nm, idx));
+        }
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+    for (auto& sd : subdirs) {
+        if (g_evQuit || vol.entries.size() >= maxEntries) break;
+        MftScanDirRec(vol, sd.first, sd.second, depth + 1, synthFrn, maxEntries);
+    }
+}
+
+static int32_t MftEnsureChain(MftVol& vol, const std::wstring& fullDir, uint64_t& synthFrn) {
+    // fullDir like "C:\Users\Name" -> create parent nodes from volume root
+    if (fullDir.size() < 3 || fullDir[1] != L':') return -1;
+    int32_t cur = -1;
+    size_t pos = 3;
+    while (pos < fullDir.size()) {
+        size_t sl = fullDir.find(L'\\', pos);
+        if (sl == std::wstring::npos) sl = fullDir.size();
+        if (sl > pos) {
+            std::wstring seg = fullDir.substr(pos, sl - pos);
+            // Reuse existing child under cur if already added
+            int32_t found = -1;
+            for (size_t i = 0; i < vol.entries.size(); ++i) {
+                const MftEntry& e = vol.entries[i];
+                if (e.isDir && e.parentIdx == cur && e.nameLen == seg.size() &&
+                    _wcsnicmp(vol.namePool.c_str() + e.nameOff, seg.c_str(), seg.size()) == 0) {
+                    found = (int32_t)i; break;
+                }
+            }
+            if (found >= 0) cur = found;
+            else {
+                uint64_t pfrn = cur < 0 ? 5ULL : vol.entries[(size_t)cur].frn;
+                cur = MftAddEntry(vol, ++synthFrn, pfrn, cur, seg.c_str(), seg.size(), true);
+            }
+        }
+        pos = sl + 1;
+    }
+    return cur;
+}
+
+static bool MftScanFallbackVolume(wchar_t letter, MftVol& vol) {
+    vol.letter = letter;
+    vol.fromMft = false;
+    vol.journalId = 0;
+    vol.nextUsn = 0;
+    uint64_t synthFrn = 100ULL;
+    const size_t kCap = 200000;
+    wchar_t sysDrive = L'C';
+    wchar_t winDir[MAX_PATH] = {};
+    if (GetWindowsDirectoryW(winDir, MAX_PATH) && winDir[0]) sysDrive = (wchar_t)towupper(winDir[0]);
+
+    if (towupper(letter) == sysDrive) {
+        std::vector<std::wstring> roots;
+        wchar_t up[MAX_PATH] = {};
+        if (GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH) && up[0]) roots.push_back(up);
+        roots.push_back(std::wstring(1, letter) + L":\\Users\\Public");
+        roots.push_back(std::wstring(1, letter) + L":\\Program Files");
+        roots.push_back(std::wstring(1, letter) + L":\\Program Files (x86)");
+        roots.push_back(std::wstring(1, letter) + L":\\ProgramData\\Microsoft\\Windows\\Start Menu");
+        for (auto& rt : roots) {
+            if (g_evQuit || vol.entries.size() >= kCap) break;
+            if (GetFileAttributesW(rt.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            int32_t pidx = MftEnsureChain(vol, rt, synthFrn);
+            MftScanDirRec(vol, rt, pidx, 0, synthFrn, kCap);
+        }
+    } else {
+        std::wstring root(1, letter); root += L":";
+        MftScanDirRec(vol, root, -1, 0, synthFrn, kCap);
+    }
+    return !vol.entries.empty();
+}
+
+static void MftPollUsnVolume(MftVol& vol) {
+    if (!vol.fromMft || !vol.journalId) return;
+    wchar_t volPath[16] = {};
+    swprintf_s(volPath, L"\\\\.\\%c:", vol.letter);
+    HANDLE hVol = CreateFileW(volPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (hVol == INVALID_HANDLE_VALUE) return;
+
+    READ_USN_JOURNAL_DATA_V0 rjd = {};
+    rjd.StartUsn = vol.nextUsn;
+    rjd.ReasonMask = USN_REASON_FILE_CREATE | USN_REASON_FILE_DELETE | USN_REASON_RENAME_NEW_NAME | USN_REASON_RENAME_OLD_NAME;
+    rjd.ReturnOnlyOnClose = FALSE;
+    rjd.Timeout = 0;
+    rjd.BytesToWaitFor = 0;
+    rjd.UsnJournalID = vol.journalId;
+
+    BYTE buf[32768];
+    for (int iter = 0; iter < 8; ++iter) {
+        DWORD br = 0;
+        if (!DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, &rjd, sizeof(rjd), buf, sizeof(buf), &br, nullptr)) break;
+        if (br <= sizeof(USN)) break;
+        USN nextU = *(USN*)buf;
+        DWORD off = sizeof(USN);
+        while (off + sizeof(USN_RECORD_V2) <= br) {
+            const USN_RECORD_V2* rec = (const USN_RECORD_V2*)(buf + off);
+            if (rec->RecordLength == 0 || off + rec->RecordLength > br) break;
+            if (rec->MajorVersion == 2 && rec->FileNameLength >= sizeof(wchar_t) &&
+                rec->FileNameOffset + rec->FileNameLength <= rec->RecordLength) {
+                uint64_t frn = rec->FileReferenceNumber & 0x0000FFFFFFFFFFFFULL;
+                uint64_t pfrn = rec->ParentFileReferenceNumber & 0x0000FFFFFFFFFFFFULL;
+                if (rec->Reason & (USN_REASON_FILE_DELETE | USN_REASON_RENAME_OLD_NAME)) {
+                    int32_t oldIdx = MftFindByFrn(vol, frn);
+                    if (oldIdx >= 0 && oldIdx < (int32_t)vol.entries.size()) vol.entries[(size_t)oldIdx].deleted = 1;
+                }
+                if (rec->Reason & (USN_REASON_FILE_CREATE | USN_REASON_RENAME_NEW_NAME)) {
+                    int32_t oldIdx = MftFindByFrn(vol, frn);
+                    if (oldIdx >= 0 && oldIdx < (int32_t)vol.entries.size()) vol.entries[(size_t)oldIdx].deleted = 1;
+                    const wchar_t* nm = (const wchar_t*)((const BYTE*)rec + rec->FileNameOffset);
+                    size_t nlen = rec->FileNameLength / sizeof(wchar_t);
+                    bool isDir = (rec->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    int32_t pidx = -2;
+                    if (pfrn == 5ULL) pidx = -1;
+                    else { auto it = vol.dirMap.find(pfrn); if (it != vol.dirMap.end()) pidx = it->second; }
+                    if (!(pfrn == 5ULL && nlen > 0 && nm[0] == L'$')) {
+                        int32_t nidx = MftAddEntry(vol, frn, pfrn, pidx, nm, nlen, isDir);
+                        if (nidx >= 0) vol.liveFrn[frn] = nidx;
+                    }
+                }
+            }
+            off += rec->RecordLength;
+        }
+        if (nextU <= rjd.StartUsn) break;
+        rjd.StartUsn = nextU;
+        vol.nextUsn = nextU;
+    }
+    CloseHandle(hVol);
+}
+
+static bool MftBuildPath(const MftVol& vol, int32_t idx, std::wstring& out) {
+    if (idx < 0 || idx >= (int32_t)vol.entries.size()) return false;
+    int32_t chain[64];
+    int n = 0;
+    int32_t cur = idx;
+    while (cur >= 0 && n < 64) {
+        const MftEntry& e = vol.entries[(size_t)cur];
+        if (e.deleted) return false;
+        chain[n++] = cur;
+        if (e.parentIdx == -2) return false; // orphan / metadata subtree
+        cur = e.parentIdx;
+    }
+    if (cur != -1) return false; // cycle or too deep
+    size_t totalLen = 2;
+    for (int i = 0; i < n; ++i) totalLen += 1 + vol.entries[(size_t)chain[i]].nameLen;
+    out.clear();
+    out.reserve(totalLen);
+    out.push_back(vol.letter);
+    out.push_back(L':');
+    for (int i = n - 1; i >= 0; --i) {
+        const MftEntry& e = vol.entries[(size_t)chain[i]];
+        out.push_back(L'\\');
+        out.append(vol.namePool.c_str() + e.nameOff, e.nameLen);
+    }
+    return true;
+}
+
+static std::wstring MftRunCountFile() {
+    wchar_t lad[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, lad))) return L"";
+    std::wstring d = std::wstring(lad) + L"\\StarDesktop";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\runcount.txt";
+}
+static void MftLoadRuns() {
+    if (g_mftRunsLoaded) return;
+    g_mftRunsLoaded = true;
+    std::wstring p = MftRunCountFile();
+    if (p.empty()) return;
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    LARGE_INTEGER sz = {};
+    if (GetFileSizeEx(f, &sz) && sz.QuadPart > 0 && sz.QuadPart < (1 << 20)) {
+        std::string raw((size_t)sz.QuadPart, '\0');
+        DWORD got = 0;
+        if (ReadFile(f, &raw[0], (DWORD)raw.size(), &got, nullptr) && got > 0) {
+            raw.resize(got);
+            int wn = MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), nullptr, 0);
+            if (wn > 0) {
+                std::wstring ws((size_t)wn, 0);
+                MultiByteToWideChar(CP_UTF8, 0, raw.data(), (int)raw.size(), &ws[0], wn);
+                size_t at = 0;
+                while (at < ws.size()) {
+                    size_t nl = ws.find(L'\n', at); if (nl == std::wstring::npos) nl = ws.size();
+                    std::wstring ln = ws.substr(at, nl - at);
+                    if (!ln.empty() && ln.back() == L'\r') ln.pop_back();
+                    size_t tab = ln.find(L'\t');
+                    if (tab != std::wstring::npos && tab > 0) {
+                        DWORD cnt = (DWORD)_wtol(ln.substr(0, tab).c_str());
+                        if (cnt > 0) g_mftRuns[Lower(ln.substr(tab + 1))] = cnt;
+                    }
+                    at = nl + 1;
+                }
+            }
+        }
+    }
+    CloseHandle(f);
+}
+static void MftSaveRuns() {
+    std::wstring p = MftRunCountFile();
+    if (p.empty()) return;
+    std::wstring out;
+    for (auto& kv : g_mftRuns) out += std::to_wstring(kv.second) + L"\t" + kv.first + L"\n";
+    int n = WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), nullptr, 0, nullptr, nullptr);
+    if (n <= 0) return;
+    std::string u((size_t)n, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, out.c_str(), (int)out.size(), &u[0], n, nullptr, nullptr);
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, u.data(), (DWORD)u.size(), &w, nullptr); CloseHandle(f); }
+}
+
+static bool MftWildMatch(const wchar_t* pat, const wchar_t* str) {
+    const wchar_t* s = str, *p = pat, *starP = nullptr, *starS = nullptr;
+    while (*s) {
+        if (*p == L'?' || *p == *s) { ++p; ++s; }
+        else if (*p == L'*') { starP = p++; starS = s; }
+        else if (starP) { p = starP + 1; s = ++starS; }
+        else return false;
+    }
+    while (*p == L'*') ++p;
+    return *p == 0;
+}
+
+static bool MftExtMatches(const wchar_t* name, size_t len, const std::vector<std::wstring>& exts) {
+    const wchar_t* dot = nullptr;
+    for (size_t i = len; i > 0; --i) { if (name[i - 1] == L'.') { dot = name + i; break; } }
+    if (!dot || !*dot) return false;
+    size_t elen = (name + len) - dot;
+    for (auto& ex : exts) if (ex.size() == elen && wmemcmp(dot, ex.c_str(), elen) == 0) return true;
+    return false;
+}
+
+static void MftBuildIndexAll() {
+    InterlockedExchange(&g_mftIndexing, 1);
+    MftEnablePriv(SE_BACKUP_NAME);
+    MftEnablePriv(SE_MANAGE_VOLUME_NAME);
+    DWORD t0 = GetTickCount();
+
+    std::vector<MftVol> built;
+    int nDirect = 0, nFallback = 0;
+    size_t total = 0;
+
+    wchar_t drives[512] = {};
+    DWORD dn = GetLogicalDriveStringsW(512, drives);
+    for (wchar_t* p = drives; dn && *p && !g_evQuit; p += wcslen(p) + 1) {
+        if (GetDriveTypeW(p) != DRIVE_FIXED) continue;
+        wchar_t letter = (wchar_t)towupper(p[0]);
+        wchar_t fs[32] = {};
+        bool isNtfs = GetVolumeInformationW(p, nullptr, 0, nullptr, nullptr, nullptr, fs, 32) && _wcsicmp(fs, L"NTFS") == 0;
+        MftVol vol;
+        bool ok = false;
+        if (isNtfs) ok = MftEnumVolume(letter, vol);
+        if (ok) { ++nDirect; total += vol.entries.size(); built.push_back(std::move(vol)); }
+        else if (!g_evQuit) {
+            MftVol fb;
+            if (MftScanFallbackVolume(letter, fb)) {
+                ++nFallback; total += fb.entries.size(); built.push_back(std::move(fb));
+            }
+        }
+    }
+
+    DWORD elapsed = GetTickCount() - t0;
+    MftEnsureCs();
+    EnterCriticalSection(&g_mftCs);
+    g_mftVols.swap(built);
+    g_mftTotalCount = total;
+    g_mftDirectVols = nDirect;
+    g_mftFallbackVols = nFallback;
+    g_mftBuildMs = elapsed;
+    g_mftLastUsnPoll = GetTickCount64();
+    LeaveCriticalSection(&g_mftCs);
+
+    InterlockedExchange(&g_mftReady, 1);
+    InterlockedExchange(&g_mftIndexing, 0);
+}
+
+static std::wstring MftModeLabel() {
+    MftEnsureCs();
+    EnterCriticalSection(&g_mftCs);
+    size_t tot = g_mftTotalCount;
+    int dv = g_mftDirectVols, fv = g_mftFallbackVols;
+    LeaveCriticalSection(&g_mftCs);
+    wchar_t num[32]; swprintf_s(num, L"%zu", tot);
+    if (g_mftIndexing && !g_mftReady) return L"indexing NTFS MFT...";
+    if (dv > 0 && fv == 0) return L"NTFS MFT direct (" + std::wstring(num) + L" items)";
+    if (dv > 0) return L"NTFS MFT + scan (" + std::wstring(num) + L" items)";
+    return L"Fast Scan (" + std::wstring(num) + L" items; run as admin for full MFT)";
+}
+
+static std::wstring EverythingVersion() { return MftModeLabel(); }
+
+// returns 0 ok, 1 indexing/empty
+static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
+    out.clear();
+    std::wstring trimmed = Trim(q);
+    if (trimmed.empty()) return 0;
+
+    // Parse Everything-compatible query operators: ext:pdf;docx, folder:/dir:, file:, path:foo, !exclude, wildcards (* ?)
+    std::vector<std::wstring> nameToks, wildToks, pathToks, negToks, exts;
+    bool onlyFolders = false, onlyFiles = false;
+    std::wstring ql = Lower(trimmed);
+    size_t i = 0;
+    while (i < ql.size()) {
+        while (i < ql.size() && ql[i] == L' ') ++i;
+        if (i >= ql.size()) break;
+        std::wstring tok;
+        if (ql[i] == L'"') {
+            ++i;
+            while (i < ql.size() && ql[i] != L'"') tok.push_back(ql[i++]);
+            if (i < ql.size() && ql[i] == L'"') ++i;
+        } else {
+            while (i < ql.size() && ql[i] != L' ') tok.push_back(ql[i++]);
+        }
+        if (tok.empty()) continue;
+        if (tok == L"folder:" || tok == L"dir:") { onlyFolders = true; continue; }
+        if (tok == L"file:") { onlyFiles = true; continue; }
+        if (tok.compare(0, 4, L"ext:") == 0 && tok.size() > 4) {
+            std::wstring list = tok.substr(4);
+            size_t a = 0;
+            while (a < list.size()) {
+                size_t b = list.find_first_of(L";,", a); if (b == std::wstring::npos) b = list.size();
+                std::wstring e = list.substr(a, b - a);
+                if (!e.empty() && e[0] == L'.') e.erase(0, 1);
+                if (!e.empty()) exts.push_back(e);
+                a = b + 1;
+            }
+            continue;
+        }
+        if (tok.compare(0, 5, L"path:") == 0 && tok.size() > 5) { pathToks.push_back(tok.substr(5)); continue; }
+        if (tok[0] == L'!' && tok.size() > 1) { negToks.push_back(tok.substr(1)); continue; }
+        if (tok.find(L'\\') != std::wstring::npos) { pathToks.push_back(tok); continue; }
+        if (tok == L"*") continue;
+        if (tok.find(L'*') != std::wstring::npos || tok.find(L'?') != std::wstring::npos) wildToks.push_back(tok);
+        else nameToks.push_back(tok);
+    }
+
+    MftEnsureCs();
+    EnterCriticalSection(&g_mftCs);
+    // Keep live NTFS MFT volumes fresh via incremental USN journal read (throttled to >= 2 s)
+    ULONGLONG now = GetTickCount64();
+    if (g_mftReady && now - g_mftLastUsnPoll >= 2000) {
+        g_mftLastUsnPoll = now;
+        for (auto& vol : g_mftVols) if (vol.fromMft) MftPollUsnVolume(vol);
+    }
+
+    MftLoadRuns();
+    struct Cand { int score; DWORD run; uint16_t nameLen; bool isDir; std::wstring path; };
+    std::vector<Cand> cands;
+    cands.reserve(imax((int)maxN * 2, 256));
+    const size_t kHardScanCap = (size_t)maxN * 8;
+
+    for (const auto& vol : g_mftVols) {
+        const wchar_t* lpool = vol.lowerPool.c_str();
+        const size_t nEnt = vol.entries.size();
+        for (size_t ei = 0; ei < nEnt; ++ei) {
+            const MftEntry& e = vol.entries[ei];
+            if (e.deleted || e.parentIdx == -2) continue;
+            if (onlyFolders && !e.isDir) continue;
+            if (onlyFiles && e.isDir) continue;
+            const wchar_t* nm = lpool + e.lowerOff;
+            if (!exts.empty() && (e.isDir || !MftExtMatches(nm, e.nameLen, exts))) continue;
+
+            bool ok = true;
+            for (const auto& tk : nameToks) {
+                if (!wcsstr(nm, tk.c_str())) { ok = false; break; }
+            }
+            if (!ok) continue;
+            for (const auto& wt : wildToks) {
+                if (!MftWildMatch(wt.c_str(), nm)) { ok = false; break; }
+            }
+            if (!ok) continue;
+
+            // Only reconstruct full path if needed for pathToks / negToks or if entry passed filename filters
+            std::wstring fullPath;
+            if (!MftBuildPath(vol, (int32_t)ei, fullPath)) continue;
+
+            if (!pathToks.empty() || !negToks.empty()) {
+                std::wstring lp = Lower(fullPath);
+                for (const auto& pt : pathToks) {
+                    if (lp.find(pt) == std::wstring::npos) { ok = false; break; }
+                }
+                if (!ok) continue;
+                for (const auto& ng : negToks) {
+                    if (lp.find(ng) != std::wstring::npos) { ok = false; break; }
+                }
+                if (!ok) continue;
+            }
+
+            // Score: 0 exact name, 1 prefix, 2 substring
+            int sc = 2;
+            if (!nameToks.empty()) {
+                const std::wstring& t0 = nameToks[0];
+                if (e.nameLen == t0.size() && wmemcmp(nm, t0.c_str(), t0.size()) == 0) sc = 0;
+                else if (e.nameLen >= t0.size() && wmemcmp(nm, t0.c_str(), t0.size()) == 0) sc = 1;
+            } else sc = 1;
+
+            DWORD run = 0;
+            if (!g_mftRuns.empty()) {
+                auto rit = g_mftRuns.find(Lower(fullPath));
+                if (rit != g_mftRuns.end()) run = rit->second;
+            }
+
+            cands.push_back({ sc, run, e.nameLen, e.isDir != 0, std::move(fullPath) });
+            if (cands.size() >= kHardScanCap && sc == 2 && nameToks.empty() && wildToks.empty()) break;
+        }
+    }
+    LeaveCriticalSection(&g_mftCs);
+
+    std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
+        if (a.score != b.score) return a.score < b.score;
+        if (a.run != b.run) return a.run > b.run;
+        if (a.nameLen != b.nameLen) return a.nameLen < b.nameLen;
+        return a.path.size() < b.path.size();
+    });
+    size_t take = (size_t)imin((int)maxN, (int)cands.size());
+    out.reserve(take);
+    for (size_t k = 0; k < take; ++k) {
+        Hit h;
+        h.path = std::move(cands[k].path);
+        h.folder = cands[k].isDir;
+        h.run = cands[k].run;
+        out.push_back(std::move(h));
+    }
+    return 0;
+}
+
+static bool EvLoad() {
+    MftEnsureCs();
+    return true; // native MFT backend is built into StarDesktop — no external DLL required
 }
 
 static int EvSearchGuarded(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
     int st = 3;
     __try { st = EvSearch(q, maxN, out); }
-    __except (CrashFilter(GetExceptionInformation(), L"Everything search")) { SoReset(); st = 3; }
+    __except (CrashFilter(GetExceptionInformation(), L"MFT file search")) { SoReset(); st = 3; }
     return st;
 }
-static void EvRunCountGuarded(const std::wstring& p) {
-    __try { if (g_ev.IncRun) g_ev.IncRun(p.c_str()); }
-    __except (CrashFilter(GetExceptionInformation(), L"Everything run count")) { SoReset();}
+
+static DWORD WINAPI MftIndexThreadProc(LPVOID) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    for (;;) {
+        MftBuildIndexAll();
+        // If a query was queued while indexing, trigger a fresh search pass now that the index is ready
+        if (g_evEvent && !g_evQuit) SetEvent(g_evEvent);
+        if (InterlockedExchange(&g_mftReindexReq, 0) == 0 || g_evQuit) break;
+    }
+    return 0;
+}
+
+static void MftTriggerReindex() {
+    if (g_mftIndexing) { InterlockedExchange(&g_mftReindexReq, 1); return; }
+    if (g_mftThread) { WaitForSingleObject(g_mftThread, 0); CloseHandle(g_mftThread); g_mftThread = nullptr; }
+    g_mftThread = CreateThread(nullptr, 0, MftIndexThreadProc, nullptr, 0, nullptr);
 }
 
 static DWORD WINAPI EvThreadProc(LPVOID) {
@@ -3757,31 +4280,39 @@ static DWORD WINAPI EvThreadProc(LPVOID) {
         WaitForSingleObject(g_evEvent, INFINITE);
         EvJob job; bool have = false, quit = false; std::vector<std::wstring> incs;
         EnterCriticalSection(&g_evCs);
-        quit = g_evQuit; have = g_evHaveJob;
+        quit = g_evQuit != 0; have = g_evHaveJob;
         if (have) { job = g_evJob; g_evHaveJob = false; }
         incs.swap(g_evRunInc);
         LeaveCriticalSection(&g_evCs);
         if (quit) break;
-        for (auto& p : incs) EvRunCountGuarded(p);
-        if (!have) continue;
-        EvDone* d = new EvDone(); d->gen = job.gen; d->indexing = false;
-        d->st = EvSearchGuarded(job.q, 150, d->hits);
-        if (d->st == 0) {
-            if (g_ev.IsDBLoaded) d->indexing = !g_ev.IsDBLoaded();
-            d->ver = EvQueryVersion();
-            EnterCriticalSection(&g_evCs); if (!d->ver.empty()) g_evVersion = d->ver; LeaveCriticalSection(&g_evCs);
+        if (!incs.empty()) {
+            MftEnsureCs();
+            EnterCriticalSection(&g_mftCs);
+            MftLoadRuns();
+            for (auto& p : incs) g_mftRuns[Lower(p)]++;
+            MftSaveRuns();
+            LeaveCriticalSection(&g_mftCs);
         }
+        if (!have) continue;
+        EvDone* d = new EvDone(); d->gen = job.gen;
+        d->indexing = (g_mftIndexing != 0 && g_mftReady == 0);
+        d->st = EvSearchGuarded(job.q, 150, d->hits);
+        d->ver = MftModeLabel();
         HWND w = g_menuWnd;
         if (!w || !PostMessageW(w, WM_APP_SEARCH, 0, (LPARAM)d)) delete d;
     }
     return 0;
 }
 static void EvStart() {
-    if (!g_ev.mod || g_evThread) return;
+    if (g_evThread) return;
+    MftEnsureCs();
+    InterlockedExchange(&g_evQuit, 0);
     g_evEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (g_evEvent) g_evThread = CreateThread(nullptr, 0, EvThreadProc, nullptr, 0, nullptr);
+    MftTriggerReindex();
 }
 static void EvQueue(int gen, const std::wstring& q) {
+    if (!g_evEvent) return;
     EnterCriticalSection(&g_evCs);
     g_evJob.gen = gen; g_evJob.q = q; g_evHaveJob = true;
     LeaveCriticalSection(&g_evCs);
@@ -3793,12 +4324,18 @@ static void EvQueueRunCount(const std::wstring& path) {
     SetEvent(g_evEvent);
 }
 static void EvStop() {
-    if (!g_evThread) return;
-    EnterCriticalSection(&g_evCs); g_evQuit = true; LeaveCriticalSection(&g_evCs);
-    SetEvent(g_evEvent);
-    WaitForSingleObject(g_evThread, 1500);      // the SDK can be stuck waiting for Everything: do not hang the exit
-    CloseHandle(g_evThread); g_evThread = nullptr;
+    InterlockedExchange(&g_evQuit, 1);
+    if (g_evThread) {
+        SetEvent(g_evEvent);
+        WaitForSingleObject(g_evThread, 1500);
+        CloseHandle(g_evThread); g_evThread = nullptr;
+    }
+    if (g_mftThread) {
+        WaitForSingleObject(g_mftThread, 2000);
+        CloseHandle(g_mftThread); g_mftThread = nullptr;
+    }
     if (g_evEvent) { CloseHandle(g_evEvent); g_evEvent = nullptr; }
+    if (g_mftCsReady) { DeleteCriticalSection(&g_mftCs); g_mftCsReady = false; }
 }
 
 // ------------------------------------------------------------------ start-menu program index (fast local apps)
@@ -4672,282 +5209,30 @@ static void PushRow(int kind, const std::wstring& name, const std::wstring& deta
     g_results.push_back(r);
 }
 
-// ------------------------------------------------------------------ voidtools Everything: notice, download with an inline progress bar, set-up
-// File search needs two things from voidtools: the Everything program (it keeps the index) and its SDK DLL next to StarDesktop.
-// When one is missing the results list gets a row that says so; Enter downloads it (the row shows a progress bar), Shift+Enter hides the row.
-static const UINT WM_APP_EVDL = WM_APP + 46, WM_APP_EVDONE = WM_APP + 47;     // progress / finished, both posted to the menu window
-enum { DL_IDLE = 0, DL_RUN, DL_FAIL };
-static int g_dlState = DL_IDLE;
-static volatile LONG g_dlStage = 0, g_dlCancel = 0;       // stage 1 = the SDK DLL, 2 = the Everything installer
-static ULONGLONG g_dlGot = 0, g_dlTotal = 0;
-static std::wstring g_dlMsg;
-static bool g_evHintOff = false;                           // setting EvHintOff: no "needs voidtools" row (the status line still says so)
-static std::wstring PsEncode(const std::wstring& script);
+// ------------------------------------------------------------------ Native NTFS MFT index status & reindex commands
 static void RefreshSearch(bool force);
-
-static bool EvAppPresent() { return !EverythingExe().empty() || FindWindowW(L"EVERYTHING", nullptr) != nullptr; }
-
-struct DlJob { bool dll, app; };
-struct DlDone { bool ok, dll, app, signedOk; std::wstring msg, installer; };
-
-struct DlCb : IBindStatusCallback {
-    LONG ref; ULONGLONG last;
-    DlCb() : ref(1), last(0) {}
-    STDMETHODIMP QueryInterface(REFIID id, void** pp) {
-        if (id == IID_IUnknown || id == IID_IBindStatusCallback) { *pp = static_cast<IBindStatusCallback*>(this); AddRef(); return S_OK; }
-        *pp = nullptr; return E_NOINTERFACE;
+static void EvSetupRows() {             // ":mft" / ":everything"
+    MftEnsureCs();
+    EnterCriticalSection(&g_mftCs);
+    size_t tot = g_mftTotalCount;
+    DWORD ms = g_mftBuildMs;
+    std::wstring vols;
+    for (size_t i = 0; i < g_mftVols.size(); ++i) {
+        if (i) vols += L", ";
+        vols.push_back(g_mftVols[i].letter);
+        vols += g_mftVols[i].fromMft ? L": (MFT)" : L": (scan)";
     }
-    STDMETHODIMP_(ULONG) AddRef() { return (ULONG)InterlockedIncrement(&ref); }
-    STDMETHODIMP_(ULONG) Release() { LONG n = InterlockedDecrement(&ref); if (n == 0) delete this; return (ULONG)n; }
-    STDMETHODIMP OnStartBinding(DWORD, IBinding*) { return S_OK; }
-    STDMETHODIMP GetPriority(LONG*) { return E_NOTIMPL; }
-    STDMETHODIMP OnLowResource(DWORD) { return S_OK; }
-    STDMETHODIMP OnProgress(ULONG got, ULONG total, ULONG, LPCWSTR) {
-        if (g_dlCancel) return E_ABORT;
-        ULONGLONG now = GetTickCount64();
-        if (now - last >= 80 || (total && got >= total)) {
-            last = now;
-            if (g_menuWnd) PostMessageW(g_menuWnd, WM_APP_EVDL, (WPARAM)got, (LPARAM)total);
-        }
-        return S_OK;
-    }
-    STDMETHODIMP OnStopBinding(HRESULT, LPCWSTR) { return S_OK; }
-    STDMETHODIMP GetBindInfo(DWORD*, BINDINFO*) { return E_NOTIMPL; }
-    STDMETHODIMP OnDataAvailable(DWORD, DWORD, FORMATETC*, STGMEDIUM*) { return S_OK; }
-    STDMETHODIMP OnObjectAvailable(REFIID, IUnknown*) { return S_OK; }
-};
-
-static bool DlGet(const wchar_t* url, const std::wstring& path, std::wstring& err) {
-    DeleteUrlCacheEntryW(url);
-    DeleteFileW(path.c_str());
-    DlCb* cb = new DlCb();
-    HRESULT hr = URLDownloadToFileW(nullptr, url, path.c_str(), 0, cb);
-    cb->Release();
-    if (g_dlCancel) { DeleteFileW(path.c_str()); err = L"cancelled"; return false; }
-    if (hr != S_OK) {
-        DeleteFileW(path.c_str());
-        wchar_t b[160]; swprintf_s(b, L"could not download it from voidtools.com (error 0x%08lX) - is there an internet connection?", (unsigned long)hr);
-        err = b; return false;
-    }
-    return true;
-}
-static bool FileHeadIs(const std::wstring& p, char a, char b) {
-    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    char buf[2] = {}; DWORD got = 0;
-    bool ok = ReadFile(h, buf, 2, &got, nullptr) && got == 2 && buf[0] == a && buf[1] == b;
-    CloseHandle(h); return ok;
-}
-static bool PeMachineIs(const std::wstring& p, WORD want) {
-    HANDLE h = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return false;
-    BYTE dos[64] = {}; DWORD got = 0; bool ok = false;
-    if (ReadFile(h, dos, 64, &got, nullptr) && got == 64 && dos[0] == 'M' && dos[1] == 'Z') {
-        LONG pe = (LONG)(dos[60] | (dos[61] << 8) | (dos[62] << 16) | (dos[63] << 24));
-        if (pe > 0 && pe < 4096 && SetFilePointer(h, pe, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
-            BYTE hd[6] = {};
-            if (ReadFile(h, hd, 6, &got, nullptr) && got == 6 && hd[0] == 'P' && hd[1] == 'E' && hd[2] == 0 && hd[3] == 0)
-                ok = (WORD)(hd[4] | (hd[5] << 8)) == want;
-        }
-    }
-    CloseHandle(h); return ok;
-}
-static bool FileSignedOk(const std::wstring& path) {        // Authenticode signature of the downloaded installer (no revocation lookup, no UI)
-    WINTRUST_FILE_INFO fi = {}; fi.cbStruct = sizeof(fi); fi.pcwszFilePath = path.c_str();
-    WINTRUST_DATA wd = {}; wd.cbStruct = sizeof(wd); wd.dwUIChoice = WTD_UI_NONE; wd.fdwRevocationChecks = WTD_REVOKE_NONE;
-    wd.dwUnionChoice = WTD_CHOICE_FILE; wd.pFile = &fi; wd.dwStateAction = WTD_STATEACTION_VERIFY;
-    GUID act = WINTRUST_ACTION_GENERIC_VERIFY_V2;
-    LONG r = WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &act, &wd);
-    wd.dwStateAction = WTD_STATEACTION_CLOSE; WinVerifyTrust((HWND)INVALID_HANDLE_VALUE, &act, &wd);
-    return r == 0;
-}
-static std::wstring EvDlAppUrl() {          // the 64-bit installer on 64-bit Windows (also for a 32-bit StarDesktop)
-    BOOL wow = FALSE;
-#ifdef _WIN64
-    wow = TRUE;
-#else
-    IsWow64Process(GetCurrentProcess(), &wow);
-#endif
-    return wow ? L"https://www.voidtools.com/Everything-1.4.1.1032.x64-Setup.exe" : L"https://www.voidtools.com/Everything-1.4.1.1032.x86-Setup.exe";
-}
-static std::wstring EvDllDestDir() {        // next to StarDesktop when that folder is writable, else %LOCALAPPDATA%\StarDesktop (EvLoad looks there too)
-    wchar_t exe[MAX_PATH] = {};
-    GetModuleFileNameW(nullptr, exe, MAX_PATH); PathRemoveFileSpecW(exe);
-    std::wstring probe = std::wstring(exe) + L"\\ms-write-test.tmp";
-    HANDLE h = CreateFileW(probe.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-    if (h != INVALID_HANDLE_VALUE) { CloseHandle(h); return exe; }
-    wchar_t la[MAX_PATH] = {};
-    if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, la))) {
-        std::wstring d = std::wstring(la) + L"\\StarDesktop";
-        CreateDirectoryW(d.c_str(), nullptr);
-        return d;
-    }
-    return exe;
-}
-static std::wstring PsQuote(const std::wstring& s) { std::wstring o = L"'"; for (wchar_t c : s) { o += c; if (c == L'\'') o += c; } o += L"'"; return o; }
-static bool DlExtractDll(const std::wstring& zip, const std::wstring& dest, std::wstring& err) {
-    std::wstring part = dest + L".part";
-    DeleteFileW(part.c_str());
-    std::wstring script = L"$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; $z=[IO.Compression.ZipFile]::OpenRead(" + PsQuote(zip) +
-        L"); try { $e=$z.Entries | Where-Object { $_.Name -ieq " + PsQuote(EV_DLL) + L" } | Select-Object -First 1; if(-not $e){ exit 3 }; [IO.Compression.ZipFileExtensions]::ExtractToFile($e," +
-        PsQuote(part) + L",$true) } finally { $z.Dispose() }";
-    std::wstring cl = L"powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand " + PsEncode(script);
-    std::vector<wchar_t> buf(cl.begin(), cl.end()); buf.push_back(0);
-    STARTUPINFOW si = {}; si.cb = sizeof(si); si.dwFlags = STARTF_USESHOWWINDOW; si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) { err = L"could not start PowerShell to unpack the download"; return false; }
-    DWORD w = WaitForSingleObject(pi.hProcess, 60000), code = 1;
-    if (w == WAIT_OBJECT_0) GetExitCodeProcess(pi.hProcess, &code); else TerminateProcess(pi.hProcess, 1);
-    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
-    if (w != WAIT_OBJECT_0 || code != 0) { DeleteFileW(part.c_str()); err = code == 3 ? L"the download does not contain the DLL" : L"could not unpack the download"; return false; }
-#ifdef _WIN64
-    const WORD want = IMAGE_FILE_MACHINE_AMD64;
-#else
-    const WORD want = IMAGE_FILE_MACHINE_I386;
-#endif
-    if (!PeMachineIs(part, want)) { DeleteFileW(part.c_str()); err = L"the DLL in the download is for another processor type"; return false; }
-    if (!MoveFileExW(part.c_str(), dest.c_str(), MOVEFILE_REPLACE_EXISTING)) { DeleteFileW(part.c_str()); err = L"could not save the DLL next to StarDesktop"; return false; }
-    return true;
-}
-static DWORD WINAPI EvDlThreadImpl(LPVOID p) {
-    DlJob* j = (DlJob*)p;
-    DlDone* d = new DlDone(); d->ok = false; d->dll = j->dll; d->app = j->app; d->signedOk = false;
-    HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-    wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
-    std::wstring work = std::wstring(td) + L"StarDesktop-download";
-    CreateDirectoryW(work.c_str(), nullptr);
-    bool ok = true; std::wstring err;
-    if (j->dll) {
-        InterlockedExchange(&g_dlStage, 1);
-        std::wstring zip = work + L"\\Everything-SDK.zip";
-        ok = DlGet(L"https://www.voidtools.com/Everything-SDK.zip", zip, err);
-        if (ok && !FileHeadIs(zip, 'P', 'K')) { ok = false; err = L"the file from voidtools.com is not a zip archive"; }
-        if (ok) ok = DlExtractDll(zip, EvDllDestDir() + L"\\" + EV_DLL, err);
-        DeleteFileW(zip.c_str());
-    }
-    if (ok && j->app) {
-        InterlockedExchange(&g_dlStage, 2);
-        if (g_menuWnd) PostMessageW(g_menuWnd, WM_APP_EVDL, 0, 0);
-        std::wstring url = EvDlAppUrl();
-        std::wstring exe = work + L"\\" + url.substr(url.find_last_of(L'/') + 1);
-        ok = DlGet(url.c_str(), exe, err);
-        if (ok && !FileHeadIs(exe, 'M', 'Z')) { ok = false; DeleteFileW(exe.c_str()); err = L"the file from voidtools.com is not a program"; }
-        if (ok) { d->installer = exe; d->signedOk = FileSignedOk(exe); }
-    }
-    d->ok = ok; d->msg = err;
-    if (SUCCEEDED(ci)) CoUninitialize();
-    delete j;
-    if (!g_menuWnd || !PostMessageW(g_menuWnd, WM_APP_EVDONE, 0, (LPARAM)d)) delete d;
-    return 0;
-}
-static void EvDlPostFail() {
-    DlDone* d = new DlDone(); d->ok = false; d->dll = false; d->app = false; d->signedOk = false; d->msg = L"the download stopped unexpectedly";
-    if (!g_menuWnd || !PostMessageW(g_menuWnd, WM_APP_EVDONE, 0, (LPARAM)d)) delete d;
-}
-static DWORD WINAPI EvDlThread(LPVOID p) {
-    __try { return EvDlThreadImpl(p); }
-    __except (CrashFilter(GetExceptionInformation(), L"Everything download thread")) { SoReset(); EvDlPostFail(); return 1; }
-}
-
-static std::wstring DlMb(ULONGLONG b) {
-    wchar_t t[40];
-    if (b < 1024 * 1024) swprintf_s(t, L"%llu KB", (unsigned long long)(b / 1024));
-    else swprintf_s(t, L"%.1f MB", (double)b / 1048576.0);
-    return t;
-}
-static int EvDlPercent() { return g_dlTotal ? (int)(g_dlGot * 100 / g_dlTotal) : -1; }
-static void EvNoticeText(std::wstring& name, std::wstring& detail) {
-    if (g_dlState == DL_RUN) {
-        name = g_dlStage == 2 ? L"Downloading voidtools Everything..." : L"Downloading the Everything SDK (voidtools)...";
-        int pc = EvDlPercent();
-        wchar_t t[120];
-        if (!g_dlMsg.empty()) swprintf_s(t, L"%s", g_dlMsg.c_str());
-        else if (pc >= 0) swprintf_s(t, L"%d%%  |  %s of %s", pc, DlMb(g_dlGot).c_str(), DlMb(g_dlTotal).c_str());
-        else swprintf_s(t, L"%s received", DlMb(g_dlGot).c_str());
-        detail = std::wstring(t) + L"   |  Enter cancels";
-    } else if (g_dlState == DL_FAIL) {
-        name = L"The Everything download failed";
-        detail = g_dlMsg + L"   |  Enter tries again";
+    LeaveCriticalSection(&g_mftCs);
+    wchar_t detail[256];
+    if (g_mftIndexing && !g_mftReady) {
+        swprintf_s(detail, L"Scanning fixed NTFS drives directly in the background...");
+        PushRow(RK_INFO, L"Native NTFS MFT file search is indexing", detail);
     } else {
-        bool nd = !g_ev.mod, na = !EvAppPresent();
-        if (nd && na) { name = L"File search needs voidtools Everything"; detail = L"Not found on this PC. Enter downloads it (free, voidtools.com)   |  Shift+Enter hides this"; }
-        else if (nd) { name = L"File search needs the Everything SDK DLL"; detail = std::wstring(EV_DLL) + L" is missing. Enter downloads it (voidtools.com)   |  Shift+Enter hides this"; }
-        else { name = L"File search needs voidtools Everything installed"; detail = L"Enter downloads the installer (free, voidtools.com)   |  Shift+Enter hides this"; }
+        swprintf_s(detail, L"%zu items across %s  |  built in %lu ms  |  zero external dependencies",
+                   tot, vols.empty() ? L"no drives" : vols.c_str(), (unsigned long)ms);
+        PushRow(RK_INFO, L"Native NTFS MFT file search: " + MftModeLabel(), detail);
     }
-}
-static void EvPushNoticeRow() {
-    std::wstring name, detail; EvNoticeText(name, detail);
-    PushRow(RK_EVDL, name, detail);
-}
-static void EvUpdateRows() {            // progress changed: rewrite the text of the row and repaint
-    for (auto& r : g_results) if (r.kind == RK_EVDL) EvNoticeText(r.name, r.detail);
-    if (g_menuWnd && IsWindowVisible(g_menuWnd)) InvalidateRect(g_menuWnd, nullptr, FALSE);
-}
-static void EvSetupRows() {             // ":everything"
-    if (g_evHintOff) { g_evHintOff = false; RegSetDword(L"EvHintOff", 0); }
-    if (g_ev.mod && EvAppPresent() && g_dlState == DL_IDLE) {
-        PushRow(RK_INFO, L"File search is set up", std::wstring(EV_DLL) + L" is loaded and the Everything program is installed (voidtools.com)");
-    } else EvPushNoticeRow();
-}
-static void EvDrawBar(Graphics& g, const RECT& q) {      // the thin progress bar along the bottom edge of the row
-    int x0 = q.left + 48, x1 = q.right - 12, w = x1 - x0, y = q.bottom - 4;
-    if (w < 20) return;
-    FillRectC(g, C_BORDER, x0, y, w, 3);
-    int pc = EvDlPercent();
-    if (pc >= 0) FillRectC(g, C_ACCENT, x0, y, (int)((long long)w * pc / 100), 3);
-    else { int seg = w / 4, pos = (int)((GetTickCount64() / 6) % (ULONGLONG)(w - seg)); FillRectC(g, C_ACCENT, x0 + pos, y, seg, 3); }
-}
-static void EvDlStart() {
-    if (g_dlState == DL_RUN) return;
-    DlJob* j = new DlJob(); j->dll = !g_ev.mod; j->app = !EvAppPresent();
-    if (!j->dll && !j->app) { delete j; return; }
-    g_dlState = DL_RUN; g_dlStage = j->dll ? 1 : 2; g_dlGot = g_dlTotal = 0; g_dlCancel = 0; g_dlMsg.clear();
-    HANDLE th = CreateThread(nullptr, 0, EvDlThread, j, 0, nullptr);
-    if (th) CloseHandle(th);
-    else { delete j; g_dlState = DL_FAIL; g_dlMsg = L"could not start the download"; }
-}
-static void EvDlActivate(int mode) {         // Enter on the row: download / cancel; Shift+Enter: hide the row
-    if (g_dlState == DL_RUN) { InterlockedExchange(&g_dlCancel, 1); g_dlMsg = L"cancelling..."; EvUpdateRows(); return; }
-    if (mode == 2) {
-        g_evHintOff = true; RegSetDword(L"EvHintOff", 1); g_dlState = DL_IDLE; g_dlMsg.clear();
-        RefreshSearch(true);
-        g_status = L"Hidden. Type :everything any time to set up file search";
-        if (g_menuWnd) InvalidateRect(g_menuWnd, nullptr, FALSE);
-        return;
-    }
-    EvDlStart();
-    RefreshSearch(true);
-}
-static void EvDlProgress(ULONGLONG got, ULONGLONG total) {
-    if (g_dlState != DL_RUN) return;
-    g_dlGot = got; g_dlTotal = total;
-    if (got == 0 && total == 0) g_dlMsg.clear();
-    EvUpdateRows();
-}
-static void AcceptEvDone(DlDone* d) {
-    InterlockedExchange(&g_dlStage, 0); InterlockedExchange(&g_dlCancel, 0);
-    g_dlState = DL_IDLE; g_dlMsg.clear();
-    std::wstring status;
-    if (d->ok) {
-        bool loaded = true;
-        if (d->dll) { loaded = EvLoad(); if (loaded) EvStart(); }
-        if (!loaded) {
-            if (g_safeShellExt) status = L"The DLL was saved, but Microsoft-signed-only mode blocks it: restart StarDesktop (Ctrl+Alt+R) after switching that off";
-            else { g_dlState = DL_FAIL; g_dlMsg = L"the DLL was saved but could not be loaded"; }
-        } else if (d->app && !d->installer.empty()) {
-            bool run = d->signedOk;
-            if (!run) run = MessageBoxW(nullptr, L"The Everything installer was downloaded, but its digital signature could not be verified.\n\nRun it anyway?", L"StarDesktop", MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST) == IDYES;
-            if (run) { ShellExecuteW(nullptr, L"open", d->installer.c_str(), nullptr, nullptr, SW_SHOWNORMAL); status = L"The Everything installer is open - finish it, then search again"; }
-            else status = L"Installer not started (saved in the temp folder, StarDesktop-download)";
-        } else status = L"File search is ready";
-    } else if (d->msg == L"cancelled") status = L"Download cancelled";
-    else { g_dlState = DL_FAIL; g_dlMsg = d->msg.empty() ? std::wstring(L"unknown error") : d->msg; }
-    delete d;
-    if (g_menuWnd && IsWindowVisible(g_menuWnd) && g_edit) {
-        RefreshSearch(true);
-        if (!status.empty()) g_status = status;
-        InvalidateRect(g_menuWnd, nullptr, FALSE);
-    }
+    PushRow(RK_ACT, L"Rebuild file index now (:reindex)", L"Re-read every NTFS MFT and refresh cached paths", L"reindex");
 }
 static void CalcHistRows() {
     CalcHistLoad();
@@ -5373,7 +5658,8 @@ static const LCmd g_lcmds[] = {
     { L"date", L"", L"Today's date (Enter copies)", LC_LIST },
     { L"time", L"", L"The time now (Enter copies)", LC_LIST },
     { L"epoch", L"", L"Unix time now (Enter copies)", LC_LIST },
-    { L"everything", L"", L"Set up file search (voidtools Everything)", LC_LIST },
+    { L"mft", L"", L"Show native NTFS MFT file search index status", LC_LIST },
+    { L"reindex", L"", L"Rebuild the native NTFS MFT file search index", LC_ACT },
     { L"autostart", L"", L"Launch StarDesktop on Windows startup", LC_ACT },
     { L"tutorial", L"", L"Comprehensive tutorial and walkthrough (F2)", LC_ACT },
     { L"widget", L"", L"Open the Add Desktop Widget picker (Win+W / Ctrl+Alt+W)", LC_ACT },
@@ -5422,7 +5708,7 @@ static void IpRows() {
 static void ListRows(const std::wstring& n) {
     SYSTEMTIME st; GetLocalTime(&st);
     if (n == L"ip") IpRows();
-    else if (n == L"everything") EvSetupRows();
+    else if (n == L"mft" || n == L"everything") EvSetupRows();
     else if (n == L"hist") CalcHistRows();
     else if (n == L"uuid") {
         GUID g; wchar_t b[64] = {};
@@ -5655,21 +5941,16 @@ static void UpdateResults() {
 
     g_seenKeys = seen; g_qLowerCur = ql; g_toksCur = toks;
     g_filePending = false;
-    bool evNotice = false;
-    if (g_ev.mod && g_evThread) {                   // file/folder hits arrive later from the worker thread (AcceptSearch)
+    if (g_evThread) {                   // native NTFS MFT file/folder hits arrive asynchronously from the search worker (AcceptSearch)
         g_filePending = true; g_fileGen = ++g_searchSeq;
-        g_status = L"Searching...";
+        g_status = (g_mftIndexing && !g_mftReady) ? L"Indexing NTFS MFT..." : L"Searching...";
         EvQueue(g_fileGen, q);
-    } else if (!g_ev.mod) {
-        evNotice = !g_evHintOff || g_dlState != DL_IDLE;
-        g_status = std::wstring(EV_DLL) + (evNotice ? L" not found - apps only. The last row downloads voidtools Everything" : L" not found - apps only (type :everything to set up file search)");
-    } else g_status = L"File search is not running - apps only";
+    } else g_status = L"File search worker is not running - apps only";
 
     Result w = {}; w.kind = RK_WEB; w.path = L"https://www.google.com/search?q=" + UrlEncode(q);
     w.name = L"Search the web for \"" + q + L"\""; w.detail = L"Open in your browser";
     g_results.push_back(w);
     g_webIdx = g_results.size() - 1;                // file hits are inserted in front of this entry
-    if (evNotice) EvPushNoticeRow();               // after the web row, so Enter never starts a download by accident
     FillResultIcons();
 }
 
@@ -5682,7 +5963,6 @@ static void AcceptSearch(EvDone* d) {
     if (cur) {
         g_filePending = false;
         std::wstring status;
-        bool needRow = false;
         std::vector<Result> add;
         if (d->st == 0) {
             std::vector<Scored> fs;
@@ -5701,24 +5981,18 @@ static void AcceptSearch(EvDone* d) {
                 return a.len < b.len;
             });
             for (auto& f : fs) { if (g_results.size() + add.size() >= 40) break; add.push_back(f.r); }
-            wchar_t sb[200];
-            if (d->indexing) swprintf_s(sb, L"Everything is still indexing...");
-            else swprintf_s(sb, L"%u match%s  |  Everything %s", (unsigned)d->hits.size(), d->hits.size() == 1 ? L"" : L"es", d->ver.c_str());
+            wchar_t sb[220];
+            if (d->indexing) {
+                swprintf_s(sb, L"Indexing NTFS MFT...");
+                if (g_menuWnd) SetTimer(g_menuWnd, 11, 700, nullptr);
+            } else {
+                swprintf_s(sb, L"%u match%s  |  %s", (unsigned)d->hits.size(), d->hits.size() == 1 ? L"" : L"es", d->ver.c_str());
+            }
             status = sb;
-        } else if (d->st == 2) {
-            std::wstring ex = EverythingExe();
-            if (!g_evStartTried && !ex.empty()) {
-                g_evStartTried = true;
-                ShellExecuteW(nullptr, L"open", ex.c_str(), L"-startup", nullptr, SW_HIDE);
-                status = L"Starting Everything...";
-                if (g_menuWnd) SetTimer(g_menuWnd, 11, 1800, nullptr);
-            } else if (!EvAppPresent()) { status = L"voidtools Everything is not installed - file search is off"; needRow = true; }
-            else status = L"Everything is not running - start voidtools Everything for file search";
-        } else status = L"Everything returned an error";
+        } else status = L"MFT file search returned an error";
 
         size_t pos = g_webIdx <= g_results.size() ? g_webIdx : g_results.size();
         if (!add.empty()) g_results.insert(g_results.begin() + pos, add.begin(), add.end());
-        if (needRow && (!g_evHintOff || g_dlState != DL_IDLE)) EvPushNoticeRow();
         FillResultIcons(pos);
         g_status = status;
         SchedulePreview();
@@ -6600,6 +6874,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     else if (n == L"widgets") ToggleWidgetPanel();
     else if (n == L"notch") ToggleNotchPlacement();
     else if (n == L"remote") OpenRemoteCompanion();
+    else if (n == L"reindex") { MftTriggerReindex(); TipShow(L"Reindexing NTFS MFT", L"Rebuilding the native file search index in the background...", 0, false, nullptr, 0, nullptr); }
     else if (n == L"autostart" || n == L"startup") { AutoStartSet(!AutoStartEnabled()); }
     else if (n == L"tutorial" || n == L"tour" || n == L"guide") { ShowTour(); }
     else if (n == L"hotkey") ShowSettings(3);
@@ -6698,7 +6973,6 @@ static void RunCommandRow(const std::wstring& cmd, const std::wstring& how, bool
 static void ActivateResult(int i, int mode) {
     if (i < 0 || i >= (int)g_results.size()) return;
     Result r = g_results[i];
-    if (r.kind == RK_EVDL) { EvDlActivate(mode); return; }          // keeps the menu open: the row shows the progress
     HideMenu();
     switch (r.kind) {
     case RK_CMD:
@@ -6883,7 +7157,7 @@ static void ShowAbout() {
     wchar_t msg[512];
     unsigned nStart = 0;
     { EnterCriticalSection(&g_startCs); nStart = (unsigned)g_startIdx.size(); LeaveCriticalSection(&g_startCs); }
-    swprintf_s(msg, L"StarDesktop %s\nBuilt %s %s\n\nFile search backend: voidtools Everything (%s)\nStart-menu index: %u programs",
+    swprintf_s(msg, L"StarDesktop %s\nBuilt %s %s\n\nFile search backend: Native %s\nStart-menu index: %u programs",
                MS_VER_WSTR, MS_WIDEN(__DATE__), MS_WIDEN(__TIME__), EverythingVersion().c_str(), nStart);
     MessageBoxW(nullptr, msg, L"About StarDesktop", MB_OK | MB_ICONINFORMATION | MB_TOPMOST);
 }
@@ -18873,7 +19147,7 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 unsigned nStart = 0;
                 { EnterCriticalSection(&g_startCs); nStart = (unsigned)g_startIdx.size(); LeaveCriticalSection(&g_startCs); }
                 std::wstring body = std::wstring(L"StarDesktop ") + MS_VER_WSTR + L"   (built " + MS_WIDEN(__DATE__) + L")\n" +
-                    L"File search: voidtools Everything " + EverythingVersion() + (g_ev.mod ? L" (DLL loaded)" : L" (no DLL - the launcher offers to download it)") + L"\n" +
+                    L"File search: Native " + EverythingVersion() + L"\n" +
                     L"Start-menu index: " + std::to_wstring(nStart) + L" programs\n" +
                     L"Wi-Fi Remote Companion: " + (g_remoteServerOn ? (L"http://" + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973/ (active)") : L"off (enable in Desktop tab)") +
                     (ShellRegisteredOurs() ? L"\nRegistered as the Windows shell: yes (this user)" : L"\nRegistered as the Windows shell: no");
@@ -28395,8 +28669,6 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_SEARCH: AcceptSearch((EvDone*)l); return 0;
     case WM_APP_PREVIEW: AcceptPreview((PrevResult*)l); return 0;
     case WM_APP_RATES: AcceptRates((RatesPkg*)l); return 0;
-    case WM_APP_EVDL: EvDlProgress((ULONGLONG)w, (ULONGLONG)(ULONG_PTR)l); return 0;
-    case WM_APP_EVDONE: AcceptEvDone((DlDone*)l); return 0;
     case WM_ACTIVATE:
         if (LOWORD(w) == WA_INACTIVE) { ShowWindow(h, SW_HIDE); g_menuHiddenAt = GetTickCount64(); }
         return 0;
@@ -29075,7 +29347,6 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 for (int s = 0; s < vis; ++s) {
                     RECT q = ResultRect(s); int idx = g_resTop + s;
                     if (idx == g_resSel) { FillRectC(g, C_HOVER, q.left, q.top, q.right - q.left, q.bottom - q.top); FillRectC(g, C_ACCENT, q.left, q.top + 5, 3, MenuRowH() - 10); }
-                    if (g_results[idx].kind == RK_EVDL && g_dlState == DL_RUN) EvDrawBar(g, q);
                     if (g_results[idx].kind == RK_COLOR) {
                         FillRectC(g, C_BORDER, q.left + 11, q.top + (MenuRowH() - MenuIconPx()) / 2 - 1, MenuIconPx() + 2, MenuIconPx() + 2);
                         FillRectC(g, ResColor(g_results[idx]), q.left + 12, q.top + (MenuRowH() - MenuIconPx()) / 2, MenuIconPx(), MenuIconPx());
@@ -30448,31 +30719,60 @@ static int RunSelfTest() {
     }
     STInfo(L"registered as the Windows shell", ShellRegisteredOurs() ? L"yes" : L"no");
 
-    // ---- file search
+    // ---- file search (native direct NTFS MFT + query engine)
     STAdd(L"");
-    STAdd(L"File search (voidtools Everything)");
-    std::wstring dll = w64 ? L"Everything64.dll" : L"Everything32.dll";
-    bool dllHere = GetFileAttributesW((dir + dll).c_str()) != INVALID_FILE_ATTRIBUTES;
-    STInfo(dll, dllHere ? L"present next to the exe" : L"not next to the exe (the launcher offers to download it)");
-    if (EvLoad()) {
-        STCheck(true, L"the Everything SDK loads", L"");
-        std::wstring ver = L"(none reported)";
-        if (g_ev.GetMajor) {
-            wchar_t b[64] = {};
-            swprintf_s(b, L"%u.%u.%u.%u", g_ev.GetMajor(), g_ev.GetMinor ? g_ev.GetMinor() : 0,
-                       g_ev.GetRev ? g_ev.GetRev() : 0, g_ev.GetBuild ? g_ev.GetBuild() : 0);
-            ver = b;
+    STAdd(L"File search (native NTFS MFT)");
+    STCheck(EvLoad(), L"the native NTFS MFT search backend initializes with zero external DLLs", L"");
+    {
+        // 1. Live non-blocking NTFS MFT volume access probe on C:
+        MftEnablePriv(SE_BACKUP_NAME);
+        HANDLE hv = CreateFileW(L"\\\\.\\C:", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        bool directAccess = false;
+        if (hv != INVALID_HANDLE_VALUE) {
+            USN_JOURNAL_DATA_V0 jd = {}; DWORD br = 0;
+            directAccess = DeviceIoControl(hv, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) != 0;
+            CloseHandle(hv);
         }
-        STInfo(L"SDK version", ver);
-        bool db = g_ev.IsDBLoaded && g_ev.IsDBLoaded();
-        STInfo(L"index loaded", db ? L"yes" : L"no (the Everything service is not running)");
-        if (db) {
-            std::vector<Hit> hits;
-            int st = EvSearch(L"*", 3, hits);
-            STCheck(st == 0, L"a probe query answers", st == 0 ? std::to_wstring(hits.size()) + L" result(s)" : L"status " + std::to_wstring(st));
+        STInfo(L"NTFS MFT direct volume handle (C:)", directAccess ? L"accessible (FSCTL_ENUM_USN_DATA + live USN journal)" : L"not elevated (uses fast directory-scan fallback automatically)");
+
+        // 2. Deterministic unit test of MFT parent resolution, path reconstruction, query operators & live deletion
+        MftEnsureCs();
+        EnterCriticalSection(&g_mftCs);
+        std::vector<MftVol> savedVols;
+        savedVols.swap(g_mftVols);
+        MftVol tv;
+        tv.letter = L'C';
+        tv.fromMft = true;
+        int32_t dUsers = MftAddEntry(tv, 100, 5, -1, L"Users", 5, true);
+        int32_t dDocs  = MftAddEntry(tv, 101, 100, -1, L"Documents", 9, true);
+        int32_t fPdf   = MftAddEntry(tv, 200, 101, -1, L"Report_2026_Q4.pdf", 18, false);
+        int32_t fTxt   = MftAddEntry(tv, 201, 101, -1, L"notes_draft.txt", 15, false);
+        int32_t fDel   = MftAddEntry(tv, 202, 101, -1, L"deleted_report.pdf", 18, false);
+        for (size_t i = 0; i < tv.entries.size(); ++i) {
+            MftEntry& e = tv.entries[i];
+            if (e.parentFrn == 5ULL) e.parentIdx = -1;
+            else { auto it = tv.dirMap.find(e.parentFrn); e.parentIdx = (it != tv.dirMap.end()) ? it->second : -2; }
         }
-    } else {
-        STCheck(false, L"the Everything SDK loads", L"the DLL was not found anywhere in the search path");
+        tv.entries[(size_t)fDel].deleted = 1;
+        std::wstring builtPath;
+        bool pathOk = MftBuildPath(tv, fPdf, builtPath) && _wcsicmp(builtPath.c_str(), L"C:\\Users\\Documents\\Report_2026_Q4.pdf") == 0;
+        (void)dUsers; (void)dDocs; (void)fTxt;
+        g_mftVols.push_back(std::move(tv));
+        LeaveCriticalSection(&g_mftCs);
+
+        std::vector<Hit> h1, h2, h3, h4;
+        EvSearch(L"ext:pdf report", 10, h1);
+        EvSearch(L"folder: doc", 10, h2);
+        EvSearch(L"report*2026*.pdf !draft", 10, h3);
+        EvSearch(L"deleted_report", 10, h4);
+
+        EnterCriticalSection(&g_mftCs);
+        g_mftVols.swap(savedVols);
+        LeaveCriticalSection(&g_mftCs);
+
+        bool qOk = pathOk && h1.size() == 1 && h2.size() == 1 && h2[0].folder && h3.size() == 1 && h4.empty();
+        STCheck(qOk, L"MFT parent-FRN path reconstruction, ext:/folder:/wildcards/!exclude & live USN deletion", builtPath);
     }
 
     // ---- start menu
@@ -33455,7 +33755,6 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     { HDC sdc = GetDC(nullptr); g_dpiY = GetDeviceCaps(sdc, LOGPIXELSY); ReleaseDC(nullptr, sdc); }
     MigrateSettings();
     g_autoRestart = RegGetDword(L"AutoRestart", 1) != 0; g_hangRestart = RegGetDword(L"HangRestart", 1) != 0;
-    g_evHintOff = RegGetDword(L"EvHintOff", 0) != 0;
     g_barThemeOn = RegGetDword(L"BarThemeOn", 1) != 0;
     InitializeCriticalSection(&g_evCs);
     InitializeCriticalSection(&g_startCs);

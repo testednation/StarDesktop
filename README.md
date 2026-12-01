@@ -15,7 +15,7 @@ It is a single executable with no runtime to install. Settings live in `HKEY_CUR
 3. Building from source
 4. What is in it
 5. Keyboard shortcuts
-6. File search (voidtools Everything)
+6. File search (native NTFS MFT)
 7. Using it as your default shell
 8. Settings, logs and troubleshooting
 9. Files in this folder
@@ -23,17 +23,17 @@ It is a single executable with no runtime to install. Settings live in `HKEY_CUR
 
 ## 1. Requirements
 
-Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To build it yourself you need the Visual Studio Build Tools (MSVC) and the Windows 10/11 SDK. File search needs the free voidtools Everything program, which StarDesktop can download for you the first time you search for a file.
+Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To build it yourself you need the Visual Studio Build Tools (MSVC) and the Windows 10/11 SDK. Instant file search is built directly into StarDesktop using native NTFS MFT enumeration — no external search service or third-party DLL is required.
 
 ## 2. Installing
 
-### StarDesktop 4.60.0 release files
+### StarDesktop 4.61.0 release files
 
 | Filename | How to use it |
 | --- | --- |
-| `StarDesktop-Setup-4.60.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
-| `StarDesktop-Portable-4.60.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Keep the matching Everything DLL beside the executable for file search. |
-| `StarDesktop-WinPE-4.60.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
+| `StarDesktop-Setup-4.61.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
+| `StarDesktop-Portable-4.61.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Completely self-contained — no external DLLs needed. |
+| `StarDesktop-WinPE-4.61.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
 
 Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
 
@@ -45,7 +45,7 @@ In **Settings → General**, select **Choose custom file manager** and pick its 
 
 There are three ways, from simplest to most involved.
 
-1. Run it where it is. Build it (section 3) or take a built `StarDesktop.exe`, put it in any folder together with `Everything64.dll`, and start it. Nothing is written outside your user profile.
+1. Run it where it is. Build it (section 3) or take a built `StarDesktop.exe` and start it anywhere. Nothing is written outside your user profile, and no external DLLs are required.
 2. Use the installer. `installer\StarDesktop.iss` is an Inno Setup 6 script. Build StarDesktop, install Inno Setup, and run `build-installer.bat`. The resulting `dist\StarDesktop-Setup-<version>.exe` installs the app, adds Start menu and optional desktop shortcuts, and registers an uninstaller. If StarDesktop became the shell during setup, uninstalling restores the previous shell or the Windows default.
 3. Without extra tools. `installer\install.bat` copies the built files to Program Files with a Start menu shortcut and an uninstall entry. `installer\PAQUET-BUILDER.md` lists everything a Paquet Builder project needs.
 
@@ -65,7 +65,7 @@ build-installer.bat  the Inno Setup installer, into dist\
 
 `build-all.bat` runs the three steps in order and stops at the first failure; the summary at the end names the steps that passed and the one that broke. Each step script returns a real exit code, so it also works from another script.
 
-Both builds expect the matching Everything DLL (`Everything64.dll` or `Everything32.dll`, from the voidtools SDK) next to the exe. `build.bat` copies it from `Documents\EverythingSDK\dll` when it is there. Without it everything works except file search, and StarDesktop offers to download it.
+Both builds are completely self-contained single executables with built-in native NTFS MFT file search — no third-party DLLs or background search apps are required.
 
 ### Checking a build
 
@@ -73,7 +73,7 @@ Both builds expect the matching Everything DLL (`Everything64.dll` or `Everythin
 StarDesktop.exe --self-test
 ```
 
-writes a report (and prints it when started from a console), writes `selftest.log` next to the exe and returns 0 or 1. It checks that the settings key can be written and read back, that the Winlogon key is readable, whether the Everything SDK loads and its index answers a query, how many programs the Start-menu scan finds, and whether the watchdog can really launch a child process and hear back from it. It never creates a window or touches the session. `build-all.bat` runs it as its last step.
+writes a report (and prints it when started from a console), writes `selftest.log` next to the exe and returns 0 or 1. It checks that the settings key can be written and read back, that the Winlogon key is readable, that the native NTFS MFT search engine initializes and passes query/path/operator tests, how many programs the Start-menu scan finds, and whether the watchdog can really launch a child process and hear back from it. It never creates a window or touches the session. `build-all.bat` runs it as its last step.
 
 ### Signing a build
 
@@ -142,13 +142,15 @@ A shell is a good candidate for signing: the installer writes to `HKLM` and the 
 
 **4.60.0 (Visual Widget Picker, Live Widgets, Updated Tutorial/Settings & Shortcuts).** Replaced the raw drag-to-create popup menu with a native GDI+ keyboard-first **Add Desktop Widget** picker (**Win+W** / **Ctrl+Alt+W**, blank-desktop drag, desktop menu, or `:widget`) featuring a 2×4 card grid (`1`–`8`, arrows + `Enter`, `Tab` glass surface selector, `Esc` cancel). Fixed floating widget live updates and interactions: added real `%media%`, `%artist%`, `%media_status%`, `%weather%`, `%temp%`, `%city%`, and `%focus%` tokens plus interactive click actions (`action=media|focus|weather`), real editable Sticky Notes (`NoteNewAt`), auto-enabling Fences mode for Folder Fences, live resize rendering with a visible corner grip, multi-monitor `ClientToScreen` placement, and full right-click widget management (change glass style, duplicate, edit, hide, delete). Expanded **Settings** (all 7 Start menu layouts, OpenPixel Notch placement & glass style, Wi-Fi Remote Companion toggle, ExtraDock theme / 4-edge snap / Space-aware Live Dock, and About tab Remote Deck status + F2 tutorial launcher), upgraded all 5 tabs of the **F2 Tutorial**, refreshed the **Win+? Shortcut Guide**, and added rebindable shortcuts (**Win+W**, **Win+Shift+P**, **Win+Shift+N**, **Win+Shift+I**) and global quick keys (**Ctrl+Alt+W**, **Ctrl+Alt+S**).
 
+**4.61.0 (Native Direct NTFS MFT File Search — Zero External Dependencies).** Dropped voidtools Everything (`Everything64.dll` / `Everything32.dll`, background service, and downloader) and replaced it with a built-in, zero-dependency **NTFS Master File Table** indexer (`FSCTL_ENUM_USN_DATA`) with live incremental **USN Journal** change tracking (`FSCTL_READ_USN_JOURNAL`) and automatic fast directory-scan fallback when unprivileged or on non-NTFS drives. Supports multi-word AND queries, `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:docs`, `!exclude`, `*` / `?` wildcards, persistent open-count ranking (`%LOCALAPPDATA%\StarDesktop\runcount.txt`), and `:mft` / `:reindex` launcher commands.
+
 **Flyouts from the keyboard.** None of the three flyouts needs a mouse. **Up / Left** and **Down / Right / Tab** walk a keyboard cursor over the controls in reading order - a thin accent ring marks where it is - and **Enter or Space** presses the control under it. On the volume and opacity sliders the arrows nudge the value 5% instead of moving on; in the notification centre **Enter** opens a notification and **Delete** dismisses it without opening; **Esc** closes the panel. The password prompt for a new network is a three-stop walk (field, Connect, Cancel).
 
 **Joining a Wi-Fi network.** The quick settings flyout lists every network in range, not just the profiles you have saved - saved ones first, then by signal strength, each with its strength and a padlock when it is secured. Pick a saved network and it connects; pick an open one and it joins; pick a secured one you have never used and the panel turns into a small password prompt that creates the profile and connects. A key under eight characters is refused with a notification. The list follows the radio: no Wi-Fi, or airplane mode, and it stays empty.
 
 **Settings window.** Right-click the taskbar > "Settings...", click the Start menu gear icon, or type `shellsettings` in the launcher. Five tabs (**General**, **Taskbar**, **Desktop**, **Keys**, **About**) hold every major shell setting in one searchable, resizable window: theme and accent, language and string editor, all 7 Start menu layouts and sizes, do-not-disturb, previews, drag snapping, custom file manager, taskbar height/edge/auto-hide/colour/opacity, virtual desktops, crash recovery, icon/thumbnail cache clearing, Dynamic Island / Taskbar Notch placement, OpenPixel Liquid & Candy Glass surfaces, Wi-Fi Remote Companion server (`:8973`), ExtraDock visual theme / 4-edge snapping / Space-aware Live Dock, Launch on Windows startup, auto-focus search on launch, Ctrl+Left/Right volume adjustment, and rebindable keyboard shortcuts. The **About** tab shows the version, Everything search status, Start-menu index count, live Wi-Fi Remote Companion URL, shell registration status, and a button to reopen the **Tutorial & Walkthrough (F2)**.
 
-**Start menu and launcher.** The start menu has a search box; Alt+Space opens the same search as a centred launcher. When idle, the menu shows your most-used apps in a **Recent** strip followed by the full app list grouped alphabetically under per-letter headers (the app column scrolls with the mouse wheel). As you type, the part of each result that matches your query is highlighted in the accent colour and bold. It finds programs, files and folders (through Everything), runs commands, calculates, converts units and currencies, previews colours, switches windows and keeps a clipboard history. See the table below for the syntax.
+**Start menu and launcher.** The start menu has a search box; Alt+Space opens the same search as a centred launcher. When idle, the menu shows your most-used apps in a **Recent** strip followed by the full app list grouped alphabetically under per-letter headers (the app column scrolls with the mouse wheel). As you type, the part of each result that matches your query is highlighted in the accent colour and bold. It finds programs, files and folders (directly from the NTFS Master File Table with zero external dependencies), runs commands, calculates, converts units and currencies, previews colours, switches windows and keeps a clipboard history. See the table below for the syntax.
 
 **Seven start-menu layouts.** Pick one in **Settings > General > Start menu layout**, on the appearance panel, with **`:ui classic|metro|win7|xp|vista|win11|win10`**, or by clicking the footer icon / **Win+Shift+U**, which cycles them all. The menu stays open while it switches. The layouts are: **Classic** (single-column app list), **Metro** (Windows 8 tile grid with bokeh wallpaper), **Windows 7** (account picture, pinned programs, jump links, All Programs), **Windows XP** (Luna blues, green All Programs pill), **Vista** (dark glass, bottom search), **Windows 11** (centred, pinned grid, recommended), and **Windows 10** (left nav rail, A-Z apps, live tiles).
 
@@ -174,13 +176,13 @@ A shell is a good candidate for signing: the installer writes to `HKLM` and the 
 
 | You type                                              | You get                                                                                 |
 | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| a name                                                | programs, files and folders; Everything operators work (`ext:pdf invoice`, `size:>1gb`) |
+| a name                                                | programs, files and folders; native MFT operators work (`ext:pdf;docx`, `folder:`, `file:`, `path:docs`, `!tmp`, `report*2026*.pdf`) |
 | `> dir` or `>> Get-Process`                           | run in Command Prompt or PowerShell, or show the output in a preview window             |
 | `= 2+2*3`, `20% of 150`, `sqrt(2)`                    | a calculator with history (`=` lists it, `ans` is the last result)                      |
 | `5 km to mi`, `100 usd to eur`                        | unit and currency conversion                                                            |
 | `#ff8800`, `rgb(255,136,0)`                           | colour preview in hex, rgb and hsl                                                      |
 | `? text`                                              | web search                                                                              |
-| `:lock`, `:vol 40`, `:dark`, `:qs`, `:everything` ... | commands; `:` alone lists them                                                          |
+| `:lock`, `:vol 40`, `:dark`, `:qs`, `:mft`, `:reindex` | commands; `:` alone lists them                                                          |
 | `clip`, `note text`, `kill name`, `w text`            | clipboard history (text, files and pictures), notes, end a process, switch to a window  |
 | `:hotkey`, `:lang`, `:tutorial`                       | rebind shortcuts (Keys tab), switch language, or open the interactive walkthrough       |
 | `:widget`, `:widgets`, `:notch`, `:remote`            | open Add Widget picker, toggle widget panel, flip Top Island / Bottom Notch, open Wi-Fi deck |
@@ -244,11 +246,13 @@ In the result list: Enter opens, Ctrl+Enter runs as administrator, Shift+Enter o
 
 Every shortcut in this table except Win+1..9, Win+Ctrl+Left/Right/1..9, the Win tap, Alt+Space, Alt+Tab, Win+Tab and Ctrl+Alt+R can be changed: settings window > **Keys**, or `:hotkey`.
 
-## 6. File search (voidtools Everything)
+## 6. File search (native NTFS MFT)
 
-File and folder search is done by voidtools Everything, a free search engine that indexes your drives in seconds. It needs two parts: the Everything program, and the SDK DLL next to StarDesktop (`Everything64.dll`, or `Everything32.dll` for the 32-bit build).
+File and folder search is built directly into StarDesktop — no voidtools Everything install, background service, or external DLL is needed.
 
-When either is missing, the launcher shows a row at the bottom of the results saying so. Press Enter on it to download what is missing from voidtools.com; an inline progress bar shows how far it is. The DLL is loaded straight away, and the Everything installer opens for you to finish. Shift+Enter hides the row, and typing `:everything` shows it again.
+- **Direct NTFS MFT mode (Administrator / default shell):** On startup, StarDesktop opens each fixed NTFS volume (`\\.\C:`, etc.) and reads its Master File Table directly via `FSCTL_ENUM_USN_DATA`, indexing hundreds of thousands of files in about a second. Live file creations, renames, and deletions are tracked incrementally via `FSCTL_READ_USN_JOURNAL` with near-zero CPU overhead.
+- **Fast Scan fallback (standard user / non-NTFS drives):** If StarDesktop runs without Administrator privileges or encounters FAT32/exFAT volumes, it automatically indexes your user profile, Program Files, Start Menu, and secondary drives with `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`).
+- **Search operators & learning:** Supports multi-word AND queries, `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:downloads`, `!exclude`, and `*` / `?` wildcards. Frequently opened files float to the top via `%LOCALAPPDATA%\StarDesktop\runcount.txt`. Type `:mft` to view indexed volumes and item counts, or `:reindex` to rebuild the index on demand.
 
 ## 7. Using it as your default shell
 
@@ -258,7 +262,7 @@ Safety nets: exiting StarDesktop while it is the only shell asks whether to star
 
 ## 8. Settings, logs and troubleshooting
 
-Settings are stored under `HKCU\Software\StarDesktop` (taskbar colour and height, hot corners, virtual desktops, file manager, the shortcut bindings `Hk*`, the clipboard history `ClipHist`, the language `Lang`, and so on). The taskbar menus change them, and the settings window (right-click the taskbar > "Settings...") shows the same values in one place, so there is normally no need to edit the registry. `%LOCALAPPDATA%\StarDesktop` holds `crash.log`, `protocol.log`, `rates.txt` (cached currency rates), `clips` (pictures from the clipboard history) and any downloaded `Everything64.dll`.
+Settings are stored under `HKCU\Software\StarDesktop` (taskbar colour and height, hot corners, virtual desktops, file manager, the shortcut bindings `Hk*`, the clipboard history `ClipHist`, the language `Lang`, and so on). The taskbar menus change them, and the settings window (right-click the taskbar > "Settings...") shows the same values in one place, so there is normally no need to edit the registry. `%LOCALAPPDATA%\StarDesktop` holds `crash.log`, `protocol.log`, `rates.txt` (cached currency rates), `runcount.txt` (MFT search open-count ranking), and `clips` (pictures from the clipboard history).
 
 If something crashes, the newest part of `crash.log` names the module involved; open it from the taskbar menu under "Crash recovery". "Safe shell extensions" restricts the shell to Microsoft-signed DLLs. Start with `--bare` to run without any shell extension and `--nowatchdog` to run without the restart supervisor. `StarDesktop.exe --self-test` checks the parts a release is most likely to break and writes `selftest.log` (see section 3).
 
@@ -278,15 +282,14 @@ If a window goes missing after using virtual desktops, set the number of desktop
 | `CHANGELOG.md`                                        | every release and what is unverified                                                  |
 | `LICENSE`                                             | the MIT license                                                                       |
 
-StarDesktop is made by Nossy Drelich. The voidtools Everything program and SDK are the property of voidtools and are not part of this package.
+StarDesktop is made by Nossy Drelich.
 
 ## 10. License
 
 StarDesktop is open source under the **MIT license** - see `LICENSE`. In short: use it, change it, ship it, sell it, as long as the copyright notice and the permission notice stay with it, and with no warranty of any kind.
 
-Two things that license does not cover:
+One thing that license does not cover:
 
-- **The voidtools Everything program and SDK** (`Everything64.dll` / `Everything32.dll`). They are not part of this package and keep their own license; StarDesktop only loads them when they sit next to the exe.
 - **The name and the icon**, if you publish a modified build. Fork the code freely, but call your fork something else so people do not report its bugs here.
 
 If you would rather have a copyleft license (GPL-3.0) or one with an explicit patent grant (Apache-2.0), say so - swapping the file is a one-commit change.

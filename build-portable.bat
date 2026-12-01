@@ -1,5 +1,5 @@
 @echo off
-rem Builds dist\StarDesktop-Portable-<version>.zip: both shells, both Everything DLLs, the docs and the icon.
+rem Builds dist\StarDesktop-Portable-<version>.zip: both self-contained shells, the docs and the icon (no external DLLs).
 rem Run build.bat and build32.bat first. No external tool is needed - PowerShell's own ZIP support is used,
 rem so this works on a clean Windows install without 7-Zip.
 rem Set MS_NOPAUSE=1 to skip the final pause (build-all.bat does this).
@@ -21,7 +21,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "$d='%~dp0'.TrimEnd('\');" ^
   "$zip=Join-Path $d '%ZIP%';" ^
   "if(Test-Path -LiteralPath $zip){ Remove-Item -LiteralPath $zip -Force };" ^
-  "$items=@(@{s='StarDesktop.exe';d='StarDesktop.exe'},@{s='StarDesktop32.exe';d='StarDesktop32.exe'},@{s='Everything64.dll';d='Everything64.dll'},@{s='Everything32.dll';d='Everything32.dll'},@{s='README.md';d='README.md'},@{s='CHANGELOG.md';d='CHANGELOG.md'},@{s='LICENSE';d='LICENSE'},@{s='assets\StarDesktop-512.png';d='assets/StarDesktop-512.png'});" ^
+  "$items=@(@{s='StarDesktop.exe';d='StarDesktop.exe'},@{s='StarDesktop32.exe';d='StarDesktop32.exe'},@{s='README.md';d='README.md'},@{s='CHANGELOG.md';d='CHANGELOG.md'},@{s='LICENSE';d='LICENSE'},@{s='assets\StarDesktop-512.png';d='assets/StarDesktop-512.png'});" ^
   "Add-Type -AssemblyName System.IO.Compression.FileSystem;" ^
   "$a=[System.IO.Compression.ZipFile]::Open($zip,'Create');" ^
   "try { foreach($i in $items){ $src=Join-Path $d $i.s; if(-not (Test-Path -LiteralPath $src)){ throw ('missing: ' + $src) }; [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($a,$src,$i.d,[System.IO.Compression.CompressionLevel]::Optimal) } } finally { $a.Dispose() }"

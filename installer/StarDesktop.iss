@@ -2,7 +2,7 @@
 ; Expects the program built next to this folder: StarDesktop.exe (64-bit) and / or StarDesktop32.exe (32-bit).
 
 #ifndef AppVer
-  #define AppVer "4.60.0"
+  #define AppVer "4.61.0"
 #endif
 #define AppName "StarDesktop"
 #define AppExe  "StarDesktop.exe"
@@ -80,9 +80,6 @@ Source: "..\StarDesktop.exe";   DestDir: "{app}"; DestName: "{#AppExe}"; Flags: 
 #else
 Source: "..\StarDesktop32.exe"; DestDir: "{app}"; DestName: "{#AppExe}"; Flags: ignoreversion
 #endif
-; The voidtools SDK DLL (file search). Optional: StarDesktop downloads it when it is missing.
-Source: "..\Everything64.dll"; DestDir: "{app}"; Check: Is64BitInstallMode;     Flags: ignoreversion skipifsourcedoesntexist
-Source: "..\Everything32.dll"; DestDir: "{app}"; Check: not Is64BitInstallMode; Flags: ignoreversion skipifsourcedoesntexist
 Source: "..\README.md";        DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CHANGELOG.md";     DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE";          DestDir: "{app}"; Flags: ignoreversion

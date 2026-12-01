@@ -1,5 +1,14 @@
 # StarDesktop changelog
 
+## 4.61.0
+- **Native Direct NTFS MFT File Search (Dropped voidtools Everything).** Removed the dependency on voidtools Everything (`Everything64.dll` / `Everything32.dll`, the Everything service, and the built-in voidtools downloader) and replaced it with a self-contained native NTFS MFT indexer and query engine built straight into `StarDesktop.exe`:
+  - **Direct MFT Enumeration (`MftEnumVolume`)**: Opens fixed NTFS volumes (`\\.\C:`, etc.) and reads the Master File Table directly via `FSCTL_ENUM_USN_DATA` into compact contiguous name/lowercase pools with O(1) parent-FRN resolution.
+  - **Live USN Journal Sync (`MftPollUsnVolume`)**: Tracks newly created, renamed, and deleted files incrementally via `FSCTL_READ_USN_JOURNAL` without re-scanning drives.
+  - **Automatic Fast-Scan Fallback (`MftScanFallbackVolume`)**: On non-NTFS volumes (FAT32/exFAT) or when running without Administrator privileges, falls back seamlessly to `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH`).
+  - **Rich Query Operators & Open-Count Ranking**: Supports multi-token AND search, `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:docs` (or `\` in token), `!exclude`, `*` / `?` wildcards, persistent open-count ranking (`%LOCALAPPDATA%\StarDesktop\runcount.txt`), and launcher commands `:mft` (index stats) and `:reindex` (rebuild index).
+- **Self-Contained Packaging & Installer.** Removed `Everything64.dll` / `Everything32.dll` from `build.bat`, `build-portable.bat`, and `installer/StarDesktop.iss`, and updated `README.md` and `--self-test` to verify direct NTFS MFT volume access and query/path/operator tests.
+- Verified by the self-test — 48 visual render passes, 0 failures, live C: NTFS MFT handle verified.
+
 ## 4.60.0
 - **Visual Add Desktop Widget Picker (`CLS_WPICK`, `Win+W` / `Ctrl+Alt+W`).** Replaced the raw Win32 drag-to-create popup menu with a native GDI+ keyboard-first 2×4 card picker with Segoe MDL2 icons, descriptions, and a live **Surface** selector (`Dark Glass` / `Liquid Glass` / `Candy Glass`). Press **1–8** to create a widget in one keystroke, **Arrows + Enter/Space** to select, **Tab** to cycle glass style, or **Esc** to cancel. Accessible via **Win+W**, **Ctrl+Alt+W**, dragging blank desktop space (now showing live `W×H` dimensions and `Esc to cancel`), desktop right-click menu, or `:widget` in the launcher.
 - **Live Widget Fixes & Full Management.** Fixed floating widget templates and runtime updates:

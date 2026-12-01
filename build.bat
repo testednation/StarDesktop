@@ -1,7 +1,7 @@
 @echo off
 rem Builds StarDesktop with the MSVC toolset in C:\BuildTools and the Windows SDK in C:\Program Files (x86)\Windows Kits\10.
-rem   build.bat        64-bit build  -> StarDesktop.exe      (needs Everything64.dll next to it for file search)
-rem   build.bat x86    32-bit build  -> StarDesktop32.exe    (needs Everything32.dll next to it for file search)
+rem   build.bat        64-bit build  -> StarDesktop.exe      (self-contained; built-in native NTFS MFT file search)
+rem   build.bat x86    32-bit build  -> StarDesktop32.exe    (self-contained; built-in native NTFS MFT file search)
 rem The newest installed MSVC toolset and SDK version are found automatically (set MSVC / SDKV / SDK / BT before running to force others).
 rem No parenthesized blocks are used: "Program Files (x86)" would break them.
 setlocal
@@ -24,13 +24,11 @@ if not defined SDK set "SDK=C:\Program Files (x86)\Windows Kits\10"
 rem ---- per-architecture settings
 if "%ARCH%"=="x64" goto :set64
 set "OUT=StarDesktop32"
-set "EVDLL=Everything32.dll"
 set "CFLAGS=/Oy-"
 set "LFLAGS=/LARGEADDRESSAWARE"
 goto :setdone
 :set64
 set "OUT=StarDesktop"
-set "EVDLL=Everything64.dll"
 set "CFLAGS="
 rem 64-bit: the linker defaults (large-address aware, high-entropy VA) are what a 64-bit process
 rem wants. "/LARGEADDRESSAWARE:NO" used to be set here and it is actively harmful: it caps the
@@ -85,12 +83,6 @@ rem version number comes from version.h
 set "VER=dev"
 for /f "tokens=3 delims= " %%v in ('findstr /c:"MS_VER_STR " version.h') do set "VER=%%~v"
 echo Building StarDesktop %VER% (%ARCH%)
-
-rem Everything DLL (voidtools SDK) must sit next to the exe; its bitness must match the build
-if exist %EVDLL% goto :havedll
-if exist "%USERPROFILE%\Documents\EverythingSDK\dll\%EVDLL%" copy /y "%USERPROFILE%\Documents\EverythingSDK\dll\%EVDLL%" . >nul
-:havedll
-if not exist %EVDLL% echo WARNING: %EVDLL% not found - file search will be disabled in this build.
 
 if not exist assets\StarDesktop.ico goto :noicon
 rc /nologo /fo version.res version.rc
