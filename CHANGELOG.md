@@ -1,5 +1,11 @@
 # StarDesktop changelog
 
+## 4.61.2
+- **Ctrl+Alt+R and the other Ctrl+Alt shortcuts are reliable again.** The keyboard hook now tracks the Ctrl key from its own events instead of calling `GetAsyncKeyState`, which can lag inside `WH_KEYBOARD_LL` and made Ctrl+Alt+R/I/N/T/W/S miss intermittently.
+- **Restart no longer risks crashing on exit.** `EvStop` no longer deletes the MFT critical section while the index thread is still running (a restart during indexing could crash the shutdown).
+- A restart request now writes `restart requested` to `crash.log` so a missed key can be told apart from a failed restart.
+- Verified by the self-test - 48 visual render passes, 0 failures.
+
 ## 4.61.1
 - **Reliable Win-key Start menu close & functional test.** Fixed four edge cases that could prevent pressing the Win key from closing the Start menu:
   - Added self-healing `WinKeyTapState` so a missed Win key-up (after `Win+L`, UAC, or elevated focus) never leaves `g_winDown` stuck, and tracks `menuWasOpen` across focus-steal races.

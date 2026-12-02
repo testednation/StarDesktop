@@ -4334,8 +4334,9 @@ static void EvStop() {
         CloseHandle(g_evThread); g_evThread = nullptr;
     }
     if (g_mftThread) {
-        WaitForSingleObject(g_mftThread, 2000);
+        bool done = WaitForSingleObject(g_mftThread, 3000) == WAIT_OBJECT_0;
         CloseHandle(g_mftThread); g_mftThread = nullptr;
+        if (!done) { if (g_evEvent) { CloseHandle(g_evEvent); g_evEvent = nullptr; } return; }   // thread still running: leak the lock rather than crash the exit/restart
     }
     if (g_evEvent) { CloseHandle(g_evEvent); g_evEvent = nullptr; }
     if (g_mftCsReady) { DeleteCriticalSection(&g_mftCs); g_mftCsReady = false; }
@@ -7901,6 +7902,10 @@ struct WinKeyTapState {
 };
 static WinKeyTapState g_winTap;
 static bool g_winDown = false, g_winUsed = false, g_winMenuWasOpen = false; // synced mirrors for legacy readers
+// Modifier state tracked from the hook's own events: GetAsyncKeyState is unreliable inside WH_KEYBOARD_LL
+// (it can lag behind the event being processed), which made Ctrl+Alt+<key> shortcuts miss intermittently.
+static bool g_hkCtrlHeld = false;
+static bool HkCtrlAltHeld() { return g_hkCtrlHeld || (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0; }
 
 static bool WinFxOurs(HWND w);
 
@@ -8021,6 +8026,9 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
             bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
             bool up   = wp == WM_KEYUP   || wp == WM_SYSKEYUP;
             bool altDown = (k->flags & LLKHF_ALTDOWN) != 0;
+            if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL || k->vkCode == VK_CONTROL) {
+                if (down) g_hkCtrlHeld = true; else if (up) g_hkCtrlHeld = false;
+            }
 
             if (down || up) {
                 bool plainEsc = k->vkCode == VK_ESCAPE && down &&
@@ -8067,37 +8075,37 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 return 1;
             }
             // ---- Ctrl+Alt+R: restart the shell
-            if (down && k->vkCode == 'R' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {      // left Alt: AltGr+R still types
+            if (down && k->vkCode == 'R' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {      // left Alt: AltGr+R still types
                 PostMessageW(g_taskbar, WM_APP_RESTART, 0, 0);
                 InjectMask();                  // cancel the Alt menu-bar activation
                 return 1;
             }
             // ---- Ctrl+Alt+I: clear the icon and thumbnail caches, then refresh (4.35.0)
-            if (down && k->vkCode == 'I' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+            if (down && k->vkCode == 'I' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
                 PostMessageW(g_taskbar, WM_APP_ICONCACHE, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+N: a new text document on the desktop (4.35.0)
-            if (down && k->vkCode == 'N' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+            if (down && k->vkCode == 'N' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
                 PostMessageW(g_taskbar, WM_APP_NEWTEXT, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+T: a terminal, opened in the folder of the window you are looking at (4.36.0)
-            if (down && k->vkCode == 'T' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+            if (down && k->vkCode == 'T' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
                 PostMessageW(g_taskbar, WM_APP_TERM, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+W: open the visual Add Desktop Widget picker (4.59.0)
-            if (down && k->vkCode == 'W' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+            if (down && k->vkCode == 'W' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
                 PostMessageW(g_taskbar, WM_APP_WIDGETPICK, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+S: open StarDesktop Settings window (4.59.0)
-            if (down && k->vkCode == 'S' && altDown && !g_winDown && (GetAsyncKeyState(VK_LMENU) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_taskbar) {
+            if (down && k->vkCode == 'S' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
                 PostMessageW(g_taskbar, WM_APP_SETTINGS, 0, 0);
                 InjectMask();
                 return 1;
@@ -28271,7 +28279,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (cds->dwData == 3) return TrayRectCopyData(cds);                    // Shell_NotifyIconGetRect
         LogProto(L"unhandled WM_COPYDATA", cds);
         return FALSE; }
-    case WM_APP_RESTART: RequestRestart(); return 0;
+    case WM_APP_RESTART: LogNote(L"restart requested (Ctrl+Alt+R / menu / :reload)"); RequestRestart(); return 0;
     case WM_APP_ICONCACHE: IconCacheFlush(); return 0;
     case WM_APP_NEWTEXT: NewTextDocument(); return 0;
     case WM_APP_TERM: OpenTerminal(); return 0;                                 // 4.36.0: Ctrl+Alt+T

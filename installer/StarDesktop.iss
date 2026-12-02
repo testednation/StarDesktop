@@ -2,7 +2,7 @@
 ; Expects the program built next to this folder: StarDesktop.exe (64-bit) and / or StarDesktop32.exe (32-bit).
 
 #ifndef AppVer
-  #define AppVer "4.61.1"
+  #define AppVer "4.61.2"
 #endif
 #define AppName "StarDesktop"
 #define AppExe  "StarDesktop.exe"
