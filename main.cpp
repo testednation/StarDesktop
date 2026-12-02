@@ -271,6 +271,9 @@ static const UINT WM_APP_NEWTEXT   = WM_APP + 52;    // 4.35.0: Ctrl+Alt+N - a n
 static const UINT WM_APP_TERM      = WM_APP + 53;    // 4.36.0: Ctrl+Alt+T - a terminal in the foreground window's folder
 static const UINT WM_APP_WIDGETPICK= WM_APP + 54;    // 4.59.0: Ctrl+Alt+W / Win+W - open the visual widget picker
 static const UINT WM_APP_SETTINGS  = WM_APP + 55;    // 4.59.0: Ctrl+Alt+S - open StarDesktop Settings window
+static const UINT WM_APP_VOL       = WM_APP + 56;    // async volume adjust from LLKeyProc (avoids COM in LL hook)
+static const UINT WM_APP_TOUR      = WM_APP + 57;    // async F1/F2 tutorial launch from LLKeyProc
+static const UINT WM_APP_SCGUIDE   = WM_APP + 58;    // async Win+? shortcut guide from LLKeyProc
 static const UINT WM_APP_INSTOFF   = WM_APP + 72;    // 4.54.0: Ctrl+Shift+T - instant power off (NtShutdownSystem)
 static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - instant restart (NtShutdownSystem)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
@@ -6610,9 +6613,9 @@ static void OpenMenu(bool launcher) {
         SetCursorPos(g_menuBaseX + (er.left + er.right) / 2, g_menuBaseY + (er.top + er.bottom) / 2);
     }
 }
-static void ToggleMenu() {      // start button / Win key
+static void ToggleMenu(bool fromClick = true) {      // start button (fromClick=true) / Win key (fromClick=false)
     if (IsWindowVisible(g_menuWnd)) { HideMenu(); return; }
-    if (GetTickCount64() - g_menuHiddenAt < 250) return;   // the click that deactivated it
+    if (fromClick && GetTickCount64() - g_menuHiddenAt < 250) return;   // the click that deactivated it
     OpenMenu(false);
 }
 static void ToggleLauncher() {  // Alt+Space, Win+S
@@ -7088,8 +7091,14 @@ static void IdleActivateSel() {
         RunEntry(g_apps[ai]);
     }
 }
+static bool g_editWinDown = false, g_editWinUsed = false;
 static LRESULT CALLBACK EditProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m == WM_KEYDOWN) {
+        if (w == VK_LWIN || w == VK_RWIN) {
+            if (!g_editWinDown) { g_editWinDown = true; g_editWinUsed = false; }
+            return 0;
+        }
+        if (g_editWinDown) g_editWinUsed = true;
         bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
         if ((g_xp || g_vista) && !g_launch && g_results.empty()) {          // 4.42.0: the idle XP / Vista lists take the arrows
             switch (w) {
@@ -7140,6 +7149,13 @@ static LRESULT CALLBACK EditProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
+    } else if (m == WM_KEYUP && (w == VK_LWIN || w == VK_RWIN)) {
+        bool close = g_editWinDown && !g_editWinUsed;
+        g_editWinDown = false; g_editWinUsed = false;
+        if (close && g_menuWnd && IsWindowVisible(g_menuWnd)) HideMenu();
+        return 0;
+    } else if (m == WM_KILLFOCUS) {
+        g_editWinDown = false; g_editWinUsed = false;
     } else if (m == WM_CHAR && (w == VK_RETURN || w == VK_ESCAPE || w == VK_TAB)) {
         return 0;
     } else if (m == WM_SYSKEYDOWN && w == VK_RETURN) {
@@ -7853,7 +7869,38 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false, bool alt = false) {
     }
 }
 
-static bool g_winDown = false, g_winUsed = false, g_winMenuWasOpen = false;     // the last: the menu was showing when the Win key went down
+// Clean Win-key tap state machine (self-heals stuck g_winDown after Win+L / UAC / elevated focus)
+enum WinTapAction { WIN_TAP_NONE = 0, WIN_TAP_OPEN = 1, WIN_TAP_CLOSE = 2 };
+struct WinKeyTapState {
+    bool down = false;
+    bool used = false;
+    bool menuWasOpen = false;
+    WinTapAction OnWinKey(bool isDown, bool isUp, bool physAlreadyHeld, bool menuVisible) {
+        if (isDown) {
+            // If hook missed a previous Win key-up (Win+L, UAC, secure desktop), physAlreadyHeld is false: heal cleanly
+            if (!down || !physAlreadyHeld) {
+                down = true;
+                used = false;
+                menuWasOpen = menuVisible;
+            }
+            return WIN_TAP_NONE;
+        }
+        if (isUp) {
+            bool alone = down && !used;
+            bool wasOpen = menuWasOpen || menuVisible;
+            down = false;
+            used = false;
+            menuWasOpen = false;
+            if (!alone) return WIN_TAP_NONE;
+            return wasOpen ? WIN_TAP_CLOSE : WIN_TAP_OPEN;
+        }
+        return WIN_TAP_NONE;
+    }
+    void MarkUsed() { if (down) used = true; }
+    void Reset() { down = false; used = false; menuWasOpen = false; }
+};
+static WinKeyTapState g_winTap;
+static bool g_winDown = false, g_winUsed = false, g_winMenuWasOpen = false; // synced mirrors for legacy readers
 
 static bool WinFxOurs(HWND w);
 
@@ -8056,21 +8103,21 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 return 1;
             }
             // ---- Ctrl+Left / Ctrl+Right: default volume adjust (Right = Up, Left = Down)
-            if (down && !altDown && !g_winDown && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_ctrlVolAdjust) {
+            // Posted asynchronously so COM audio calls never run inside WH_KEYBOARD_LL (prevents hook timeout)
+            if (down && !altDown && !g_winDown && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_ctrlVolAdjust && g_taskbar) {
                 if (k->vkCode == VK_RIGHT || k->vkCode == VK_LEFT) {
-                    VolChange(k->vkCode == VK_RIGHT ? 3 : -3);
-                    PollIndicators(false);
+                    PostMessageW(g_taskbar, WM_APP_VOL, k->vkCode == VK_RIGHT ? 1 : 0, 0);
                     return 1;
                 }
             }
-            // ---- F2 / F1 / Win+F1: comprehensive tutorial, walkthrough & live settings
-            if (down && (k->vkCode == VK_F2 || k->vkCode == VK_F1) && !altDown && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            // ---- F2 / F1 / Win+F1: comprehensive tutorial, walkthrough & live settings (async to keep LL hook fast)
+            if (down && (k->vkCode == VK_F2 || k->vkCode == VK_F1) && !altDown && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) && g_taskbar) {
                 HWND fg = GetForegroundWindow();
                 DWORD pid = 0;
                 if (fg) GetWindowThreadProcessId(fg, &pid);
                 if (g_winDown || pid == GetCurrentProcessId() || fg == g_desktop || fg == g_taskbar || !fg) {
-                    if (g_winDown) g_winUsed = true;
-                    ShowTour();
+                    if (g_winDown) { g_winTap.MarkUsed(); g_winUsed = true; }
+                    PostMessageW(g_taskbar, WM_APP_TOUR, 0, 0);
                     return 1;
                 }
             }
@@ -8079,7 +8126,7 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 bool sticky = !altDown && (g_winDown || g_swSticky);
                 if (!g_swHook) { g_swHook = true; g_swSticky = sticky; if (altDown) InjectMask(); }
-                if (g_winDown) g_winUsed = true;
+                if (g_winDown) { g_winTap.MarkUsed(); g_winUsed = true; }
                 PostMessageW(g_taskbar, WM_APP_ALTTAB, shift ? 1 : 0, sticky ? 1 : 0);
                 return 1;
             }
@@ -8104,14 +8151,13 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
             }
 
             if (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) {
-                if (down) { if (!g_winDown) { g_winDown = true; g_winUsed = false; g_winMenuWasOpen = g_menuWnd && IsWindowVisible(g_menuWnd); } }
-                else if (up) {
-                    bool alone = g_winDown && !g_winUsed;
-                    g_winDown = false;
-                    if (alone) {
-                        PostMessageW(g_taskbar, WM_APP_START, g_winMenuWasOpen ? 1 : 0, 0);      // 1: it was open when the key went down, so this tap closes it (even if it already lost focus)
-                        InjectMask();          // cancel Explorer's own Start menu if Explorer is also running
-                    }
+                bool physHeld = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+                bool menuVis = g_menuWnd && IsWindowVisible(g_menuWnd);
+                WinTapAction act = g_winTap.OnWinKey(down, up, physHeld, menuVis);
+                g_winDown = g_winTap.down; g_winUsed = g_winTap.used; g_winMenuWasOpen = g_winTap.menuWasOpen;
+                if (act != WIN_TAP_NONE && g_taskbar) {
+                    PostMessageW(g_taskbar, WM_APP_START, act == WIN_TAP_CLOSE ? 1 : 0, 0);
+                    InjectMask();          // cancel Explorer's own Start menu if Explorer is also running
                 }
             } else if (down && k->vkCode == VK_SPACE && altDown && !g_winDown &&
                        !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
@@ -8119,9 +8165,10 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 InjectMask();                  // cancel the Alt menu-bar activation
                 return 1;
             } else if (g_winDown && down) {
+                g_winTap.MarkUsed();
                 g_winUsed = true;
-                if (k->vkCode == VK_OEM_2) { // 4.51.0: Win+? Shortcut Guide
-                    ShowShortcutGuide();
+                if (k->vkCode == VK_OEM_2 && g_taskbar) { // 4.51.0: Win+? Shortcut Guide (async)
+                    PostMessageW(g_taskbar, WM_APP_SCGUIDE, 0, 0);
                     return 1;
                 }
                 bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
@@ -28230,6 +28277,9 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_TERM: OpenTerminal(); return 0;                                 // 4.36.0: Ctrl+Alt+T
     case WM_APP_WIDGETPICK: ShowWidgetPicker(g_desktop); return 0;             // 4.59.0: Ctrl+Alt+W
     case WM_APP_SETTINGS: ShowSettings(); return 0;                            // 4.59.0: Ctrl+Alt+S
+    case WM_APP_VOL: VolChange(w ? 3 : -3); PollIndicators(false); return 0;   // async Ctrl+Left/Right volume
+    case WM_APP_TOUR: ShowTour(); return 0;                                    // async F1/F2 tutorial
+    case WM_APP_SCGUIDE: ShowShortcutGuide(); return 0;                        // async Win+? shortcut guide
     case WM_APP_INSTOFF: InstantPower(0); return 0;                            // 4.54.0: Ctrl+Shift+T
     case WM_APP_INSTRST: InstantPower(1); return 0;                            // 4.54.0: Ctrl+Shift+R
     case WM_APP_SECREBUILD: SecRebuild(); return 0;
@@ -28240,7 +28290,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (pr) SetWindowPos(h, nullptr, pr->left, pr->top, pr->right - pr->left, pr->bottom - pr->top, SWP_NOZORDER | SWP_NOACTIVATE);
         InvalidateBar();
         return 0; }
-    case WM_APP_START: if (w == 1) HideMenu(); else ToggleMenu(); return 0;
+    case WM_APP_START: if (w == 1) HideMenu(); else ToggleMenu(false); return 0;
     case WM_APP_LAUNCHER: ToggleLauncher(); return 0;
     case WM_APP_AUTOSEARCH:
         OpenMenu(true);
@@ -28670,8 +28720,24 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_PREVIEW: AcceptPreview((PrevResult*)l); return 0;
     case WM_APP_RATES: AcceptRates((RatesPkg*)l); return 0;
     case WM_ACTIVATE:
-        if (LOWORD(w) == WA_INACTIVE) { ShowWindow(h, SW_HIDE); g_menuHiddenAt = GetTickCount64(); }
+        if (LOWORD(w) == WA_INACTIVE) { g_editWinDown = false; g_editWinUsed = false; HideMenu(); }
         return 0;
+    case WM_KEYDOWN:
+        if (w == VK_LWIN || w == VK_RWIN) {
+            if (!g_editWinDown) { g_editWinDown = true; g_editWinUsed = false; }
+            return 0;
+        }
+        if (g_editWinDown) g_editWinUsed = true;
+        if (w == VK_ESCAPE) { HideMenu(); return 0; }
+        break;
+    case WM_KEYUP:
+        if (w == VK_LWIN || w == VK_RWIN) {
+            bool close = g_editWinDown && !g_editWinUsed;
+            g_editWinDown = false; g_editWinUsed = false;
+            if (close && IsWindowVisible(h)) HideMenu();
+            return 0;
+        }
+        break;
     case WM_SETCURSOR: {                                    // 4.17.0: show the sizing cursor over the resize grip
         POINT p; GetCursorPos(&p); ScreenToClient(h, &p); int m = 0;
         if (MenuGripMode(p.x, p.y, m)) { SetCursor(LoadCursorW(nullptr, m == 0 ? IDC_SIZEWE : m == 1 ? IDC_SIZENS : IDC_SIZENWSE)); return TRUE; }
@@ -33713,6 +33779,97 @@ static int RunSelfTest() {
         bool tokOk = (exFocus.find(L":") != std::wstring::npos && exFocus.find(L"%focus%") == std::wstring::npos);
         STCheck(pickerGeom && actMedia && actFocus && actWx && tokOk,
                 L"4.59.0 Visual Widget Picker geometry, live tokens (%media%/%weather%/%focus%), and interactive actions", exFocus);
+    }
+
+    // ---- Functional test: Press Win key to open and close the Start menu
+    STAdd(L"");
+    STAdd(L"Functional test (Win key opens and closes Start menu)");
+    {
+        // 1. State-machine verification (normal tap, combo ignore, focus-steal race, stuck-key self-heal)
+        WinKeyTapState st;
+        bool openAct  = st.OnWinKey(true, false, false, false) == WIN_TAP_NONE &&
+                        st.OnWinKey(false, true, true, false)  == WIN_TAP_OPEN;
+        bool closeAct = st.OnWinKey(true, false, false, true)  == WIN_TAP_NONE &&
+                        st.OnWinKey(false, true, true, true)   == WIN_TAP_CLOSE;
+        bool comboIgn = st.OnWinKey(true, false, false, true)  == WIN_TAP_NONE &&
+                        (st.MarkUsed(), st.OnWinKey(false, true, true, true) == WIN_TAP_NONE);
+        bool raceSafe = st.OnWinKey(true, false, false, true)  == WIN_TAP_NONE &&
+                        st.OnWinKey(false, true, true, false)  == WIN_TAP_CLOSE; // menu deactivated mid-tap
+        st.down = true; st.used = true; st.menuWasOpen = false; // simulate missed Win-up after Win+L/UAC
+        bool healOk   = st.OnWinKey(true, false, false, true)  == WIN_TAP_NONE &&
+                        st.OnWinKey(false, true, true, true)   == WIN_TAP_CLOSE;
+        STCheck(openAct && closeAct && comboIgn && raceSafe && healOk,
+                L"WinKeyTapState handles open, close, Win+combo, focus-steal race, and stuck-key self-heal", L"");
+
+        // 2. End-to-end Win32 Start Menu + Taskbar window functional test
+        HWND svBar = g_taskbar, svMenu = g_menuWnd, svEdit = g_edit;
+        WNDPROC svEditOrig = g_editOrig;
+        bool svWinDown = g_editWinDown, svWinUsed = g_editWinUsed;
+        ULONGLONG svHiddenAt = g_menuHiddenAt;
+
+        WNDCLASSEXW wcb = {}; wcb.cbSize = sizeof(wcb); wcb.lpfnWndProc = BarProc; wcb.hInstance = g_inst;
+        wcb.lpszClassName = L"StarDesktopFuncTestBar"; RegisterClassExW(&wcb);
+        WNDCLASSEXW wcm = {}; wcm.cbSize = sizeof(wcm); wcm.lpfnWndProc = MenuProc; wcm.hInstance = g_inst;
+        wcm.lpszClassName = L"StarDesktopFuncTestMenu"; RegisterClassExW(&wcm);
+
+        HWND tb = CreateWindowExW(WS_EX_TOOLWINDOW, wcb.lpszClassName, L"", WS_POPUP, -4000, -4000, 200, 40, nullptr, nullptr, g_inst, nullptr);
+        HWND mn = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, wcm.lpszClassName, L"", WS_POPUP, -4000, -4000, 520, 500, nullptr, nullptr, g_inst, nullptr);
+        HWND ed = mn ? CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 10, 10, 200, 24, mn, nullptr, g_inst, nullptr) : nullptr;
+        if (ed) g_editOrig = (WNDPROC)SetWindowLongPtrW(ed, GWLP_WNDPROC, (LONG_PTR)EditProc);
+        g_taskbar = tb; g_menuWnd = mn; g_edit = ed;
+
+        bool openedByWin = false, closedByWin = false, rapidReopen = false, clickDebounceOk = false;
+        bool editFallbackClose = false, menuFallbackClose = false;
+        if (tb && mn && ed) {
+            // A) Tap Win when closed -> opens Start menu
+            WinKeyTapState ft;
+            ft.OnWinKey(true, false, false, IsWindowVisible(mn) != FALSE);
+            WinTapAction a1 = ft.OnWinKey(false, true, true, IsWindowVisible(mn) != FALSE);
+            SendMessageW(tb, WM_APP_START, a1 == WIN_TAP_CLOSE ? 1 : 0, 0);
+            openedByWin = (a1 == WIN_TAP_OPEN) && (IsWindowVisible(mn) != FALSE);
+
+            // B) Tap Win when open -> closes Start menu
+            ft.OnWinKey(true, false, false, IsWindowVisible(mn) != FALSE);
+            WinTapAction a2 = ft.OnWinKey(false, true, true, IsWindowVisible(mn) != FALSE);
+            SendMessageW(tb, WM_APP_START, a2 == WIN_TAP_CLOSE ? 1 : 0, 0);
+            closedByWin = (a2 == WIN_TAP_CLOSE) && (IsWindowVisible(mn) == FALSE);
+
+            // C) Click debounce still blocks taskbar-button bounce (< 250ms), while Win tap reopens immediately
+            ToggleMenu(true);
+            clickDebounceOk = (IsWindowVisible(mn) == FALSE);
+            SendMessageW(tb, WM_APP_START, 0, 0);
+            rapidReopen = (IsWindowVisible(mn) != FALSE);
+
+            // D) Direct EditProcImpl VK_LWIN tap fallback closes visible Start menu
+            g_editWinDown = false; g_editWinUsed = false;
+            SendMessageW(ed, WM_KEYDOWN, VK_LWIN, 0);
+            SendMessageW(ed, WM_KEYUP, VK_LWIN, 0);
+            editFallbackClose = (IsWindowVisible(mn) == FALSE);
+
+            // E) Direct MenuProcImpl VK_RWIN tap fallback closes visible Start menu
+            SendMessageW(tb, WM_APP_START, 0, 0);
+            g_editWinDown = false; g_editWinUsed = false;
+            SendMessageW(mn, WM_KEYDOWN, VK_RWIN, 0);
+            SendMessageW(mn, WM_KEYUP, VK_RWIN, 0);
+            menuFallbackClose = (IsWindowVisible(mn) == FALSE);
+
+            HideMenu();
+        }
+        if (ed && g_editOrig) SetWindowLongPtrW(ed, GWLP_WNDPROC, (LONG_PTR)g_editOrig);
+        if (mn) DestroyWindow(mn);
+        if (tb) DestroyWindow(tb);
+        UnregisterClassW(wcm.lpszClassName, g_inst);
+        UnregisterClassW(wcb.lpszClassName, g_inst);
+        g_taskbar = svBar; g_menuWnd = svMenu; g_edit = svEdit; g_editOrig = svEditOrig;
+        g_editWinDown = svWinDown; g_editWinUsed = svWinUsed; g_menuHiddenAt = svHiddenAt;
+
+        STCheck(openedByWin && closedByWin,
+                L"pressing Win opens the Start menu and pressing Win again closes it",
+                (openedByWin ? L"open=ok " : L"open=FAIL ") + std::wstring(closedByWin ? L"close=ok" : L"close=FAIL"));
+        STCheck(rapidReopen && clickDebounceOk,
+                L"rapid Win re-open bypasses 250ms click debounce while taskbar click debounce stays active", L"");
+        STCheck(editFallbackClose && menuFallbackClose,
+                L"direct VK_LWIN (edit) and VK_RWIN (menu) tap fallbacks close Start menu even without LL hook", L"");
     }
 
     STAdd(L"");

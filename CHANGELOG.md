@@ -1,5 +1,13 @@
 # StarDesktop changelog
 
+## 4.61.1
+- **Reliable Win-key Start menu close & functional test.** Fixed four edge cases that could prevent pressing the Win key from closing the Start menu:
+  - Added self-healing `WinKeyTapState` so a missed Win key-up (after `Win+L`, UAC, or elevated focus) never leaves `g_winDown` stuck, and tracks `menuWasOpen` across focus-steal races.
+  - Moved COM/audio and UI calls (`Ctrl+Left/Right` volume, `F1`/`F2` tutorial, `Win+?` shortcut guide) off `WH_KEYBOARD_LL` onto async `WM_APP_*` messages (`WM_APP_VOL`, `WM_APP_TOUR`, `WM_APP_SCGUIDE`) so Windows never silently drops the keyboard hook on timeout.
+  - Scoped the 250 ms click-deactivation debounce in `ToggleMenu(bool fromClick)` to taskbar Start-button clicks only so keyboard Win taps open and close immediately, wired `MenuProcImpl` `WM_ACTIVATE(WA_INACTIVE)` to `HideMenu()`, and added direct `VK_LWIN`/`VK_RWIN` tap fallbacks in `EditProcImpl` and `MenuProcImpl`.
+  - Added end-to-end Win32 functional tests in `--self-test` verifying Win open/close, Win+combo ignore, focus-steal race, stuck-key recovery, rapid re-open vs click debounce, and direct `VK_LWIN`/`VK_RWIN` fallbacks.
+- Verified by the self-test — 48 visual render passes, 0 failures.
+
 ## 4.61.0
 - **Native Direct NTFS MFT File Search (Dropped voidtools Everything).** Removed the dependency on voidtools Everything (`Everything64.dll` / `Everything32.dll`, the Everything service, and the built-in voidtools downloader) and replaced it with a self-contained native NTFS MFT indexer and query engine built straight into `StarDesktop.exe`:
   - **Direct MFT Enumeration (`MftEnumVolume`)**: Opens fixed NTFS volumes (`\\.\C:`, etc.) and reads the Master File Table directly via `FSCTL_ENUM_USN_DATA` into compact contiguous name/lowercase pools with O(1) parent-FRN resolution.
