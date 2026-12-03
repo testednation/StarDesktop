@@ -27,13 +27,13 @@ Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To 
 
 ## 2. Installing
 
-### StarDesktop 4.61.2 release files
+### StarDesktop 4.62.0 release files
 
 | Filename | How to use it |
 | --- | --- |
-| `StarDesktop-Setup-4.61.2.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
-| `StarDesktop-Portable-4.61.2.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Completely self-contained — no external DLLs needed. |
-| `StarDesktop-WinPE-4.61.2.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
+| `StarDesktop-Setup-4.62.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
+| `StarDesktop-Portable-4.62.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Completely self-contained — no external DLLs needed. |
+| `StarDesktop-WinPE-4.62.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
 
 Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
 
@@ -176,13 +176,14 @@ A shell is a good candidate for signing: the installer writes to `HKLM` and the 
 
 | You type                                              | You get                                                                                 |
 | ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| a name                                                | programs, files and folders; native MFT operators work (`ext:pdf;docx`, `folder:`, `file:`, `path:docs`, `!tmp`, `report*2026*.pdf`) |
+| a name                                                | programs, files and folders; native MFT operators work (`ext:pdf;docx`, `folder:`, `file:`, `path:docs`, `!tmp`, `size:>100mb`, `dm:today`, `report*2026*.pdf`) with typo-tolerant fuzzy fallback |
 | `> dir` or `>> Get-Process`                           | run in Command Prompt or PowerShell, or show the output in a preview window             |
 | `= 2+2*3`, `20% of 150`, `sqrt(2)`                    | a calculator with history (`=` lists it, `ans` is the last result)                      |
 | `5 km to mi`, `100 usd to eur`                        | unit and currency conversion                                                            |
 | `#ff8800`, `rgb(255,136,0)`                           | colour preview in hex, rgb and hsl                                                      |
 | `? text`                                              | web search                                                                              |
 | `:lock`, `:vol 40`, `:dark`, `:qs`, `:mft`, `:reindex` | commands; `:` alone lists them                                                          |
+| `:diag`, `:frequent`, `:gallery`, `:backup`, `:restore` | live diagnostics & hotkey conflict check, top opened files, widget gallery pack, one-click settings backup/restore |
 | `clip`, `note text`, `kill name`, `w text`            | clipboard history (text, files and pictures), notes, end a process, switch to a window  |
 | `:hotkey`, `:lang`, `:tutorial`                       | rebind shortcuts (Keys tab), switch language, or open the interactive walkthrough       |
 | `:widget`, `:widgets`, `:notch`, `:remote`            | open Add Widget picker, toggle widget panel, flip Top Island / Bottom Notch, open Wi-Fi deck |
@@ -252,7 +253,7 @@ File and folder search is built directly into StarDesktop — no voidtools Every
 
 - **Direct NTFS MFT mode (Administrator / default shell):** On startup, StarDesktop opens each fixed NTFS volume (`\\.\C:`, etc.) and reads its Master File Table directly via `FSCTL_ENUM_USN_DATA`, indexing hundreds of thousands of files in about a second. Live file creations, renames, and deletions are tracked incrementally via `FSCTL_READ_USN_JOURNAL` with near-zero CPU overhead.
 - **Fast Scan fallback (standard user / non-NTFS drives):** If StarDesktop runs without Administrator privileges or encounters FAT32/exFAT volumes, it automatically indexes your user profile, Program Files, Start Menu, and secondary drives with `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`).
-- **Search operators & learning:** Supports multi-word AND queries, `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:downloads`, `!exclude`, and `*` / `?` wildcards. Frequently opened files float to the top via `%LOCALAPPDATA%\StarDesktop\runcount.txt`. Type `:mft` to view indexed volumes and item counts, or `:reindex` to rebuild the index on demand.
+- **Search operators & learning:** Supports multi-word AND queries, `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:downloads`, `!exclude`, `size:>100mb` / `size:<1gb`, `dm:today|yesterday|thisweek|thismonth|thisyear|YYYY-MM-DD`, `*` / `?` wildcards, and a typo-tolerant fuzzy fallback (`chrmoe` -> `chrome.exe`, `ntpd` -> `notepad.exe`). Frequently opened files float to the top via `%LOCALAPPDATA%\StarDesktop\runcount.txt` and can be browsed directly with `:frequent`. Type `:mft` to view indexed volumes and item counts, or `:reindex` to rebuild the index on demand.
 
 ## 7. Using it as your default shell
 

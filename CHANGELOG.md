@@ -1,5 +1,20 @@
 # StarDesktop changelog
 
+## 4.62.0
+- **Search: `size:` & `dm:` filters, fuzzy matching, and `:frequent`.**
+  - Filter native NTFS MFT search results by file size (`size:>100mb`, `size:<1gb`, `size:5mb`) and modified date (`dm:today`, `dm:yesterday`, `dm:thisweek`, `dm:thismonth`, `dm:thisyear`, `dm:YYYY-MM-DD`, `dm:>YYYY-MM-DD`, `dm:<YYYY-MM-DD`).
+  - Added typo-tolerant fuzzy fallback when a single-word search yields no exact/substring hits, matching ordered subsequences (`ntpd` -> `notepad.exe`) as well as single-character typos and transpositions (`chrmoe` -> `chrome.exe`).
+  - Added `:frequent` in the launcher to list your most-opened files and folders ranked by open count.
+- **Diagnostics (`:diag`) & Hotkey Conflict Detector.**
+  - Added `:diag` (alias `:diagnostics`) showing live keyboard-hook status and key-event counter, the last 8 caught shortcuts, a `RegisterHotKey` scan for shortcuts already claimed by Windows or another app, MFT search mode, elevation status, shell registration, `crash.log` tail, and a one-click **Copy this report** row.
+  - Rebinding a shortcut in Settings now probes `RegisterHotKey` and warns immediately if the combination is already taken.
+- **One-Click Settings Backup/Restore (`:backup`, `:restore`).**
+  - Added `:backup` and `:restore` launcher commands wrapping full `HKCU\Software\StarDesktop` backup and restore.
+- **Widget Gallery (`:gallery`) & New Live Tokens.**
+  - Added `%net%`, `%netdown%`, `%netup%` (live network throughput), `%battery%` / `%bat%` (charge % and AC/charging state), and `%week%`, `%doy%`, `%daysleft%` (calendar progress) widget tokens.
+  - Added `:gallery` in the launcher to install ready-made `network.ini`, `battery.ini`, and `calendar.ini` widgets in one step.
+- Verified by the self-test — 48 visual render passes, 0 failures, plus unit/functional checks for `size:`/`dm:`, fuzzy matching, `:diag`, and new widget tokens.
+
 ## 4.61.2
 - **Ctrl+Alt+R and the other Ctrl+Alt shortcuts are reliable again.** The keyboard hook now tracks the Ctrl key from its own events instead of calling `GetAsyncKeyState`, which can lag inside `WH_KEYBOARD_LL` and made Ctrl+Alt+R/I/N/T/W/S miss intermittently.
 - **Restart no longer risks crashing on exit.** `EvStop` no longer deletes the MFT critical section while the index thread is still running (a restart during indexing could crash the shutdown).

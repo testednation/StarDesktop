@@ -334,6 +334,9 @@ static void HideLaunchpad();
 static void LayoutExport(HWND owner);                 // 4.28.0: the layout file (defined with the dock, far below)
 static void LayoutImport(HWND owner);
 static void RegBackupFile(HWND owner);                // 4.30.0: a full snapshot of every StarDesktop setting
+static std::vector<std::pair<std::wstring, std::wstring>> DiagLines();   // 4.62.0: the :diag report (defined with the keyboard hook)
+static int CwGalleryInstall();                         // 4.62.0: ":gallery" - network, battery and calendar widgets
+static bool ShellRegisteredOurs();
 static void RegRestoreFile(HWND owner);
 static void ShowImportPreview(HWND owner, const std::wstring& text);   // 4.29.0: the Replace / Merge choice
 static void ShowTranslate();                                 // 4.31.0: the string editor
@@ -4115,14 +4118,91 @@ static std::wstring MftModeLabel() {
 static std::wstring EverythingVersion() { return MftModeLabel(); }
 
 // returns 0 ok, 1 indexing/empty
+// ---- size: / dm: (date modified) filters. The MFT/USN index has names only, so these are checked against the
+// file system for the few candidates that already passed every name filter (capped, so a broad query stays fast).
+struct MftMetaFilter {
+    bool hasSize = false; int sizeOp = 2; ULONGLONG sizeVal = 0;       // sizeOp: 0 = bigger than, 1 = smaller than, 2 = about equal
+    bool hasDate = false; ULONGLONG dmFrom = 0, dmTo = ~0ULL;          // FILETIME range, inclusive
+};
+static bool MftParseSizeToken(const std::wstring& s, MftMetaFilter& f) {   // "size:>100mb"  "size:<1gb"  "size:5mb"
+    size_t p = 0; int op = 2;
+    if (p < s.size() && (s[p] == L'>' || s[p] == L'<' || s[p] == L'=')) { op = s[p] == L'>' ? 0 : (s[p] == L'<' ? 1 : 2); ++p; }
+    wchar_t* e = nullptr; double v = wcstod(s.c_str() + p, &e);
+    if (e == s.c_str() + p || v < 0) return false;
+    std::wstring unit = Lower(Trim(std::wstring(e)));
+    double mul = 1;
+    if (unit == L"" || unit == L"b") mul = 1;
+    else if (unit == L"kb" || unit == L"k") mul = 1024.0;
+    else if (unit == L"mb" || unit == L"m") mul = 1024.0 * 1024.0;
+    else if (unit == L"gb" || unit == L"g") mul = 1024.0 * 1024.0 * 1024.0;
+    else return false;
+    f.hasSize = true; f.sizeOp = op; f.sizeVal = (ULONGLONG)(v * mul);
+    return true;
+}
+static ULONGLONG MftLocalDayStart(int addDays, int mode) {      // mode 0 = today, 1 = first of month, 2 = first of year
+    SYSTEMTIME lt; GetLocalTime(&lt);
+    lt.wHour = lt.wMinute = lt.wSecond = lt.wMilliseconds = 0;
+    if (mode >= 1) lt.wDay = 1;
+    if (mode >= 2) lt.wMonth = 1;
+    SYSTEMTIME ut = lt; TzSpecificLocalTimeToSystemTime(nullptr, &lt, &ut);
+    FILETIME ft; SystemTimeToFileTime(&ut, &ft);
+    ULONGLONG v = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    return addDays >= 0 ? v + (ULONGLONG)addDays * 864000000000ULL : v - (ULONGLONG)(-addDays) * 864000000000ULL;
+}
+static bool MftParseDateToken(const std::wstring& s, MftMetaFilter& f) {   // today yesterday thisweek thismonth thisyear YYYY-MM-DD >YYYY-MM-DD <YYYY-MM-DD
+    const ULONGLONG DAY = 864000000000ULL;
+    f.hasDate = true;
+    if (s == L"today")     { f.dmFrom = MftLocalDayStart(0, 0); f.dmTo = ~0ULL; return true; }
+    if (s == L"yesterday") { f.dmFrom = MftLocalDayStart(-1, 0); f.dmTo = MftLocalDayStart(0, 0) - 1; return true; }
+    if (s == L"thisweek")  { f.dmFrom = MftLocalDayStart(-6, 0); f.dmTo = ~0ULL; return true; }      // the last 7 days
+    if (s == L"thismonth") { f.dmFrom = MftLocalDayStart(0, 1); f.dmTo = ~0ULL; return true; }
+    if (s == L"thisyear")  { f.dmFrom = MftLocalDayStart(0, 2); f.dmTo = ~0ULL; return true; }
+    int op = 2; size_t p = 0;
+    if (!s.empty() && (s[0] == L'>' || s[0] == L'<')) { op = s[0] == L'>' ? 0 : 1; p = 1; }
+    int y = 0, m = 0, d = 0;
+    if (swscanf_s(s.c_str() + p, L"%d-%d-%d", &y, &m, &d) != 3 || y < 1970 || m < 1 || m > 12 || d < 1 || d > 31) { f.hasDate = false; return false; }
+    SYSTEMTIME lt = {}; lt.wYear = (WORD)y; lt.wMonth = (WORD)m; lt.wDay = (WORD)d;
+    SYSTEMTIME ut = lt; TzSpecificLocalTimeToSystemTime(nullptr, &lt, &ut);
+    FILETIME ft; if (!SystemTimeToFileTime(&ut, &ft)) { f.hasDate = false; return false; }
+    ULONGLONG start = ((ULONGLONG)ft.dwHighDateTime << 32) | ft.dwLowDateTime;
+    if (op == 0) { f.dmFrom = start + DAY; f.dmTo = ~0ULL; }          // strictly after that day
+    else if (op == 1) { f.dmFrom = 0; f.dmTo = start - 1; }            // strictly before it
+    else { f.dmFrom = start; f.dmTo = start + DAY - 1; }               // that exact day
+    return true;
+}
+static bool MftSubsequence(const wchar_t* name, size_t nlen, const std::wstring& tok) {   // typo-tolerant fallback: ordered subsequence OR 1-edit / transposition on the file stem
+    if (tok.empty() || nlen == 0 || name[0] != tok[0]) return false;
+    size_t t = 0;
+    for (size_t k = 0; k < nlen && t < tok.size(); ++k) if (name[k] == tok[t]) ++t;
+    if (t == tok.size()) return true;
+    // Also allow 1 typo (substitution, insertion, deletion, or adjacent transposition) on the stem before '.'
+    size_t slen = nlen;
+    for (size_t k = nlen; k > 0; --k) if (name[k - 1] == L'.') { if (k > 1) slen = k - 1; break; }
+    size_t tl = tok.size();
+    if (slen < 3 || (slen > tl ? slen - tl : tl - slen) > 1) return false;
+    size_t i = 0;
+    while (i < slen && i < tl && name[i] == tok[i]) ++i;
+    if (slen == tl) {
+        if (i == slen) return true;
+        if (wmemcmp(name + i + 1, tok.c_str() + i + 1, slen - i - 1) == 0) return true; // 1 substitution
+        if (i + 1 < slen && name[i] == tok[i + 1] && name[i + 1] == tok[i] &&
+            wmemcmp(name + i + 2, tok.c_str() + i + 2, slen - i - 2) == 0) return true; // 1 transposition
+        return false;
+    }
+    if (slen == tl + 1) return wmemcmp(name + i + 1, tok.c_str() + i, tl - i) == 0;     // 1 missing char
+    return wmemcmp(name + i, tok.c_str() + i + 1, slen - i) == 0;                        // 1 extra char
+}
+
 static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
     out.clear();
     std::wstring trimmed = Trim(q);
     if (trimmed.empty()) return 0;
 
-    // Parse Everything-compatible query operators: ext:pdf;docx, folder:/dir:, file:, path:foo, !exclude, wildcards (* ?)
+    // Parse Everything-compatible query operators: ext:pdf;docx, folder:/dir:, file:, path:foo, !exclude, wildcards (* ?),
+    // size:>100mb, dm:today|thisweek|2026-01-31
     std::vector<std::wstring> nameToks, wildToks, pathToks, negToks, exts;
     bool onlyFolders = false, onlyFiles = false;
+    MftMetaFilter meta;
     std::wstring ql = Lower(trimmed);
     size_t i = 0;
     while (i < ql.size()) {
@@ -4152,6 +4232,8 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
             continue;
         }
         if (tok.compare(0, 5, L"path:") == 0 && tok.size() > 5) { pathToks.push_back(tok.substr(5)); continue; }
+        if (tok.compare(0, 5, L"size:") == 0 && tok.size() > 5) { if (MftParseSizeToken(tok.substr(5), meta)) { onlyFiles = true; continue; } }
+        if (tok.compare(0, 3, L"dm:") == 0 && tok.size() > 3) { if (MftParseDateToken(tok.substr(3), meta)) continue; }
         if (tok[0] == L'!' && tok.size() > 1) { negToks.push_back(tok.substr(1)); continue; }
         if (tok.find(L'\\') != std::wstring::npos) { pathToks.push_back(tok); continue; }
         if (tok == L"*") continue;
@@ -4173,6 +4255,7 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
     std::vector<Cand> cands;
     cands.reserve(imax((int)maxN * 2, 256));
     const size_t kHardScanCap = (size_t)maxN * 8;
+    const int kStatCap = 20000; int statCount = 0; const ULONGLONG statT0 = GetTickCount64();
 
     for (const auto& vol : g_mftVols) {
         const wchar_t* lpool = vol.lowerPool.c_str();
@@ -4211,6 +4294,23 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
                 if (!ok) continue;
             }
 
+            // size: / dm: - checked against the file system for candidates that already passed every name filter
+            if (meta.hasSize || meta.hasDate) {
+                if (statCount >= kStatCap || GetTickCount64() - statT0 > 1500) continue;
+                ++statCount;
+                WIN32_FILE_ATTRIBUTE_DATA fa;
+                if (!GetFileAttributesExW(fullPath.c_str(), GetFileExInfoStandard, &fa)) continue;
+                if (meta.hasSize) {
+                    ULONGLONG sz = ((ULONGLONG)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+                    bool pass = meta.sizeOp == 0 ? sz > meta.sizeVal : (meta.sizeOp == 1 ? sz < meta.sizeVal : (sz >= meta.sizeVal && sz <= meta.sizeVal + meta.sizeVal / 20));
+                    if (!pass) continue;
+                }
+                if (meta.hasDate) {
+                    ULONGLONG ft = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+                    if (ft < meta.dmFrom || ft > meta.dmTo) continue;
+                }
+            }
+
             // Score: 0 exact name, 1 prefix, 2 substring
             int sc = 2;
             if (!nameToks.empty()) {
@@ -4227,6 +4327,27 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
 
             cands.push_back({ sc, run, e.nameLen, e.isDir != 0, std::move(fullPath) });
             if (cands.size() >= kHardScanCap && sc == 2 && nameToks.empty() && wildToks.empty()) break;
+        }
+    }
+
+    // Fuzzy fallback: one plain word, nothing found -> names that contain its letters in order ("chrmoe" finds Chrome)
+    if (cands.empty() && nameToks.size() == 1 && wildToks.empty() && pathToks.empty() && negToks.empty() && exts.empty() &&
+        !meta.hasSize && !meta.hasDate && nameToks[0].size() >= 3 && nameToks[0].size() <= 24) {
+        const std::wstring& tk = nameToks[0];
+        for (const auto& vol : g_mftVols) {
+            const wchar_t* lpool = vol.lowerPool.c_str();
+            for (size_t ei = 0; ei < vol.entries.size(); ++ei) {
+                const MftEntry& e = vol.entries[ei];
+                if (e.deleted || e.parentIdx == -2 || e.nameLen > tk.size() * 3 + 6) continue;
+                if (onlyFolders && !e.isDir) continue;
+                if (onlyFiles && e.isDir) continue;
+                if (!MftSubsequence(lpool + e.lowerOff, e.nameLen, tk)) continue;
+                std::wstring fullPath;
+                if (!MftBuildPath(vol, (int32_t)ei, fullPath)) continue;
+                cands.push_back({ 3, 0, e.nameLen, e.isDir != 0, std::move(fullPath) });
+                if (cands.size() >= kHardScanCap) break;
+            }
+            if (cands.size() >= kHardScanCap) break;
         }
     }
     LeaveCriticalSection(&g_mftCs);
@@ -5663,6 +5784,11 @@ static const LCmd g_lcmds[] = {
     { L"time", L"", L"The time now (Enter copies)", LC_LIST },
     { L"epoch", L"", L"Unix time now (Enter copies)", LC_LIST },
     { L"mft", L"", L"Show native NTFS MFT file search index status", LC_LIST },
+    { L"diag", L"", L"Diagnostics: keyboard hook, caught shortcuts, shortcut conflicts, crash log", LC_LIST },
+    { L"frequent", L"", L"Files and folders you open most from search", LC_LIST },
+    { L"gallery", L"", L"Add the network-speed, battery and calendar widgets", LC_ACT },
+    { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
+    { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
     { L"reindex", L"", L"Rebuild the native NTFS MFT file search index", LC_ACT },
     { L"autostart", L"", L"Launch StarDesktop on Windows startup", LC_ACT },
     { L"tutorial", L"", L"Comprehensive tutorial and walkthrough (F2)", LC_ACT },
@@ -5709,9 +5835,33 @@ static void IpRows() {
     }
     if (g_results.empty()) PushRow(RK_INFO, L"No active network connection", L"");
 }
+static Result MakeResultFromPath(const std::wstring& p, int forceFolder);
+static void FillResultIcons(size_t from);
 static void ListRows(const std::wstring& n) {
     SYSTEMTIME st; GetLocalTime(&st);
     if (n == L"ip") IpRows();
+    else if (n == L"frequent") {
+        MftEnsureCs();
+        std::vector<std::pair<DWORD, std::wstring>> v;
+        EnterCriticalSection(&g_mftCs); MftLoadRuns();
+        for (auto& kv : g_mftRuns) v.push_back({ kv.second, kv.first });
+        LeaveCriticalSection(&g_mftCs);
+        std::sort(v.begin(), v.end(), [](const std::pair<DWORD, std::wstring>& a, const std::pair<DWORD, std::wstring>& b) { return a.first > b.first; });
+        int shown = 0;
+        for (auto& p : v) {
+            DWORD at = GetFileAttributesW(p.second.c_str());
+            if (at == INVALID_FILE_ATTRIBUTES) continue;                       // deleted since it was opened
+            g_results.push_back(MakeResultFromPath(p.second, (at & FILE_ATTRIBUTE_DIRECTORY) ? 1 : 0));
+            if (++shown >= 12) break;
+        }
+        if (!shown) PushRow(RK_INFO, L"No frequent files yet", L"Files and folders you open from search are ranked here by how often you open them");
+        else FillResultIcons(0);
+    }
+    else if (n == L"diag" || n == L"diagnostics") {
+        std::wstring all;
+        for (auto& l : DiagLines()) { PushRow(RK_INFO, l.first, l.second); all += l.first + L"  -  " + l.second + L"\r\n"; }
+        PushRow(RK_ACT, L"Copy this report", L"Copies the diagnostics above to the clipboard", L"diagcopy", all);
+    }
     else if (n == L"mft" || n == L"everything") EvSetupRows();
     else if (n == L"hist") CalcHistRows();
     else if (n == L"uuid") {
@@ -6850,6 +7000,10 @@ static void SmoothScrollTick() {
 
 static int ClampAllOffscreenWindows();
 static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
+    if (n == L"diagcopy") { CopyText(g_taskbar, a); return; }
+    if (n == L"gallery") { int k = CwGalleryInstall(); TipShow(L"Widget gallery", k ? L"Added network, battery and calendar widgets to your desktop." : L"The gallery widgets are already on your desktop (hide or delete them from their right-click menu).", 0, false, nullptr, 0, nullptr); return; }
+    if (n == L"backup") { RegBackupFile(g_taskbar); return; }
+    if (n == L"restore") { RegRestoreFile(g_taskbar); return; }
     if (n == L"lock") LockWorkStation();
     else if (n == L"sleep") ShellExecuteW(nullptr, L"open", L"rundll32.exe", L"powrprof.dll,SetSuspendState 0,1,0", nullptr, SW_HIDE);
     else if (n == L"hibernate") ShellExecuteW(nullptr, L"open", L"shutdown.exe", L"/h", nullptr, SW_HIDE);
@@ -7907,6 +8061,88 @@ static bool g_winDown = false, g_winUsed = false, g_winMenuWasOpen = false; // s
 static bool g_hkCtrlHeld = false;
 static bool HkCtrlAltHeld() { return g_hkCtrlHeld || (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0; }
 
+// ---- Diagnostics: what the keyboard hook has seen, and which of our shortcuts another program already owns -----------
+struct DiagEvt { SYSTEMTIME when; wchar_t keys[40]; wchar_t what[48]; };
+static DiagEvt g_diagEvts[8];
+static volatile LONG g_diagEvtN = 0;            // total shortcuts the hook caught (ring index = n % 8)
+static volatile LONG g_diagHookEvents = 0;      // every real key event the hook has been called with
+static ULONGLONG g_diagLastKeyTick = 0;
+static void DiagNote(const wchar_t* keys, const wchar_t* what) {            // called from the hook: tiny and lock-free
+    LONG i = g_diagEvtN % 8;
+    DiagEvt& e = g_diagEvts[i];
+    GetLocalTime(&e.when);
+    wcsncpy_s(e.keys, keys, _TRUNCATE); wcsncpy_s(e.what, what, _TRUNCATE);
+    InterlockedIncrement(&g_diagEvtN);
+}
+struct HkFixed { const wchar_t* name; UINT vk; UINT mods; };               // shortcuts the hook owns that are not in HK_TABLE
+static const HkFixed HK_FIXED[] = {
+    { L"Ctrl+Alt+R  restart the shell", 'R', MOD_CONTROL | MOD_ALT },
+    { L"Ctrl+Alt+I  clear icon caches", 'I', MOD_CONTROL | MOD_ALT },
+    { L"Ctrl+Alt+N  new text document", 'N', MOD_CONTROL | MOD_ALT },
+    { L"Ctrl+Alt+T  terminal here", 'T', MOD_CONTROL | MOD_ALT },
+    { L"Ctrl+Alt+W  add desktop widget", 'W', MOD_CONTROL | MOD_ALT },
+    { L"Ctrl+Alt+S  StarDesktop settings", 'S', MOD_CONTROL | MOD_ALT },
+    { L"Ctrl+Shift+T  instant power off", 'T', MOD_CONTROL | MOD_SHIFT },
+    { L"Ctrl+Shift+R  instant restart", 'R', MOD_CONTROL | MOD_SHIFT },
+    { L"Ctrl+Left  volume down", VK_LEFT, MOD_CONTROL },
+    { L"Ctrl+Right  volume up", VK_RIGHT, MOD_CONTROL },
+};
+// A shortcut is "taken" when RegisterHotKey refuses it because another program (or Windows itself) holds it.
+static bool HkTaken(UINT mods, UINT vk) {
+    if (!vk) return false;
+    static int s_id = 0x5D00; int id = s_id++; if (s_id > 0x5DFF) s_id = 0x5D00;
+    if (RegisterHotKey(nullptr, id, mods | MOD_NOREPEAT, vk)) { UnregisterHotKey(nullptr, id); return false; }
+    return GetLastError() == ERROR_HOTKEY_ALREADY_REGISTERED;
+}
+static bool HkRowTaken(int row) {                                           // a rebindable Win+<key> row
+    UINT vk; int m; HKEffective(row, vk, m);
+    if (!vk) return false;
+    return HkTaken(MOD_WIN | ((m & HK_SHIFT) ? MOD_SHIFT : 0) | ((m & HK_CTRL) ? MOD_CONTROL : 0), vk);
+}
+static std::vector<std::wstring> HkConflictList() {
+    std::vector<std::wstring> r;
+    for (int i = 0; i < HK_N; ++i) if (HkRowTaken(i)) r.push_back(HKBindingText(i) + L"  " + Tr(T_HK_BASE + i));
+    for (auto& f : HK_FIXED) if (HkTaken(f.mods, f.vk)) r.push_back(f.name);
+    return r;
+}
+static bool DiagElevated() {
+    HANDLE t = nullptr; TOKEN_ELEVATION el = {}; DWORD n = 0; bool r = false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &t)) { if (GetTokenInformation(t, TokenElevation, &el, sizeof(el), &n)) r = el.TokenIsElevated != 0; CloseHandle(t); }
+    return r;
+}
+static std::vector<std::pair<std::wstring, std::wstring>> DiagLines() {
+    std::vector<std::pair<std::wstring, std::wstring>> v;
+    wchar_t b[200];
+    v.push_back({ L"StarDesktop " + std::wstring(MS_VER_WSTR), std::wstring(L"built ") + MS_WIDEN(__DATE__) + L" " + MS_WIDEN(__TIME__) + (DiagElevated() ? L"   |  running as administrator" : L"   |  standard user (MFT search uses the scan fallback unless elevated)") });
+    // keyboard hook
+    ULONGLONG ago = g_diagLastKeyTick ? (GetTickCount64() - g_diagLastKeyTick) / 1000 : 0;
+    if (!g_kbHook) v.push_back({ L"Keyboard hook: NOT installed", L"Win-key and Ctrl+Alt shortcuts cannot work. Restart StarDesktop (Ctrl+Alt+R is also dead - use the taskbar menu)" });
+    else if (!g_diagHookEvents) v.push_back({ L"Keyboard hook: installed, no key seen yet", L"Press any key. If this stays at 0, Windows dropped the hook - restart StarDesktop" });
+    else { swprintf_s(b, L"%ld key events seen, last one %llu s ago   |  %ld shortcut(s) caught", (long)g_diagHookEvents, (unsigned long long)ago, (long)g_diagEvtN); v.push_back({ L"Keyboard hook: alive", b }); }
+    // shortcuts the hook caught (newest first) - press Ctrl+Alt+R etc., then run :diag again
+    LONG n = g_diagEvtN, shown = 0;
+    for (LONG i = n - 1; i >= 0 && shown < 8; --i, ++shown) {
+        const DiagEvt& e = g_diagEvts[i % 8];
+        swprintf_s(b, L"%02d:%02d:%02d   %s  ->  %s", e.when.wHour, e.when.wMinute, e.when.wSecond, e.keys, e.what);
+        v.push_back({ L"Caught shortcut", b });
+    }
+    if (!n) v.push_back({ L"Caught shortcuts: none yet", L"Press a shortcut (Win, Ctrl+Alt+R, Win+W...) and run :diag again to see it land here" });
+    // conflicts
+    std::vector<std::wstring> cf = HkConflictList();
+    if (cf.empty()) v.push_back({ L"Shortcut conflicts: none", L"No other program holds any of StarDesktop's shortcuts" });
+    for (auto& c : cf) v.push_back({ L"Shortcut conflict", c + L"   |  held by another program or Windows (StarDesktop's hook still gets it first)" });
+    v.push_back({ L"File search", MftModeLabel() });
+    v.push_back({ L"Registered as the Windows shell", ShellRegisteredOurs() ? L"yes (this user)" : L"no" });
+    // crash.log tail
+    wchar_t lp[MAX_PATH] = {}; std::wstring log;
+    if (LogFilePath(L"crash.log", lp) && ReadTextFile(lp, log) && !log.empty()) {
+        std::vector<std::wstring> lines; size_t at = 0;
+        while (at < log.size()) { size_t nl = log.find(L'\n', at); if (nl == std::wstring::npos) nl = log.size(); std::wstring ln = log.substr(at, nl - at); while (!ln.empty() && (ln.back() == L'\r')) ln.pop_back(); if (!Trim(ln).empty()) lines.push_back(ln); at = nl + 1; }
+        for (size_t k = lines.size() > 4 ? lines.size() - 4 : 0; k < lines.size(); ++k) v.push_back({ L"crash.log", lines[k] });
+    } else v.push_back({ L"crash.log", L"empty - no crashes or restarts logged" });
+    return v;
+}
+
 static bool WinFxOurs(HWND w);
 
 // 4.53.0: double Esc force-closes the active window / dialog. The first Esc is left alone (it still reaches
@@ -8022,6 +8258,7 @@ static void InjectMask() {      // a harmless key press so Windows does not trea
 static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
+        InterlockedIncrement(&g_diagHookEvents); g_diagLastKeyTick = GetTickCount64();
         if (!(k->flags & LLKHF_INJECTED)) {
             bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
             bool up   = wp == WM_KEYUP   || wp == WM_SYSKEYUP;
@@ -8050,15 +8287,17 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                            k->vkCode == VK_SHIFT || k->vkCode == VK_LSHIFT || k->vkCode == VK_RSHIFT ||
                            k->vkCode == VK_CONTROL || k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL ||
                            k->vkCode == VK_MENU || k->vkCode == VK_LMENU || k->vkCode == VK_RMENU;
+                int boundRow = -1;
                 if (k->vkCode == VK_ESCAPE) { g_hkCapture = -1; }
                 else if (!mod) {
                     int mods = 0;
                     if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= HK_SHIFT;
                     if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= HK_CTRL;
                     HKSet(g_hkCapture, k->vkCode, mods);
+                    boundRow = g_hkCapture;
                     g_hkCapture = -1;
                 }
-                if (g_taskbar) PostMessageW(g_taskbar, WM_APP_HKREFRESH, 0, 0);
+                if (g_taskbar) PostMessageW(g_taskbar, WM_APP_HKREFRESH, (WPARAM)(boundRow + 1), 0);   // wParam > 0: a new binding - check it against other programs
                 return 1;
             }
 
@@ -8076,36 +8315,42 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
             }
             // ---- Ctrl+Alt+R: restart the shell
             if (down && k->vkCode == 'R' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {      // left Alt: AltGr+R still types
+                DiagNote(L"Ctrl+Alt+R", L"restart the shell");
                 PostMessageW(g_taskbar, WM_APP_RESTART, 0, 0);
                 InjectMask();                  // cancel the Alt menu-bar activation
                 return 1;
             }
             // ---- Ctrl+Alt+I: clear the icon and thumbnail caches, then refresh (4.35.0)
             if (down && k->vkCode == 'I' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
+                DiagNote(L"Ctrl+Alt+I", L"clear icon caches");
                 PostMessageW(g_taskbar, WM_APP_ICONCACHE, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+N: a new text document on the desktop (4.35.0)
             if (down && k->vkCode == 'N' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
+                DiagNote(L"Ctrl+Alt+N", L"new text document");
                 PostMessageW(g_taskbar, WM_APP_NEWTEXT, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+T: a terminal, opened in the folder of the window you are looking at (4.36.0)
             if (down && k->vkCode == 'T' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
+                DiagNote(L"Ctrl+Alt+T", L"terminal here");
                 PostMessageW(g_taskbar, WM_APP_TERM, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+W: open the visual Add Desktop Widget picker (4.59.0)
             if (down && k->vkCode == 'W' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
+                DiagNote(L"Ctrl+Alt+W", L"add desktop widget");
                 PostMessageW(g_taskbar, WM_APP_WIDGETPICK, 0, 0);
                 InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+S: open StarDesktop Settings window (4.59.0)
             if (down && k->vkCode == 'S' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
+                DiagNote(L"Ctrl+Alt+S", L"StarDesktop settings");
                 PostMessageW(g_taskbar, WM_APP_SETTINGS, 0, 0);
                 InjectMask();
                 return 1;
@@ -8164,6 +8409,7 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 WinTapAction act = g_winTap.OnWinKey(down, up, physHeld, menuVis);
                 g_winDown = g_winTap.down; g_winUsed = g_winTap.used; g_winMenuWasOpen = g_winTap.menuWasOpen;
                 if (act != WIN_TAP_NONE && g_taskbar) {
+                    DiagNote(L"Win (tap)", act == WIN_TAP_CLOSE ? L"close Start menu" : L"open Start menu");
                     PostMessageW(g_taskbar, WM_APP_START, act == WIN_TAP_CLOSE ? 1 : 0, 0);
                     InjectMask();          // cancel Explorer's own Start menu if Explorer is also running
                 }
@@ -8186,6 +8432,7 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 bool numKey = !ctrl && k->vkCode >= '1' && k->vkCode <= '9';
                 bool zoneKey = alt && !ctrl && !shift && k->vkCode >= '1' && k->vkCode <= '9';   // 4.28.0
                 if (HKMatch(k->vkCode, shift, ctrl) >= 0 || vdKey || numKey || zoneKey) {
+                    { int hr = HKMatch(k->vkCode, shift, ctrl); DiagNote(hr >= 0 ? HKBindingText(hr).c_str() : L"Win+key", hr >= 0 ? Tr(T_HK_BASE + hr) : L"virtual desktop / taskbar / zone"); }
                     PostMessageW(g_taskbar, WM_APP_HOTKEY, (WPARAM)k->vkCode,
                                  (shift ? 1 : 0) | (ctrl ? 2 : 0) | (alt ? 4 : 0));
                     return 1;
@@ -11953,6 +12200,56 @@ static std::wstring CwFmtDate(DWORD flags, const wchar_t* fmt) {
     if (GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, flags, &st, fmt, b, 128, nullptr) <= 0) b[0] = 0;
     return b;
 }
+// ---- 4.62.0 widget gallery: live network speed, battery and calendar-info cards you can drop in with ":gallery"
+static void NetSample(double& down, double& up) {           // bytes/second, summed over every operational non-loopback adapter
+    static ULONGLONG lastT = 0, lastIn = 0, lastOut = 0; static double d = 0, u = 0;
+    ULONGLONG now = GetTickCount64();
+    if (now - lastT >= 900) {
+        ULONG sz = 0; GetIfTable(nullptr, &sz, FALSE);
+        if (sz) {
+            std::vector<BYTE> buf(sz + 256); MIB_IFTABLE* t = (MIB_IFTABLE*)buf.data();
+            if (GetIfTable(t, &sz, FALSE) == NO_ERROR) {
+                ULONGLONG in = 0, out = 0;
+                for (DWORD i = 0; i < t->dwNumEntries; ++i) {
+                    const MIB_IFROW& r = t->table[i];
+                    if (r.dwType == MIB_IF_TYPE_LOOPBACK || r.dwOperStatus != IF_OPER_STATUS_OPERATIONAL) continue;
+                    in += r.dwInOctets; out += r.dwOutOctets;
+                }
+                if (lastT) {
+                    double dt = (double)(now - lastT) / 1000.0;
+                    d = in >= lastIn ? (double)(in - lastIn) / dt : 0; u = out >= lastOut ? (double)(out - lastOut) / dt : 0;
+                }
+                lastIn = in; lastOut = out; lastT = now;
+            }
+        }
+    }
+    down = d; up = u;
+}
+static std::wstring FmtRate(double bps) {
+    wchar_t b[40];
+    if (bps >= 1048576.0) swprintf_s(b, L"%.1f MB/s", bps / 1048576.0);
+    else if (bps >= 1024.0) swprintf_s(b, L"%.0f KB/s", bps / 1024.0);
+    else swprintf_s(b, L"%.0f B/s", bps);
+    return b;
+}
+static int CwGalleryInstall() {                              // writes the gallery skins that are not there yet; returns how many it added
+    std::wstring dir = CwDir(); if (dir.empty()) return 0;
+    struct G { const wchar_t* file; const wchar_t* ini; };
+    static const G gal[] = {
+        { L"network.ini", L"# StarDesktop gallery: live network speed\nname=Network\nfloat=1\nwidth=230\nheight=92\nx=60\ny=230\nsize=15\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=%net%\ntext=%ip%\naction=none\n" },
+        { L"battery.ini", L"# StarDesktop gallery: battery\nname=Battery\nfloat=1\nwidth=230\nheight=84\nx=60\ny=340\nsize=15\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%battery%\naction=none\n" },
+        { L"calendar.ini", L"# StarDesktop gallery: date, week and year progress\nname=Calendar\nfloat=1\nwidth=260\nheight=128\nx=60\ny=440\nsize=13\ncolor=text\nalign=center\nstyle=liquid\nsource=none\ntext=%weekday%, %day% %month% %year%\ntext=Week %week%  \u00B7  day %doy%\ntext=%daysleft% days left this year\naction=none\n" },
+    };
+    int added = 0;
+    for (auto& g : gal) {
+        std::wstring p = dir + L"\\" + g.file;
+        if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) continue;
+        if (CwWrite(p, g.ini)) ++added;
+    }
+    if (added) { CwLoad(); ApplyWidgets(); }
+    return added;
+}
+
 static std::wstring CwGb(ULONGLONG bytes) {
     wchar_t b[32]; swprintf_s(b, L"%.1f", (double)bytes / (1024.0 * 1024.0 * 1024.0));
     return b;
@@ -12015,6 +12312,27 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
         swprintf_s(buf, L"%02d:%02d  \u00B7  %s", g_focusSecsLeft / 60, g_focusSecsLeft % 60,
                    g_focusRunning ? (g_focusBreak ? L"Break" : L"Focusing") : L"Paused");
         out = buf;
+        return true;
+    }
+    if (k == L"netdown" || k == L"netup" || k == L"net") {
+        double d = 0, u = 0; NetSample(d, u);
+        if (k == L"netdown") out = FmtRate(d);
+        else if (k == L"netup") out = FmtRate(u);
+        else out = L"\u2193 " + FmtRate(d) + L"   \u2191 " + FmtRate(u);
+        return true;
+    }
+    if (k == L"battery" || k == L"bat") {
+        SYSTEM_POWER_STATUS sp = {};
+        if (!GetSystemPowerStatus(&sp) || sp.BatteryLifePercent == 255 || (sp.BatteryFlag & 128)) out = L"AC power (no battery)";
+        else out = std::to_wstring((int)sp.BatteryLifePercent) + L"%" + (sp.ACLineStatus == 1 ? L"  \u26A1 charging" : L"  on battery");
+        return true;
+    }
+    if (k == L"week" || k == L"doy" || k == L"daysleft") {
+        __time64_t t = _time64(nullptr); struct tm lt = {}; _localtime64_s(&lt, &t);
+        int year = lt.tm_year + 1900; bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+        if (k == L"doy") out = std::to_wstring(lt.tm_yday + 1);
+        else if (k == L"daysleft") out = std::to_wstring((leap ? 365 : 364) - lt.tm_yday);
+        else { wchar_t wb[8] = {}; wcsftime(wb, 8, L"%V", &lt); out = wb; }
         return true;
     }
     if (k == L"name")   { out = w.name; return true; }
@@ -28317,7 +28635,12 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
         if (t && IsWindow(t)) ZnSnapAtPoint(t, pt);
         return 0; }
-    case WM_APP_HKREFRESH: if (g_setWnd && IsWindowVisible(g_setWnd)) InvalidateRect(g_setWnd, nullptr, FALSE); return 0;   // the hook rebound a shortcut
+    case WM_APP_HKREFRESH:
+        if (g_setWnd && IsWindowVisible(g_setWnd)) InvalidateRect(g_setWnd, nullptr, FALSE);
+        if (w > 0 && (int)w - 1 < HK_N && HkRowTaken((int)w - 1)) {       // a freshly bound shortcut that another program already owns
+            TipShow(L"Shortcut already in use", HKBindingText((int)w - 1) + L" is also registered by another program or by Windows. StarDesktop still receives it first, but the other program may react too. Pick a different key if that is a problem.", 0, false, nullptr, 0, nullptr);
+        }
+        return 0;   // the hook rebound a shortcut
     case WM_APP_UPDATE: {          // the update worker is done (it hands over the UpdateInfo it allocated)
         UpdateInfo* ui = (UpdateInfo*)l;
         if (ui) {
@@ -33608,6 +33931,40 @@ static int RunSelfTest() {
         std::wstring custStr = Tr(T_O_CUSTOM);
         bool custLabelOk = (!custStr.empty() && custStr == L"Custom");
         STCheck(fmExp && fmCust && custLabelOk, L"4.52.0 File manager options support Custom program and Explorer (FModModern replaced)", L"");
+
+        // ---- 4.62.0: size:/dm: filters, fuzzy search, :diag, hotkey conflict scanner, new widget tokens
+        MftMetaFilter mf;
+        bool szGt = MftParseSizeToken(L">100mb", mf) && mf.hasSize && mf.sizeOp == 0 && mf.sizeVal == 100ULL * 1024 * 1024;
+        MftMetaFilter mf2;
+        bool szLt = MftParseSizeToken(L"<2gb", mf2) && mf2.hasSize && mf2.sizeOp == 1 && mf2.sizeVal == 2ULL * 1024 * 1024 * 1024;
+        MftMetaFilter mfBad;
+        bool szBad = !MftParseSizeToken(L">abc", mfBad) && !mfBad.hasSize;
+        MftMetaFilter dm1, dm2, dm3;
+        bool dmToday = MftParseDateToken(L"today", dm1) && dm1.hasDate && dm1.dmFrom > 0;
+        bool dmWeek  = MftParseDateToken(L"thisweek", dm2) && dm2.hasDate && dm2.dmFrom < dm1.dmFrom;
+        bool dmIso   = MftParseDateToken(L"2026-01-15", dm3) && dm3.hasDate && dm3.dmTo > dm3.dmFrom;
+        STCheck(szGt && szLt && szBad && dmToday && dmWeek && dmIso,
+                L"4.62.0 Search size: and dm: filter parsers handle units, comparisons, keywords, and ISO dates", L"");
+
+        bool fzSub = MftSubsequence(L"notepad.exe", 11, L"ntpd");
+        bool fzTrp = MftSubsequence(L"chrome.exe", 10, L"chrmoe");
+        bool fzIns = MftSubsequence(L"chrome.exe", 10, L"chrrome");
+        bool fzNo  = !MftSubsequence(L"notepad.exe", 11, L"firefox");
+        STCheck(fzSub && fzTrp && fzIns && fzNo,
+                L"4.62.0 Fuzzy search matches ordered subsequences and 1-edit/transposition typos", L"");
+
+        auto dlines = DiagLines();
+        bool diagOk = dlines.size() >= 6 && (dlines[0].first.find(L"StarDesktop") != std::wstring::npos || dlines[0].second.find(L"4.") != std::wstring::npos);
+        STCheck(diagOk, L"4.62.0 Diagnostics (:diag) builds live shell/hook/MFT/conflict report", L"");
+
+        CwWidget dummyW = {};
+        std::wstring bat, wk, doy, dl, net;
+        bool cwOk = CwValue(L"battery", dummyW, bat) && !bat.empty() &&
+                    CwValue(L"week", dummyW, wk) && !wk.empty() &&
+                    CwValue(L"doy", dummyW, doy) && !doy.empty() &&
+                    CwValue(L"daysleft", dummyW, dl) && !dl.empty() &&
+                    CwValue(L"net", dummyW, net) && !net.empty();
+        STCheck(cwOk, L"4.62.0 Widget tokens (%battery%, %week%, %doy%, %daysleft%, %net%) expand cleanly", L"");
     }
 
     // ---- hotkeys
