@@ -274,6 +274,7 @@ static const UINT WM_APP_SETTINGS  = WM_APP + 55;    // 4.59.0: Ctrl+Alt+S - ope
 static const UINT WM_APP_VOL       = WM_APP + 56;    // async volume adjust from LLKeyProc (avoids COM in LL hook)
 static const UINT WM_APP_TOUR      = WM_APP + 57;    // async F1/F2 tutorial launch from LLKeyProc
 static const UINT WM_APP_SCGUIDE   = WM_APP + 58;    // async Win+? shortcut guide from LLKeyProc
+static const UINT WM_APP_RESTORE_EXPLORER = WM_APP + 59; // 4.63.0: Ctrl+Alt+Shift+R - restore Windows Explorer and quit
 static const UINT WM_APP_INSTOFF   = WM_APP + 72;    // 4.54.0: Ctrl+Shift+T - instant power off (NtShutdownSystem)
 static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - instant restart (NtShutdownSystem)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
@@ -1691,6 +1692,46 @@ static void VolChange(int deltaPct) {
 static void VolToggleMute() {
     if (!VolAttach()) return;
     BOOL m = FALSE; g_epv->GetMute(&m); g_epv->SetMute(!m, nullptr);
+}
+// 4.63.0: Default microphone mute read & toggle (Core Audio capture endpoint)
+static bool MicGetMuted(bool& muted) {
+    muted = false;
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en) return false;
+    IMMDevice* dev = nullptr;
+    HRESULT hr = en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dev);
+    if (FAILED(hr) || !dev) hr = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+    en->Release();
+    if (FAILED(hr) || !dev) return false;
+    IAudioEndpointVolume* epv = nullptr;
+    hr = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&epv);
+    dev->Release();
+    if (FAILED(hr) || !epv) return false;
+    BOOL m = FALSE; hr = epv->GetMute(&m); epv->Release();
+    if (FAILED(hr)) return false;
+    muted = m != FALSE;
+    return true;
+}
+static int MicToggleMute() {   // returns -1 no mic, 0 unmuted, 1 muted
+    IMMDeviceEnumerator* en = nullptr;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), (void**)&en)) || !en) return -1;
+    IMMDevice* dev = nullptr;
+    HRESULT hr = en->GetDefaultAudioEndpoint(eCapture, eCommunications, &dev);
+    if (FAILED(hr) || !dev) hr = en->GetDefaultAudioEndpoint(eCapture, eConsole, &dev);
+    en->Release();
+    if (FAILED(hr) || !dev) return -1;
+    IAudioEndpointVolume* epv = nullptr;
+    hr = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, (void**)&epv);
+    dev->Release();
+    if (FAILED(hr) || !epv) return -1;
+    BOOL m = FALSE;
+    int res = -1;
+    if (SUCCEEDED(epv->GetMute(&m))) {
+        BOOL next = !m;
+        if (SUCCEEDED(epv->SetMute(next, nullptr))) res = next ? 1 : 0;
+    }
+    epv->Release();
+    return res;
 }
 static int PollNet() {
     ULONG sz = 16384; std::vector<BYTE> buf(sz);
@@ -5125,11 +5166,231 @@ static bool AddClipImage(HBITMAP hb) {              // a copied picture becomes 
     AddClip(path, CLIP_IMAGE);
     return true;
 }
+// ---- 4.63.0: Password-manager-aware clipboard privacy, USB safe-eject, Screen Time tracker, and Quick Uninstaller
+static bool ClipIsPasswordManager(const std::wstring& exeLower) {
+    static const wchar_t* kPm[] = {
+        L"1password.exe", L"bitwarden.exe", L"keepass.exe", L"keepassxc.exe",
+        L"dashlane.exe", L"lastpass.exe", L"roboform.exe", L"nordpass.exe",
+        L"proton pass.exe", L"enpass.exe", L"keeperpasswordmanager.exe"
+    };
+    for (auto* p : kPm) if (exeLower == p) return true;
+    return false;
+}
+static std::wstring ExeBaseOfHwnd(HWND h) {
+    if (!h) return L"";
+    DWORD pid = 0; GetWindowThreadProcessId(h, &pid);
+    if (!pid) return L"";
+    HANDLE pr = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!pr) return L"";
+    wchar_t path[MAX_PATH] = {}; DWORD n = MAX_PATH;
+    std::wstring out;
+    if (QueryFullProcessImageNameW(pr, 0, path, &n)) out = FileNameOf(path);
+    CloseHandle(pr);
+    return out;
+}
+
+struct UsbDriveInfo { wchar_t letter; std::wstring label, fs; ULONGLONG totalB, freeB; };
+static std::vector<UsbDriveInfo> UsbList() {
+    std::vector<UsbDriveInfo> out;
+    DWORD mask = GetLogicalDrives();
+    for (int i = 2; i < 26; ++i) {
+        if (!(mask & (1u << i))) continue;
+        wchar_t root[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
+        if (GetDriveTypeW(root) != DRIVE_REMOVABLE) continue;
+        UsbDriveInfo u = {}; u.letter = (wchar_t)(L'A' + i);
+        wchar_t lbl[MAX_PATH] = {}, fs[64] = {};
+        if (GetVolumeInformationW(root, lbl, MAX_PATH, nullptr, nullptr, nullptr, fs, 64)) {
+            u.label = lbl; u.fs = fs;
+        }
+        ULARGE_INTEGER avail = {}, tot = {}, fr = {};
+        if (GetDiskFreeSpaceExW(root, &avail, &tot, &fr)) { u.totalB = tot.QuadPart; u.freeB = fr.QuadPart; }
+        if (u.label.empty()) u.label = L"Removable Drive";
+        out.push_back(std::move(u));
+    }
+    return out;
+}
+static bool UsbEjectDrive(wchar_t letter, std::wstring& err) {
+    wchar_t devPath[16]; swprintf_s(devPath, L"\\\\.\\%c:", (wchar_t)towupper(letter));
+    HANDLE h = CreateFileW(devPath, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) h = CreateFileW(devPath, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) { err = L"Cannot open drive " + std::wstring(1, (wchar_t)towupper(letter)) + L":"; return false; }
+    DWORD br = 0;
+    if (!DeviceIoControl(h, FSCTL_LOCK_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr)) {
+        CloseHandle(h);
+        err = L"Drive " + std::wstring(1, (wchar_t)towupper(letter)) + L": is currently in use by another program";
+        return false;
+    }
+    DeviceIoControl(h, FSCTL_DISMOUNT_VOLUME, nullptr, 0, nullptr, 0, &br, nullptr);
+    PREVENT_MEDIA_REMOVAL pmr = {}; pmr.PreventMediaRemoval = FALSE;
+    DeviceIoControl(h, IOCTL_STORAGE_MEDIA_REMOVAL, &pmr, sizeof(pmr), nullptr, 0, &br, nullptr);
+    BOOL ok = DeviceIoControl(h, IOCTL_STORAGE_EJECT_MEDIA, nullptr, 0, nullptr, 0, &br, nullptr);
+    CloseHandle(h);
+    if (!ok) { err = L"Safe eject refused by device " + std::wstring(1, (wchar_t)towupper(letter)) + L":"; return false; }
+    return true;
+}
+
+static std::wstring g_stDate;
+static std::map<std::wstring, DWORD> g_stSecs;
+static bool g_stLoaded = false;
+static ULONGLONG g_stLastTick = 0, g_stLastSave = 0;
+static std::wstring ScreenTimePath() {
+    wchar_t la[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, la))) return L"";
+    std::wstring d = std::wstring(la) + L"\\StarDesktop";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\screentime.txt";
+}
+static std::wstring TodayIso() {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t b[16]; swprintf_s(b, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    return b;
+}
+static std::wstring ScreenTimeFmt(DWORD secs) {
+    if (secs < 60) return std::to_wstring(secs) + L"s";
+    DWORD m = secs / 60, h = m / 60; m %= 60;
+    if (h > 0) return std::to_wstring(h) + L"h " + std::to_wstring(m) + L"m";
+    return std::to_wstring(m) + L"m";
+}
+static std::string StToUtf8(const std::wstring& s) {
+    if (s.empty()) return "";
+    int n = WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0, nullptr, nullptr);
+    std::string out(n > 0 ? n : 0, '\0');
+    if (n > 0) WideCharToMultiByte(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n, nullptr, nullptr);
+    return out;
+}
+static std::wstring StFromUtf8(const std::string& s) {
+    if (s.empty()) return L"";
+    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
+    std::wstring out(n > 0 ? n : 0, L'\0');
+    if (n > 0) MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), &out[0], n);
+    return out;
+}
+static void ScreenTimeSave() {
+    std::wstring p = ScreenTimePath(); if (p.empty()) return;
+    std::string out = "DATE=" + StToUtf8(g_stDate) + "\n";
+    for (auto& kv : g_stSecs) out += StToUtf8(kv.first) + "\t" + std::to_string(kv.second) + "\n";
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr); CloseHandle(f); }
+}
+static void ScreenTimeLoad() {
+    if (g_stLoaded) return;
+    g_stLoaded = true;
+    g_stDate = TodayIso();
+    std::wstring p = ScreenTimePath(); if (p.empty()) return;
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return;
+    DWORD sz = GetFileSize(f, nullptr);
+    if (sz > 0 && sz < 262144) {
+        std::string buf(sz, '\0'); DWORD rd = 0;
+        if (ReadFile(f, &buf[0], sz, &rd, nullptr)) {
+            std::wstring ws = StFromUtf8(buf.substr(0, rd));
+            size_t pos = 0; bool dateOk = false;
+            while (pos < ws.size()) {
+                size_t nl = ws.find(L'\n', pos); if (nl == std::wstring::npos) nl = ws.size();
+                std::wstring line = Trim(ws.substr(pos, nl - pos)); pos = nl + 1;
+                if (line.compare(0, 5, L"DATE=") == 0) { dateOk = (line.substr(5) == g_stDate); continue; }
+                if (!dateOk) continue;
+                size_t tab = line.find(L'\t');
+                if (tab != std::wstring::npos && tab > 0) {
+                    DWORD v = (DWORD)_wtoi(line.substr(tab + 1).c_str());
+                    if (v > 0) g_stSecs[line.substr(0, tab)] += v;
+                }
+            }
+        }
+    }
+    CloseHandle(f);
+}
+static void ScreenTimeTick() {
+    ScreenTimeLoad();
+    ULONGLONG now = GetTickCount64();
+    if (!g_stLastTick) { g_stLastTick = now; g_stLastSave = now; return; }
+    ULONGLONG dtMs = now - g_stLastTick;
+    if (dtMs < 1000) return;
+    DWORD dtSec = (DWORD)imin(10, (int)(dtMs / 1000));
+    g_stLastTick = now;
+    std::wstring today = TodayIso();
+    if (today != g_stDate) { g_stDate = today; g_stSecs.clear(); ScreenTimeSave(); }
+    LASTINPUTINFO lii = {}; lii.cbSize = sizeof(lii);
+    if (GetLastInputInfo(&lii) && (GetTickCount() - lii.dwTime) >= 120000) return; // user idle >= 2 min
+    HWND fg = GetForegroundWindow();
+    std::wstring exe = ExeBaseOfHwnd(fg);
+    if (!exe.empty() && Lower(exe) != L"stardesktop.exe" && Lower(exe) != L"stardesktop32.exe") {
+        g_stSecs[exe] += dtSec;
+    }
+    if (now - g_stLastSave >= 60000) { g_stLastSave = now; ScreenTimeSave(); }
+}
+static void ScreenTimeSummary(DWORD& totalSecs, std::vector<std::pair<std::wstring, DWORD>>& ranked) {
+    ScreenTimeLoad();
+    totalSecs = 0; ranked.clear();
+    for (auto& kv : g_stSecs) { totalSecs += kv.second; ranked.push_back(kv); }
+    std::sort(ranked.begin(), ranked.end(), [](const std::pair<std::wstring, DWORD>& a, const std::pair<std::wstring, DWORD>& b) {
+        return a.second > b.second;
+    });
+}
+static void ScreenTimeReset() {
+    g_stLoaded = true; g_stDate = TodayIso(); g_stSecs.clear(); ScreenTimeSave();
+}
+
+struct UninstallEntry { std::wstring name, version, publisher, cmd; };
+static std::vector<UninstallEntry> UninstallEnum(const std::wstring& filter) {
+    std::vector<UninstallEntry> out;
+    std::set<std::wstring> seen;
+    std::wstring fl = Lower(Trim(filter));
+    struct Root { HKEY hk; const wchar_t* sub; };
+    static const Root roots[] = {
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall" },
+        { HKEY_LOCAL_MACHINE, L"SOFTWARE\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Uninstall" },
+        { HKEY_CURRENT_USER,  L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall" },
+    };
+    for (auto& r : roots) {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(r.hk, r.sub, 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
+        for (DWORD idx = 0; ; ++idx) {
+            wchar_t sub[256] = {}; DWORD sn = 256;
+            if (RegEnumKeyExW(k, idx, sub, &sn, nullptr, nullptr, nullptr, nullptr) != ERROR_SUCCESS) break;
+            HKEY sk = nullptr;
+            if (RegOpenKeyExW(k, sub, 0, KEY_READ, &sk) != ERROR_SUCCESS) continue;
+            DWORD sys = 0, cb = sizeof(sys), ty = 0;
+            if (RegQueryValueExW(sk, L"SystemComponent", nullptr, &ty, (BYTE*)&sys, &cb) == ERROR_SUCCESS && sys == 1) { RegCloseKey(sk); continue; }
+            auto rdStr = [&](const wchar_t* vn) -> std::wstring {
+                wchar_t b[512] = {}; DWORD c = sizeof(b), t = 0;
+                if (RegQueryValueExW(sk, vn, nullptr, &t, (BYTE*)b, &c) == ERROR_SUCCESS && (t == REG_SZ || t == REG_EXPAND_SZ)) return Trim(b);
+                return L"";
+            };
+            std::wstring name = rdStr(L"DisplayName"), cmd = rdStr(L"UninstallString");
+            std::wstring ver = rdStr(L"DisplayVersion"), pub = rdStr(L"Publisher");
+            RegCloseKey(sk);
+            if (name.empty() || cmd.empty()) continue;
+            std::wstring nl = Lower(name);
+            if (seen.count(nl)) continue;
+            if (!fl.empty() && nl.find(fl) == std::wstring::npos && Lower(pub).find(fl) == std::wstring::npos) continue;
+            seen.insert(nl);
+            out.push_back({ name, ver, pub, cmd });
+        }
+        RegCloseKey(k);
+    }
+    std::sort(out.begin(), out.end(), [](const UninstallEntry& a, const UninstallEntry& b) { return Lower(a.name) < Lower(b.name); });
+    return out;
+}
+
 static void ReadClipboardHistory(HWND owner) {
     if (GetTickCount64() < g_selfClipUntil) return;
     static UINT excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");   // set by password managers
+    static UINT canHist = RegisterClipboardFormatW(L"CanIncludeInClipboardHistory");
+    static UINT clipIgn = RegisterClipboardFormatW(L"Clipboard Viewer Ignore");
+    if (ClipIsPasswordManager(Lower(ExeBaseOfHwnd(GetClipboardOwner()))) ||
+        ClipIsPasswordManager(Lower(ExeBaseOfHwnd(GetForegroundWindow())))) return;
     if (!OpenClipboard(owner)) return;
-    if (!IsClipboardFormatAvailable(excl)) {
+    bool skip = IsClipboardFormatAvailable(excl) || IsClipboardFormatAvailable(clipIgn);
+    if (!skip && IsClipboardFormatAvailable(canHist)) {
+        HANDLE ch = GetClipboardData(canHist);
+        if (ch) {
+            const DWORD* pd = (const DWORD*)GlobalLock(ch);
+            if (pd && *pd == 0) skip = true;
+            GlobalUnlock(ch);
+        }
+    }
+    if (!skip) {
         bool got = false;
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         if (h) {
@@ -5786,7 +6047,11 @@ static const LCmd g_lcmds[] = {
     { L"mft", L"", L"Show native NTFS MFT file search index status", LC_LIST },
     { L"diag", L"", L"Diagnostics: keyboard hook, caught shortcuts, shortcut conflicts, crash log", LC_LIST },
     { L"frequent", L"", L"Files and folders you open most from search", LC_LIST },
-    { L"gallery", L"", L"Add the network-speed, battery and calendar widgets", LC_ACT },
+    { L"usb", L"", L"List removable USB drives and safely eject them", LC_LIST },
+    { L"screentime", L"", L"Today's active screen time ranked by app", LC_LIST },
+    { L"uninstall", L"[filter]", L"Search installed apps and launch their uninstaller", LC_LIST },
+    { L"mic", L"", L"Toggle default microphone mute on or off", LC_ACT },
+    { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
     { L"reindex", L"", L"Rebuild the native NTFS MFT file search index", LC_ACT },
@@ -5814,6 +6079,10 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"powershell" || w == L"pwsh") return L"ps";
     if (w == L"bringtotop") return L"flashtop";
     if (w == L"clamp" || w == L"offscreen") return L"onscreen";
+    if (w == L"eject") return L"usb";
+    if (w == L"usage" || w == L"st") return L"screentime";
+    if (w == L"microphone") return L"mic";
+    if (w == L"remove") return L"uninstall";
     return w;
 }
 static void IpRows() {
@@ -5837,9 +6106,51 @@ static void IpRows() {
 }
 static Result MakeResultFromPath(const std::wstring& p, int forceFolder);
 static void FillResultIcons(size_t from);
-static void ListRows(const std::wstring& n) {
+static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
     SYSTEMTIME st; GetLocalTime(&st);
     if (n == L"ip") IpRows();
+    else if (n == L"usb") {
+        auto drives = UsbList();
+        if (drives.empty()) {
+            PushRow(RK_INFO, L"No removable USB drives connected", L"Plug in a USB flash drive or SD card and run :usb to safely eject it");
+        } else {
+            for (auto& d : drives) {
+                wchar_t sub[160];
+                double totGb = (double)d.totalB / (1024.0 * 1024.0 * 1024.0);
+                double freeGb = (double)d.freeB / (1024.0 * 1024.0 * 1024.0);
+                swprintf_s(sub, L"%c:\\  (%s)  %.1f GB free of %.1f GB   |  Enter safely ejects", d.letter, d.fs.empty() ? L"Removable" : d.fs.c_str(), freeGb, totGb);
+                PushRow(RK_ACT, std::wstring(1, d.letter) + L": " + d.label, sub, L"usbeject", std::wstring(1, d.letter));
+            }
+        }
+    }
+    else if (n == L"screentime") {
+        DWORD total = 0; std::vector<std::pair<std::wstring, DWORD>> ranked;
+        ScreenTimeSummary(total, ranked);
+        PushRow(RK_INFO, L"Today's screen time: " + ScreenTimeFmt(total), L"Active foreground time on " + TodayIso() + L" (pauses when idle >= 2 min)");
+        int shown = 0;
+        for (auto& kv : ranked) {
+            int pct = total > 0 ? (int)((kv.second * 100ULL) / total) : 0;
+            PushRow(RK_INFO, kv.first + L"  —  " + ScreenTimeFmt(kv.second), std::to_wstring(pct) + L"% of today's active time");
+            if (++shown >= 12) break;
+        }
+        PushRow(RK_ACT, L"Reset today's screen time", L"Clears today's tracked app durations", L"streset", L"");
+    }
+    else if (n == L"uninstall") {
+        auto apps = UninstallEnum(arg);
+        if (apps.empty()) {
+            PushRow(RK_INFO, arg.empty() ? L"No uninstallable apps found" : L"No installed app matches \"" + arg + L"\"", L"Type :uninstall <name> to filter installed Windows applications");
+        } else {
+            int shown = 0;
+            for (auto& u : apps) {
+                std::wstring det = u.publisher;
+                if (!u.version.empty()) { if (!det.empty()) det += L"  ·  "; det += L"v" + u.version; }
+                if (!det.empty()) det += L"   |  ";
+                det += L"Enter launches uninstaller";
+                PushRow(RK_ACT, u.name, det, L"uninstexec", u.cmd);
+                if (++shown >= 16) break;
+            }
+        }
+    }
     else if (n == L"frequent") {
         MftEnsureCs();
         std::vector<std::pair<DWORD, std::wstring>> v;
@@ -5947,7 +6258,7 @@ static void ColonCommands(const std::wstring& q) {
             std::wstring q2 = n + (arg.empty() ? L"" : L" " + arg);
             PluginResults(q2, Lower(q2));
             if (g_results.empty() && g_status.empty()) PushRow(RK_INFO, usage, hit->desc);
-        } else if (hit->type == LC_LIST) ListRows(n);
+        } else if (hit->type == LC_LIST) ListRows(n, arg);
         else if (hit->type == LC_CMD) {
             if (arg.empty()) PushRow(RK_INFO, usage, hit->desc);
             else CmdRows(arg, n == L"ps");
@@ -6847,6 +7158,7 @@ static LRESULT CALLBACK ShortcutsProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     { L"Win+Shift+B", L"Launchpad Fullscreen Grid" },
                     { L"Win+N / Win+A", L"Notifications / Quick Settings" },
                     { L"Ctrl+Alt+R", L"Restart StarDesktop" },
+                    { L"Ctrl+Alt+Shift+R", L"Restore Windows Explorer & quit" },
                     { L"Ctrl+Shift+T / R", L"Instant Power Off / Restart" }
                 }},
                 { L"Widgets, Fences & Productivity", {
@@ -7001,7 +7313,30 @@ static void SmoothScrollTick() {
 static int ClampAllOffscreenWindows();
 static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     if (n == L"diagcopy") { CopyText(g_taskbar, a); return; }
-    if (n == L"gallery") { int k = CwGalleryInstall(); TipShow(L"Widget gallery", k ? L"Added network, battery and calendar widgets to your desktop." : L"The gallery widgets are already on your desktop (hide or delete them from their right-click menu).", 0, false, nullptr, 0, nullptr); return; }
+    if (n == L"mic") {
+        int m = MicToggleMute();
+        TipShow(L"Microphone", m < 0 ? L"No default microphone detected." : (m ? L"Microphone muted." : L"Microphone unmuted (live)."), 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"usbeject" && !a.empty()) {
+        std::wstring err;
+        if (UsbEjectDrive(a[0], err)) TipShow(L"Safe to remove hardware", L"Drive " + std::wstring(1, (wchar_t)towupper(a[0])) + L": has been safely ejected.", 0, false, nullptr, 0, nullptr);
+        else TipShow(L"Could not eject USB drive", err, 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"streset") { ScreenTimeReset(); TipShow(L"Screen Time", L"Today's screen time counters have been reset.", 0, false, nullptr, 0, nullptr); return; }
+    if (n == L"uninstexec" && !a.empty()) {
+        // Run the registered UninstallString via cmd /c start "" so quoted exe + args and msiexec commands both work cleanly
+        std::wstring cmdline = a;
+        STARTUPINFOW si = {}; si.cb = sizeof(si); PROCESS_INFORMATION pi = {};
+        if (CreateProcessW(nullptr, &cmdline[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        } else {
+            ShellExecuteW(nullptr, L"open", L"cmd.exe", (L"/c " + a).c_str(), nullptr, SW_HIDE);
+        }
+        return;
+    }
+    if (n == L"gallery") { int k = CwGalleryInstall(); TipShow(L"Widget gallery", k ? L"Added network, battery, calendar, screen-time and USB widgets to your desktop." : L"The gallery widgets are already on your desktop (hide or delete them from their right-click menu).", 0, false, nullptr, 0, nullptr); return; }
     if (n == L"backup") { RegBackupFile(g_taskbar); return; }
     if (n == L"restore") { RegRestoreFile(g_taskbar); return; }
     if (n == L"lock") LockWorkStation();
@@ -8077,6 +8412,7 @@ static void DiagNote(const wchar_t* keys, const wchar_t* what) {            // c
 struct HkFixed { const wchar_t* name; UINT vk; UINT mods; };               // shortcuts the hook owns that are not in HK_TABLE
 static const HkFixed HK_FIXED[] = {
     { L"Ctrl+Alt+R  restart the shell", 'R', MOD_CONTROL | MOD_ALT },
+    { L"Ctrl+Alt+Shift+R  restore Explorer & quit", 'R', MOD_CONTROL | MOD_ALT | MOD_SHIFT },
     { L"Ctrl+Alt+I  clear icon caches", 'I', MOD_CONTROL | MOD_ALT },
     { L"Ctrl+Alt+N  new text document", 'N', MOD_CONTROL | MOD_ALT },
     { L"Ctrl+Alt+T  terminal here", 'T', MOD_CONTROL | MOD_ALT },
@@ -8311,6 +8647,13 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 if (PowerGuardPress(reboot, GetTickCount()))
                     PostMessageW(g_taskbar, reboot ? WM_APP_INSTRST : WM_APP_INSTOFF, 0, 0);
                 else if (g_islandOn) IslandShowHud(6, reboot);
+                return 1;
+            }
+            // ---- Ctrl+Alt+Shift+R: emergency restore Windows Explorer & quit StarDesktop (4.63.0)
+            if (down && k->vkCode == 'R' && altDown && !g_winDown && HkCtrlAltHeld() && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && g_taskbar) {
+                DiagNote(L"Ctrl+Alt+Shift+R", L"restore Explorer & quit");
+                PostMessageW(g_taskbar, WM_APP_RESTORE_EXPLORER, 0, 0);
+                InjectMask();
                 return 1;
             }
             // ---- Ctrl+Alt+R: restart the shell
@@ -12239,6 +12582,8 @@ static int CwGalleryInstall() {                              // writes the galle
         { L"network.ini", L"# StarDesktop gallery: live network speed\nname=Network\nfloat=1\nwidth=230\nheight=92\nx=60\ny=230\nsize=15\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=%net%\ntext=%ip%\naction=none\n" },
         { L"battery.ini", L"# StarDesktop gallery: battery\nname=Battery\nfloat=1\nwidth=230\nheight=84\nx=60\ny=340\nsize=15\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%battery%\naction=none\n" },
         { L"calendar.ini", L"# StarDesktop gallery: date, week and year progress\nname=Calendar\nfloat=1\nwidth=260\nheight=128\nx=60\ny=440\nsize=13\ncolor=text\nalign=center\nstyle=liquid\nsource=none\ntext=%weekday%, %day% %month% %year%\ntext=Week %week%  \u00B7  day %doy%\ntext=%daysleft% days left this year\naction=none\n" },
+        { L"screentime.ini", L"# StarDesktop gallery: daily screen time tracker\nname=Screen Time\nfloat=1\nwidth=240\nheight=96\nx=310\ny=230\nsize=14\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=Today: %screentime%\ntext=Top: %topapp%\naction=none\n" },
+        { L"usb.ini", L"# StarDesktop gallery: removable USB drives & microphone status\nname=Devices\nfloat=1\nwidth=240\nheight=96\nx=310\ny=340\nsize=13\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%usb%\ntext=%mic%\naction=none\n" },
     };
     int added = 0;
     for (auto& g : gal) {
@@ -12333,6 +12678,26 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
         if (k == L"doy") out = std::to_wstring(lt.tm_yday + 1);
         else if (k == L"daysleft") out = std::to_wstring((leap ? 365 : 364) - lt.tm_yday);
         else { wchar_t wb[8] = {}; wcsftime(wb, 8, L"%V", &lt); out = wb; }
+        return true;
+    }
+    if (k == L"mic") {
+        bool muted = false;
+        if (!MicGetMuted(muted)) out = L"No microphone";
+        else out = muted ? L"Mic Muted" : L"Mic On";
+        return true;
+    }
+    if (k == L"usb") {
+        auto drives = UsbList();
+        if (drives.empty()) out = L"No USB drives";
+        else if (drives.size() == 1) out = std::wstring(1, drives[0].letter) + L": " + drives[0].label;
+        else out = std::to_wstring(drives.size()) + L" USB drives connected";
+        return true;
+    }
+    if (k == L"screentime" || k == L"topapp") {
+        DWORD total = 0; std::vector<std::pair<std::wstring, DWORD>> ranked;
+        ScreenTimeSummary(total, ranked);
+        if (k == L"screentime") out = ScreenTimeFmt(total);
+        else out = ranked.empty() ? L"None yet" : (ranked[0].first + L" (" + ScreenTimeFmt(ranked[0].second) + L")");
         return true;
     }
     if (k == L"name")   { out = w.name; return true; }
@@ -28585,7 +28950,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 6) { KillTimer(h, 6); SendPasteKeys(); return 0; }
         if (w == 8) { KillTimer(h, 8); RefreshTasks(); InvalidateRect(h, nullptr, FALSE); SecInvalidateAll(); return 0; }
         if (g_restartSoon && !g_restart) { g_restartSoon = false; RequestRestart(); return 0; }       // a third-party DLL faulted: restart in safe mode
-        RefreshTasks(); TrayPurge(); AbPurge(); PollIndicators(false); InvalidateRect(h, nullptr, FALSE);
+        RefreshTasks(); TrayPurge(); AbPurge(); PollIndicators(false); ScreenTimeTick(); InvalidateRect(h, nullptr, FALSE);
         for (auto it = g_winMon.begin(); it != g_winMon.end();) { if (!IsWindow(it->first)) it = g_winMon.erase(it); else ++it; }
         SecInvalidateAll();
         return 0;
@@ -28598,6 +28963,10 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         LogProto(L"unhandled WM_COPYDATA", cds);
         return FALSE; }
     case WM_APP_RESTART: LogNote(L"restart requested (Ctrl+Alt+R / menu / :reload)"); RequestRestart(); return 0;
+    case WM_APP_RESTORE_EXPLORER:
+        LogNote(L"emergency restore Explorer & quit (Ctrl+Alt+Shift+R)");
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        g_restart = false; PostQuitMessage(0); return 0;
     case WM_APP_ICONCACHE: IconCacheFlush(); return 0;
     case WM_APP_NEWTEXT: NewTextDocument(); return 0;
     case WM_APP_TERM: OpenTerminal(); return 0;                                 // 4.36.0: Ctrl+Alt+T
@@ -33965,6 +34334,26 @@ static int RunSelfTest() {
                     CwValue(L"daysleft", dummyW, dl) && !dl.empty() &&
                     CwValue(L"net", dummyW, net) && !net.empty();
         STCheck(cwOk, L"4.62.0 Widget tokens (%battery%, %week%, %doy%, %daysleft%, %net%) expand cleanly", L"");
+
+        // ---- 4.63.0: Lucent-inspired features (password-manager clipboard privacy, USB safe-eject, screen time, mic mute, quick uninstaller)
+        bool pmOk = ClipIsPasswordManager(L"1password.exe") && ClipIsPasswordManager(L"bitwarden.exe") &&
+                    ClipIsPasswordManager(L"keepassxc.exe") && !ClipIsPasswordManager(L"notepad.exe");
+        STCheck(pmOk, L"4.63.0 Clipboard privacy detects password managers and allows normal apps", L"");
+
+        bool stFmtOk = ScreenTimeFmt(45) == L"45s" && ScreenTimeFmt(125) == L"2m" && ScreenTimeFmt(3720) == L"1h 2m";
+        DWORD stTot = 0; std::vector<std::pair<std::wstring, DWORD>> stRank;
+        ScreenTimeSummary(stTot, stRank);
+        STCheck(stFmtOk, L"4.63.0 Screen Time tracker formats durations and summarizes daily usage", L"");
+
+        auto uapps = UninstallEnum(L"");
+        STCheck(!uapps.empty(), L"4.63.0 Quick Uninstaller (:uninstall) enumerates installed Windows apps", std::to_wstring(uapps.size()) + L" app(s)");
+
+        std::wstring micVal, usbVal, stVal, topVal;
+        bool cw63Ok = CwValue(L"mic", dummyW, micVal) && !micVal.empty() &&
+                      CwValue(L"usb", dummyW, usbVal) && !usbVal.empty() &&
+                      CwValue(L"screentime", dummyW, stVal) && !stVal.empty() &&
+                      CwValue(L"topapp", dummyW, topVal) && !topVal.empty();
+        STCheck(cw63Ok, L"4.63.0 Live widget tokens (%mic%, %usb%, %screentime%, %topapp%) expand cleanly", L"");
     }
 
     // ---- hotkeys

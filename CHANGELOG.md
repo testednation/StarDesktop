@@ -1,5 +1,14 @@
 # StarDesktop changelog
 
+## 4.63.0
+- **USB Safe-Eject (`:usb` / `:eject` & `%usb%` widget token).** Lists connected removable USB drives with volume label, filesystem, and free/total capacity, and safely locks, dismounts, and ejects them via `FSCTL_LOCK_VOLUME` / `FSCTL_DISMOUNT_VOLUME` / `IOCTL_STORAGE_EJECT_MEDIA` without forcing drives currently in use.
+- **Password-Manager-Aware Clipboard Privacy.** Upgraded `Win+V` clipboard monitoring to respect Windows' `CanIncludeInClipboardHistory` (`0`) and `Clipboard Viewer Ignore` formats in addition to `ExcludeClipboardContentFromMonitorProcessing`, and automatically ignores copies from known password managers (1Password, Bitwarden, KeePass, KeePassXC, Dashlane, LastPass, RoboForm, NordPass, Proton Pass, Enpass, Keeper).
+- **Daily Screen Time & App Focus Tracker (`:screentime` / `:usage` & `%screentime%` / `%topapp%`).** Tracks active foreground time per application (pausing automatically after 2 minutes of inactivity), persists daily totals to `%LOCALAPPDATA%\StarDesktop\screentime.txt`, ranks today's top apps in the launcher with a one-click reset row, and adds `screentime.ini` and `usb.ini` to `:gallery`.
+- **Microphone Mute Toggle & Status (`:mic` / `:microphone` & `%mic%`).** Reads and toggles the default Core Audio capture endpoint mute state from the launcher with toast feedback and live widget status.
+- **Quick App Uninstaller (`:uninstall [filter]` / `:remove`).** Searches installed Windows applications across `HKLM` / `WOW6432Node` / `HKCU` Uninstall registry keys and launches the selected app's uninstaller on Enter.
+- **Emergency Restore Explorer & Quit (`Ctrl+Alt+Shift+R`).** Universal safety hotkey that launches `explorer.exe` and exits StarDesktop cleanly from anywhere.
+- Verified by the self-test — 48 visual render passes, 0 failures, plus checks for clipboard password-manager detection, screen time formatting/summary, installed app enumeration, and live `%mic%`/`%usb%`/`%screentime%`/`%topapp%` widget tokens.
+
 ## 4.62.0
 - **Search: `size:` & `dm:` filters, fuzzy matching, and `:frequent`.**
   - Filter native NTFS MFT search results by file size (`size:>100mb`, `size:<1gb`, `size:5mb`) and modified date (`dm:today`, `dm:yesterday`, `dm:thisweek`, `dm:thismonth`, `dm:thisyear`, `dm:YYYY-MM-DD`, `dm:>YYYY-MM-DD`, `dm:<YYYY-MM-DD`).

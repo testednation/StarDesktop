@@ -27,13 +27,13 @@ Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To 
 
 ## 2. Installing
 
-### StarDesktop 4.62.0 release files
+### StarDesktop 4.63.0 release files
 
 | Filename | How to use it |
 | --- | --- |
-| `StarDesktop-Setup-4.62.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
-| `StarDesktop-Portable-4.62.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Completely self-contained — no external DLLs needed. |
-| `StarDesktop-WinPE-4.62.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
+| `StarDesktop-Setup-4.63.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
+| `StarDesktop-Portable-4.63.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Completely self-contained — no external DLLs needed. |
+| `StarDesktop-WinPE-4.63.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
 
 Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
 
@@ -184,6 +184,7 @@ A shell is a good candidate for signing: the installer writes to `HKLM` and the 
 | `? text`                                              | web search                                                                              |
 | `:lock`, `:vol 40`, `:dark`, `:qs`, `:mft`, `:reindex` | commands; `:` alone lists them                                                          |
 | `:diag`, `:frequent`, `:gallery`, `:backup`, `:restore` | live diagnostics & hotkey conflict check, top opened files, widget gallery pack, one-click settings backup/restore |
+| `:usb`, `:screentime`, `:mic`, `:uninstall [name]`    | safely eject removable USB drives, view today's app screen time, toggle mic mute, search & uninstall installed apps |
 | `clip`, `note text`, `kill name`, `w text`            | clipboard history (text, files and pictures), notes, end a process, switch to a window  |
 | `:hotkey`, `:lang`, `:tutorial`                       | rebind shortcuts (Keys tab), switch language, or open the interactive walkthrough       |
 | `:widget`, `:widgets`, `:notch`, `:remote`            | open Add Widget picker, toggle widget panel, flip Top Island / Bottom Notch, open Wi-Fi deck |
@@ -231,6 +232,7 @@ In the result list: Enter opens, Ctrl+Enter runs as administrator, Shift+Enter o
 | Win+Shift+R                           | window rules: always on top, opacity, the desktop a program opens on |
 | Win+Shift+V                           | clipboard snippets: save a text, paste it where you last typed       |
 | Ctrl+Alt+R                            | restart the shell                                                    |
+| Ctrl+Alt+Shift+R                      | emergency restore Windows Explorer and quit StarDesktop              |
 | Space (desktop icon selected)         | Quick Look                                                           |
 | Ctrl+P (in the Win+V panel)           | pin / unpin the selected clipboard entry                             |
 | Ctrl+S (in the Win+V panel)           | save the selected clipboard entry as a snippet                       |
