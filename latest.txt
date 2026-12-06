@@ -1,2 +1,2 @@
 4.63.0
-https://gitflic.ru/project/starware/stardesktop/release
+https://gitlab.com/ibay770/stardesktop/-/releases

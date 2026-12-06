@@ -1,299 +1,137 @@
-<p align="center"><img src="assets/StarDesktop-512.png" width="160" alt="StarDesktop icon"></p>
+<p align="center">
+  <img src="assets/StarDesktop-512.png" width="144" alt="StarDesktop icon">
+</p>
 
-# StarDesktop
+<h1 align="center">StarDesktop</h1>
 
-StarDesktop is a replacement Windows shell written in C++ with plain Win32 and GDI+. It gives you a desktop with real shell icons, a taskbar, a start menu, a Spotlight / KRunner style launcher, window snapping, virtual desktops and a lot of small conveniences, in a clean, modern dark and accent-aware style. It can run as the shell instead of Explorer or be tried out first as a normal program.
+<p align="center">
+  <strong>A fast, zero-dependency replacement Windows shell written in pure C++ (Win32 + GDI+).</strong><br>
+  Real shell desktop icons, customizable taskbars, 7 Start menu styles, native NTFS MFT instant search, Launchpad, Mission Control, Dynamic Island, floating glass widgets, and built-in system utilities — all in a single executable.
+</p>
 
-It is a single executable with no runtime to install. Settings live in `HKEY_CURRENT_USER\Software\StarDesktop`, logs and caches in `%LOCALAPPDATA%\StarDesktop`.
+<p align="center">
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0"><img src="https://img.shields.io/badge/release-v4.63.0-blue?style=flat-square" alt="Release v4.63.0"></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
+  <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
+  <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License"></a>
+</p>
 
-> Status: StarDesktop is built and tested by one person on one machine. Every release note in `CHANGELOG.md` says which parts have not been checked on real hardware. Try it as a normal program first, and read "Using it as your default shell" before you register it.
+---
 
-## Contents
+## Download (`v4.63.0`)
 
-1. Requirements
-2. Installing
-3. Building from source
-4. What is in it
-5. Keyboard shortcuts
-6. File search (native NTFS MFT)
-7. Using it as your default shell
-8. Settings, logs and troubleshooting
-9. Files in this folder
-10. License
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0):
 
-## 1. Requirements
+| Package | Description | SHA-256 |
+| --- | --- | --- |
+| [`StarDesktop-Setup-4.63.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `6d145a3539a14e4bbc1b02872ecacd94cf8ef568fd08eace8bbf41900fb5aced` |
+| [`StarDesktop-Portable-4.63.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `3de36ee6e51bc908e2dd305171160bf31c37620d51147366ec7efd2d1963956f` |
 
-Windows 10 or Windows 11, 64-bit (a 32-bit build exists for 32-bit Windows). To build it yourself you need the Visual Studio Build Tools (MSVC) and the Windows 10/11 SDK. Instant file search is built directly into StarDesktop using native NTFS MFT enumeration — no external search service or third-party DLL is required.
+> **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
-## 2. Installing
+---
 
-### StarDesktop 4.63.0 release files
+## Highlights
 
-| Filename | How to use it |
+- **Single Executable, Zero Runtime:** Pure Win32 + GDI+ with no .NET, Electron, WebView2, or third-party DLLs. Settings live in `HKCU\Software\StarDesktop`; logs and caches in `%LOCALAPPDATA%\StarDesktop`.
+- **Native Direct NTFS MFT File Search (`4.61+`):** Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`) and tracks live file changes incrementally via the USN Journal (`FSCTL_READ_USN_JOURNAL`) — no voidtools Everything service or external DLL required. Automatic Fast Scan fallback on non-NTFS drives or standard user sessions.
+- **Powerful Search & Launcher (`Alt+Space` / `Win+S` / `Win+Q`):**
+  - Operators: `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:docs`, `!exclude`, `size:>100mb`, `size:<1gb`, `dm:today|yesterday|thisweek|thismonth|thisyear|YYYY-MM-DD`, wildcards (`*`, `?`), and typo-tolerant fuzzy matching (`chrmoe` → `chrome.exe`, `ntpd` → `notepad.exe`).
+  - Built-in calculator with history, unit/currency converter, color preview, Command Prompt (`>`) & PowerShell (`>>`) runner, clipboard history, notes, process killer, window switcher, and colon commands (`:frequent`, `:diag`, `:usb`, `:screentime`, `:mic`, `:uninstall`, `:gallery`, `:backup`, `:restore`).
+- **7 Start Menu Layouts (`Win+Shift+U`):** Classic, Metro Live Tiles, Windows 7 (OpenShell style), Windows XP, Windows Vista, Windows 11 centered card, and Windows 10 Live Tiles — switchable in place without reopening.
+- **Customizable Multi-Monitor Taskbars & ExtraDock:** Dock to any screen edge, real Acrylic blur-behind (`SetWindowCompositionAttribute`), grouped window buttons with grid hover previews, custom nested taskbar menus & live folder menus, jump lists, per-monitor themes/accents, notification center (`Win+N`), quick settings (`Win+A`), and resizable flyouts.
+- **Desktop, Fences, Launchpad & Mission Control:** Real shell desktop icons with Quick Look (`Space`), 4-page Desktop Fences with per-page wallpapers, Launchpad app grid (`Win+Shift+B`), Mission Control (`Win+Shift+W`), custom Snap Zones (`Win+Z`), and per-app/per-window rules (`Win+Shift+R`).
+- **Dynamic Island / Taskbar Notch & Glass Desktop Widgets (`Win+W`):** Visual 2×4 Add Widget picker with Dark Glass, Liquid Glass, and Candy Glass surfaces, `:gallery` widget pack (`network.ini`, `battery.ini`, `calendar.ini`, `screentime.ini`, `usb.ini`), live tokens (`%net%`, `%battery%`, `%mic%`, `%usb%`, `%screentime%`, `%topapp%`, `%media%`, `%weather%`, `%focus%`, `%week%`, `%doy%`, `%daysleft%`), and custom `.ini` widget skins.
+- **Privacy & System Utilities (`4.63.0`):**
+  - **Password-manager-aware clipboard history (`Win+V`):** Respects `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, and `Clipboard Viewer Ignore`, and ignores copies from 1Password, Bitwarden, KeePass/KeePassXC, Dashlane, LastPass, NordPass, Proton Pass, RoboForm, Enpass, and Keeper.
+  - **USB Safe-Eject (`:usb` / `:eject`):** Safely locks, dismounts, and ejects removable drives without forcing busy volumes.
+  - **Daily Screen Time Tracker (`:screentime`):** Tracks active foreground time per app (auto-pauses when idle ≥ 2 min) with daily persistence.
+  - **Microphone Mute Toggle (`:mic`)** & **Quick App Uninstaller (`:uninstall [name]`)**.
+  - **Live Diagnostics (`:diag`) & Hotkey Conflict Detector:** Inspects keyboard-hook health, last 8 caught shortcuts, `RegisterHotKey` conflicts, MFT index mode, and `crash.log` tail with one-click copy.
+
+---
+
+## Launcher Syntax
+
+| You type | What you get |
 | --- | --- |
-| `StarDesktop-Setup-4.63.0.exe` | Run the Inno Setup installer. It selects the matching build for 32-bit or 64-bit Windows and includes this README. |
-| `StarDesktop-Portable-4.63.0.zip` | Extract the ZIP. Run `StarDesktop.exe` on 64-bit Windows or `StarDesktop32.exe` on 32-bit Windows. Completely self-contained — no external DLLs needed. |
-| `StarDesktop-WinPE-4.63.0.zip` | Self-contained WinPE edition. Extract and run `install.cmd X:\` against a mounted PE image. Works in stock WinPE with no extra DLLs. See section 3. |
+| `<name>` | Apps, files, and folders via native NTFS MFT (`ext:pdf;docx`, `folder:`, `file:`, `path:docs`, `!tmp`, `size:>100mb`, `dm:today`, `report*2026*.pdf`) with fuzzy fallback |
+| `> dir` / `>> Get-Process` | Run in Command Prompt or PowerShell, or preview hidden output |
+| `= 2+2*3`, `20% of 150`, `sqrt(2)` | Calculator with history (`=` lists history, `ans` is last result) |
+| `5 km to mi`, `100 usd to eur` | Unit and currency conversion |
+| `#ff8800`, `rgb(255,136,0)` | Color preview in hex, RGB, and HSL |
+| `? <query>` | Web search |
+| `clip`, `note <text>`, `kill <name>`, `w <title>` | Clipboard history, sticky notes, end process, switch window |
+| `:diag`, `:mft`, `:reindex`, `:frequent` | Live diagnostics & hotkey conflict report, MFT index stats, reindex, top opened files |
+| `:usb`, `:screentime`, `:mic`, `:uninstall [name]` | Safe-eject USB drives, daily app screen time, toggle mic mute, search & uninstall apps |
+| `:gallery`, `:widget`, `:widgets`, `:notch`, `:remote` | Install gallery widgets, open widget picker, toggle panel/notch, open Wi-Fi Remote Deck (`:8973`) |
+| `:backup`, `:restore`, `:export`, `:import` | Full `HKCU\Software\StarDesktop` backup/restore or portable layout export/import |
+| `:hotkey`, `:lang`, `:tutorial`, `:shellsettings` | Rebind shortcuts, switch language (EN/ZH), open 5-tab interactive walkthrough, open Settings |
 
-Quick Settings shows the active Windows media session with Previous, Play/Pause, and Next controls. Its volume and mute follow the Windows default playback device. Brightness syncs with Windows on supported displays.
+In the result list: **Enter** opens, **Ctrl+Enter** runs as administrator, **Shift+Enter** opens containing folder, **Alt+Enter** shows properties, **F3** toggles preview pane, **Ctrl+Space** opens Quick Look, **Ctrl+D** pins to desktop, **Ctrl+P** pins to taskbar.
 
-Select **Use StarDesktop as the default Windows shell for this user at next sign-in** during setup if you want Windows to start StarDesktop in place of Explorer (or enable **Launch on Windows startup** in **Settings → Desktop** or the interactive tutorial to start StarDesktop alongside Explorer). On first launch, the 5-tab interactive tutorial lets you jump directly to Settings, pick a file manager, switch between all 7 Start menu layouts, configure taskbar/desktop & startup options, pick OpenPixel Liquid/Candy Glass surfaces, and toggle ExtraDock or the Wi-Fi Remote Companion. Press **F2** (or **F1**) on the StarDesktop desktop at any time to reopen the tutorial.
+---
 
-Open **Settings** from the taskbar menu, the Start menu gear icon, `:shellsettings` in the launcher, or the tutorial's **Open Settings** action. Drag a window border to resize Settings or use its maximize button. **Shift+F2** renames the selected desktop icon. **Ctrl+Left / Ctrl+Right** adjusts master volume by default (toggleable in **Settings → Desktop**), and **Focus search on launch** puts the cursor directly in search at startup.
+## Key Shortcuts
 
-In **Settings → General**, select **Choose custom file manager** and pick its Windows executable. StarDesktop uses it for **Win+E** and folders you open from the StarDesktop desktop. Use the **File manager** setting to switch back to Windows Explorer.
+| Keys | Action |
+| --- | --- |
+| `Win` | Toggle Start menu (tap again to close) |
+| `Alt+Space`, `Win+S`, `Win+Q` | Spotlight-style launcher |
+| `Win+E` / `Win+Shift+E` | Custom file manager (or Explorer) / Windows Explorer |
+| `Win+V` / `Win+Shift+V` | Clipboard history / Reusable snippet library |
+| `Win+N` / `Win+A` | Notification center / Quick settings |
+| `Win+W`, `Ctrl+Alt+W` | Visual Add Desktop Widget picker |
+| `Win+Shift+P` / `Win+Shift+N` | Toggle docked widget panel / Dynamic Island & Notch |
+| `Win+Shift+B` / `Win+Shift+W` | Launchpad / Mission Control |
+| `Win+Shift+U` | Cycle all 7 Start menu layouts |
+| `Win+Z`, `Win+Arrows`, `Win+Alt+1..9` | Snap layouts and custom Snap Zones |
+| `Win+Ctrl+Left/Right/1..9` | Switch virtual desktop (`+Shift` moves active window) |
+| `Win+Shift+I`, `Ctrl+Alt+S` | Open StarDesktop Settings |
+| `Win+?` / `F2` | Shortcut Guide overlay / 5-tab interactive tutorial |
+| `Esc` twice (≤ 350 ms) | Force-close active hung window or dialog |
+| `Ctrl+Alt+R` | Restart StarDesktop |
+| `Ctrl+Alt+Shift+R` | **Emergency restore Windows Explorer & quit StarDesktop** |
 
-There are three ways, from simplest to most involved.
+Every `Win+<key>` shortcut (except fixed system chords) is rebindable in **Settings → Keys** (`:hotkey`) with live `RegisterHotKey` conflict warnings.
 
-1. Run it where it is. Build it (section 3) or take a built `StarDesktop.exe` and start it anywhere. Nothing is written outside your user profile, and no external DLLs are required.
-2. Use the installer. `installer\StarDesktop.iss` is an Inno Setup 6 script. Build StarDesktop, install Inno Setup, and run `build-installer.bat`. The resulting `dist\StarDesktop-Setup-<version>.exe` installs the app, adds Start menu and optional desktop shortcuts, and registers an uninstaller. If StarDesktop became the shell during setup, uninstalling restores the previous shell or the Windows default.
-3. Without extra tools. `installer\install.bat` copies the built files to Program Files with a Start menu shortcut and an uninstall entry. `installer\PAQUET-BUILDER.md` lists everything a Paquet Builder project needs.
+---
 
-## 3. Building from source
+## Building from Source
 
-The sources are `main.cpp`, `version.h`, `version.rc`, `app.manifest` and `assets\StarDesktop.ico`. Open a normal Command Prompt in this folder and run:
+Requirements: Windows 10/11, Visual Studio Build Tools (MSVC), and the Windows 10/11 SDK. Optional: Inno Setup 6/7 for the installer.
 
+```cmd
+build-all.bat        # Full release: x64 + x86 + Inno Setup installer + portable ZIP + self-test
+build.bat            # 64-bit build -> StarDesktop.exe
+build32.bat          # 32-bit build -> StarDesktop32.exe
+build-pe.bat         # WinPE edition -> StarDesktopPE.exe + StarDesktopPE32.exe
+build-installer.bat  # Inno Setup installer -> dist\StarDesktop-Setup-<ver>.exe
+build-portable.bat   # Portable ZIP -> dist\StarDesktop-Portable-<ver>.zip
 ```
-build-all.bat        everything a release needs: 64-bit + 32-bit + installer + portable ZIP + self-test
-build.bat            64-bit build, produces StarDesktop.exe
-build32.bat          32-bit build, produces StarDesktop32.exe
-build-pe.bat         WinPE edition, produces StarDesktopPE.exe + StarDesktopPE32.exe (no hard wlanapi/comctl32 imports)
-build-installer.bat  the Inno Setup installer, into dist\
-```
 
-`build.bat` finds the newest MSVC toolset under `C:\BuildTools` and the newest Windows SDK under `C:\Program Files (x86)\Windows Kits\10` by itself. Set `BT`, `SDK`, `MSVC` or `SDKV` before running it if yours are elsewhere. It also writes a copy named `StarDesktop-v<version>.exe` and a `.map` file. For the 32-bit build you need the "MSVC x64/x86 build tools" component, the SDK's x86 libraries and `Everything32.dll`.
+### Verification (`--self-test`)
 
-`build-all.bat` runs the three steps in order and stops at the first failure; the summary at the end names the steps that passed and the one that broke. Each step script returns a real exit code, so it also works from another script.
-
-Both builds are completely self-contained single executables with built-in native NTFS MFT file search — no third-party DLLs or background search apps are required.
-
-### Checking a build
-
-```
+```cmd
 StarDesktop.exe --self-test
 ```
 
-writes a report (and prints it when started from a console), writes `selftest.log` next to the exe and returns 0 or 1. It checks that the settings key can be written and read back, that the Winlogon key is readable, that the native NTFS MFT search engine initializes and passes query/path/operator tests, how many programs the Start-menu scan finds, and whether the watchdog can really launch a child process and hear back from it. It never creates a window or touches the session. `build-all.bat` runs it as its last step.
+Runs headless unit, layout, Win32 functional, watchdog, and 48 visual GDI+ render passes without modifying your active desktop session, writing `selftest.log` and returning exit code `0` on pass.
 
-### Signing a build
+---
 
-Set `SD_PFX` to a `.pfx` file (plus `SD_PFX_PASSWORD`), or `SD_THUMBPRINT` to the SHA-1 thumbprint of a certificate in your store (plus `SD_MACHINE_STORE=1` for the machine store), and the builds pick it up: `build.bat` signs the program, `build-installer.bat` signs the setup and the uninstaller through Inno's `SignTool`. Signatures are SHA-256 and timestamped (`SD_TIMESTAMP`, DigiCert by default) and are verified after signing. `sign.bat <file> ...` on its own signs any file. With nothing configured it prints how to set it up and does nothing else, so the build never fails over a missing certificate.
+## Using as Your Default Windows Shell
 
-A shell is a good candidate for signing: the installer writes to `HKLM` and the program registers itself in Winlogon, which is the behaviour SmartScreen and antivirus heuristics look for.
+Right-click the taskbar → **Default shell and alternate shell** → **Make StarDesktop the default shell (this user)** (or select the option during Inno Setup).
 
+**Built-in safety nets:**
+- Press **`Ctrl+Alt+Shift+R`** at any time to immediately start `explorer.exe` and exit StarDesktop.
+- Hold **Shift** while signing in to boot into Explorer instead.
+- Five crashes within a minute automatically launch Explorer; `--bare` disables third-party shell extensions and `--nowatchdog` disables the restart supervisor.
 
-## 4. What is in it
+---
 
-**Desktop.** Wallpaper - a picture in fill / fit / stretch / center / tile, a folder slideshow, or follow the Windows wallpaper - plus a **solid colour** (six presets or any colour), a two-colour **gradient** (six looks, three directions), and **photos pulled from r/EarthPorn or any RSS feed** (next photo or timed rotation) with the real shell desktop icons: genuine context menus, drag and drop with the shell's own copy dialogs, multi-select, rename, delete, stacks that group icons by kind or date, and Quick Look previews on Space. The icons can also be gathered into **fences** - boxes you draw, drag and roll up, on **four pages** you turn with Ctrl+Wheel - and resting the pointer on a folder for half a second **peeks inside** it; each of the four pages can wear **its own wallpaper** (see *4.34.0* below). A docked **widgets panel** (off by default) reserves a strip of the desktop so icons never sit under it. It is a stack of **applets** you switch on and off from its own menu (right-click the panel or the desktop > **Widgets > Applets**): **clock and date**, **CPU and memory**, **drive space**, **uptime**, **key state** (Caps/Num/Scroll), a **countdown timer**, a **colour picker**, the machine's **network address**, the current **display mode**, a **batch launcher**, **sticky notes**, a **media transport** (Prev / Play / Next / Stop for whatever player is listening, with a **now-playing** line read out of the player's own window title), a **Focus Assist / Pomodoro timer** (25/5 min cycles with Do Not Disturb) and a **weather** card (which draws an **hourly strip** and can be pointed at a place of your own). Each keeps its own on/off flag in `HKCU\Software\StarDesktop` (`WidgetOnClock`, `WidgetOnSystem`, ...), the panel resizes to fit what is on, and every applet does something when clicked - toggle the clock's 12/24-hour format, copy the sampled colour, refresh the address, open the display settings, run the batch file. **Your own cards** sit at the bottom of the panel: small `.ini` skins you write yourself (see *Widgets you write yourself* below).
+## License
 
-**Taskbar.** Window buttons with live thumbnails, pinning of programs, files and folders, a notification area that other programs can use, volume, network and battery indicators, a calendar flyout and a quick settings flyout (Wi-Fi - including every network in range, with joining and a password prompt - volume, brightness, media keys, night light, per-app volume mixer, power). The start button's icon is yours to choose - right-click the taskbar > **Start button icon** for the Windows logo (default), or a picture of your own (PNG/JPEG/BMP/GIF/ICO/TIFF), stored in `HKCU\Software\StarDesktop` (`StartIcon`, `StartIconPath`) and applied at once. It can dock to any screen edge (top, bottom, left, right), show extra bars on several edges at once plus floating bars, auto-hide, change height, and take any colour and opacity. When Aero Glass is on and the taskbar is transparent, a real **Acrylic blur-behind** effect (via `SetWindowCompositionAttribute`) shows the desktop through the bar with a frosted-glass look - no fake gradient, the actual Windows compositor blur. Drag empty space to move / dock / undock a bar, drag pins to reorder within and across bars, and drop files onto any bar to pin or open-with. Every extra monitor gets the wallpaper and its own taskbar (with its own clock and tray icons), and can host its own docks and floating widgets. Applications that report progress through `ITaskbarList3` / `ITaskbarList4` show live progress bars and overlay icons on their taskbar buttons, and windows calling for attention pulse with an amber glow animation and a notification badge. A **tray overflow chevron** collects hidden tray icons into a popup drawer.
-
-**Taskbar menus.** A taskbar button can be a list instead of a single program (right-click a pin > **"Show as a menu"**). Build the menu yourself - **"Edit this menu"** adds a file, program or shortcut, a folder, a sub-menu (menus nest, any depth) or a gap, and can rename, trim or empty it - or let a **folder menu** list a folder live: right-click the taskbar > **Menus > "Add a folder menu..."**, and its sub-folders become sub-menus, so a whole drive is browsable from the bar. Menus and their items wear real icons and the button shows a chevron. Drag files onto a menu button to add them to it; drag them onto a folder-menu button and the shell copies them into the folder. **"Add a gap to the right"** inserts a narrow **spacer** to group buttons. Menus live in `HKCU\Software\StarDesktop` (`Menus`, `Menu<id>`, `MenuName<id>`), and a pin's kind is written into its launch string (`menu:<id>`, `folder:<path>`, `spacer`), so pin lists from older versions keep working.
-
-**Jump lists.** Right-click a taskbar button for its jump list: the documents of that program you opened most often and most recently, plus Open, Run as administrator and Select file. Windows keeps another program's list in a private format with no way to read it, so StarDesktop keeps its own per program under `HKCU\Software\StarDesktop\RecentByApp` - a document opened from the desktop, the launcher or a pin is remembered with its open count and time, and "Clear" empties the list.
-
-**Grouped buttons and the overflow chevron.** The windows of one program share a **single taskbar button** that carries their count: click it to walk through the group (the window in front is followed by the next, wrapping around; clicking the one in front minimises it), and right-click it for **Grouped windows** (activate any of them) and **Close a grouped window**. When the bar runs out of room the buttons shrink to their minimum width and what still does not fit moves behind a **chevron** at the end of the row - click it for the list. Taskbar menu > **"Combine windows of one program into one button"** turns grouping off and gives every window its own button again.
-
-**Notifications.** A balloon from any program is also kept in a notification center: **Win+N**, a right-click on the clock, "Notifications" in the taskbar menu, or `notifications` in the launcher. Click a row to send the program the same message it gets when you click its balloon, the x dismisses one, "Dismiss all" clears the list. The footer has "Do not disturb" (setting `Dnd`): while it is on, or while a fullscreen program runs, a notification is recorded without a balloon. The list survives a restart.
-
-**Clipboard.** Win+V opens the clipboard history, which keeps copied **text**, **files** and **pictures** and survives a restart. Pictures are stored as PNG under `%LOCALAPPDATA%\StarDesktop\clips` and pasted back as a real bitmap, file lists are pasted back as files. Type to filter the list, **Ctrl+P** pins an entry (pinned entries are labelled "Pinned", sit at the top and are never pushed out), **Ctrl+S** saves the selected entry as a **reusable snippet** (Win+Shift+V), and Enter pastes it into the window you came from.
-
-**Shortcuts you can change.** Every Win+<key> shortcut is rebindable: open the settings window (**Keys** tab) or type `:hotkey`, click a row, then press the combination you want. Right-click a row to switch that shortcut off, and "Reset all shortcuts" restores every default. Win+1..9, Win+Ctrl+Left/Right/1..9, the Win tap, Alt+Space, Alt+Tab, Win+Tab and Ctrl+Alt+R stay fixed.
-
-**Two languages.** The settings window, the notification center, the jump list and the shortcut names are translated into English and Chinese (simplified); switch in **General > Language** or with `:lang`. Anything not translated yet falls back to English, and the string table is one line per string, so adding a language is mechanical.
-
-**Sticky notes.** The widget panel's **Notes** applet opens floating notes on the desktop: a coloured title bar (new / colour / close), a multi-line editor, and a corner grip to resize. Drag the title bar to move one, cycle six colours, and open as many as you like - position, size, colour and text are saved as you go and restored on the next start. The card lists them (click a row to bring one forward). **Win+Shift+G** makes a new note from anywhere.
-
-**Window effects.** **Win+Ctrl+T** keeps the foreground window always on top, **Win+Ctrl+PgUp / PgDn** fade it in 20-point steps, and **Win + wheel over a window** does the same. They work on any program through its own style bits, and StarDesktop removes the layer bit again when it exits. Also on the desktop right-click menu under **Active window**.
-
-**Launchpad.** **Win+Shift+B** covers the screen with **every app at once**, the way a Mac opens one - or click the 3x3 grid icon in the start-menu footer, right-click the desktop or the taskbar, or type `:launchpad`. The grid is derived from the screen (8 columns by 5 rows on a 1920x1080 panel, 5 by 2 on a small one) and opens on the monitor the pointer is on. **Type to filter** - keystrokes go straight into the field at the top, the grid re-filters as you type and the first match is selected, so **Enter** opens it without touching the mouse. Arrows move the selection, Tab / PgUp / PgDn and the mouse wheel turn the page, **Esc** or a click on the backdrop closes it, page dots appear when there is more than one page, and a small accent dot under an app means it is already running. The backdrop is **your desktop, blurred** (captured once when it opens, scaled down and back up), so the launchpad reads as a layer over the desktop rather than as another panel. **Drag a tile onto another** and the two become a **folder** (click it to open its page, right-click it to rename or ungroup); drag it to the left or right third of another tile and it is **inserted** there. The arrangement is remembered in the registry as you go (`LpLayout`), and an app the layout does not mention is appended alphabetically, so nothing new ever goes missing. **A folder can wear the icon of its first app** instead of the 2x2 mini grid: right-click the folder > **"Use the first app's icon"** and it becomes a single tile that launches that app (right-click again to go back to a folder). **Drop a tile on the taskbar or a dock** and it becomes a dock item there (hold and drag to the strip, a caption tells you to release to put it on the dock). **Drag a tile onto a page dot** and it moves to that page - the dot lights up as you hover. And the whole setup - launchpad arrangement, your custom zones and every dock - can be saved to one file and brought back: see *Export and import your layout* below.
-
-**Resizable flyouts - every one of them.** The quick settings panel (Win+A), the notification centre (Win+N), the appearance panel (Win+Shift+T), the **calendar flyout** (click the clock) and **Quick Look** (Space on a file) all have a corner grip: drag it and the panel reflows rather than stretching (quick settings goes 4 / 3 / 2 columns with the width, its power row stays on the bottom edge; the appearance panel's tabs, pills and swatches resize with it; the calendar's seven columns and six rows grow and its day numbers and today-circle grow with them; Quick Look shows a bigger picture, more icons per row and more lines of text). Each remembers its own size in the registry and is clamped to a usable range, so nothing can be dragged down to nothing and nothing overlaps at any size. A **floating widget skin** resizes from its own bottom-right corner, and dragging anywhere else still moves it.
-
-**4.29.0.** The launchpad now opens with a **Recents row** above the grid - your most-used apps, the same list that feeds the start menu's Recent strip - so the things you open daily are one click from the top; it hides itself while you search or inside a folder, and the grid simply moves down to make room. You can also **drag a file from Explorer onto a folder tile** (or an open folder) to keep it as a **shortcut tile** inside that folder, opened with the shell and wearing the file's own icon. Mission Control gained **desktop renaming** - double-click a dot, or press **F2**, to name a desktop, and while you type **1–6** gives it an accent colour (**0** clears it) - and a row of **monitor chips** so you can drag a card onto another screen. **Win+Z** with no window now shows a **full-screen zone preview**, the zone editor takes the keyboard (arrows nudge, Shift+arrows resize, Tab cycles the zones, Delete removes), and its Templates button saves your own named layouts. Importing a layout now opens a **preview** with **Replace** or **Merge**, and the exported file carries the UI mode, the accent and the whole hotkey map - a complete snapshot of how your shell behaves, not just where your icons sit.
-
-**4.30.0.** Each **virtual desktop can carry its own wallpaper** (right-click a desktop tile in Mission Control > *Set wallpaper for this desktop...*), falling back to the global picture when it has none. The launchpad has a **visual edit mode** - **Ctrl+E** (or right-click empty space / a tile > *Edit layout...*) - that lets you **drag a tile onto a folder** to add the app and **reorder the tiles inside an open folder**, with an accent bar and an editing banner to show you are in it. Saved **zone profiles** are now **named** when you save them, with rename and delete submenus in the Templates menu. There is a **full registry backup / restore** - desktop menu > *Back up all settings...* / *Restore all settings...* - that snapshots **every** value under `HKCU\Software\StarDesktop` to one file and restores it (then restarts the shell), a stronger tool than the layout export. Auto-hide docks now **slide in** from their edge, the launchpad **Recents row is walkable from the keyboard**, Mission Control gives **minimised windows a live thumbnail** where Windows provides pixels, Personalize gained **Auto (time of day)** for a scheduled light/dark theme, and every string the shell shows can be overridden from `%APPDATA%\StarDesktop\lang.ini` (`English = your text`) without touching the code. **Win+Ctrl+Shift+Left / Right** now **wraps around** the ends when it sends a window to the next desktop.
-
-**4.31.0.** The launchpad search now **looks inside folders** - an app that lives in a folder is matched too, and a hit says **which folder it came from**, so you never have to open a folder to launch from it. Mission Control's search matches your **recent documents** as well as titles and executables, so the spreadsheet you had open yesterday is findable. Every **secondary display can wear its own accent colour** (right-click its taskbar > *Accent for this display*), resolving display -> desktop -> global. The **string editor** (Settings > General > *Translate the shell...*, or the taskbar menu) lists every string the shell shows and writes `lang.ini` for you as you type, and the start menu's **Recent strip** is configurable - off, 3, 6, 9, 12 or 18 entries - with **pin** and **remove** on a right-click. A desktop's whole look (accent, wallpaper, zones) can be **saved as a named profile** and restored on any desktop. **Window rules** (**Win+Shift+R**) say per program: **always on top**, **how transparent**, and **which virtual desktop it opens on**. Taskbar buttons **group the windows of one program** into one button you click through, and when the bar runs out of room the extra buttons move behind a **chevron**. **Win+Shift+V** opens a **clipboard snippet library** of texts you save and paste where you last typed. And the **Alt+Tab switcher** takes its tile size, glass and footer from the UI mode, so it matches the rest of the shell.
-
-**4.32.0.** A window rule can now name **one window instead of the whole program** - right-click a taskbar button > *Window rule for this window only...* and the rule keeps the window's title, so the program must match *and* the title must match, and such a rule **beats the program's own** (`WinRules` lines grew to `exe|top|desk|opacity|notop|mon|title`; old four-field lines still load). Two new rule actions arrived with it: **open on this screen** (a rule can move a window to **the monitor the pointer is on** when it appears) and **never covered** (a rule with `notop` keeps its window above even other programs' always-on-top windows, re-asserted whenever a topmost window takes the foreground). Every **secondary screen's taskbar** can now wear **its own colour scheme, opacity and height** - right-click that screen's taskbar > *This display's taskbar* and pick, or *Follow the shell* for each of the three (`MonBar<i>`, one packed byte-triple per display). Hovering a **grouped taskbar button** no longer shows one window: it shows a **small grid of every window in the group** (up to four), each cell with **its own title strip and its own close box** - click a cell to switch to that window, click its close box to close just that one. The **snippet library** (Win+Shift+V) groups snippets **under their folder's title** and grew a **filter box** that narrows the list by name, text or folder; the New / Edit prompt has a **folder field**, and storage is `name<TAB>folder<TAB>text` per line (old folder-less snippets load unchanged). Select a **clipboard-history row** in the launcher and press **Ctrl+S** and the text becomes a **reusable snippet** on the spot. And your **window rules travel with the layout**: the export/import file carries them as `RULE` lines (escaped like every other line), and **merging** a layout adds its rules without duplicating the ones you already have.
-
-**4.33.0.** The desktop can group its icons into **fences** - boxes you draw: right-click the desktop > **Group icons into stacks** > **Fences (boxes you draw)**, then **New fence**, and a titled, translucent box appears (its name selected for renaming). **Drag the title bar** to move a fence, **drag its bottom-right corner** to resize it, **click the bar** to roll the whole fence up into it and again to open it; right-click a fence for **Rename**, **Roll up**, **Move fence to page** and **Delete** (its icons simply become free icons again). An icon **belongs to a fence by name**, like icon positions: dropping it inside a fence makes it a member wherever the fence later moves, and a refresh or restart keeps every icon in its fence. In Fences mode the desktop has **four pages**: **Ctrl+Wheel** on the desktop turns them (the menu has them too, with each page's fence count), and a fence or a free icon can be moved to another page from its right-click menu - the view follows it there (`DeskPage`, `IconPage`). Rest the pointer on a **desktop folder** for half a second and a small popup **peeks inside** it: an icon grid of the first nine entries and the total count, a click on a cell opening that item and a click on the title opening the folder. The widget panel gained two applets: a **media transport** card (Prev / Play / Next / Stop, reaching whatever media player is listening the way a keyboard's media keys do) and a **weather** card (temperature, sky and place from wttr.in, no key, located by your IP, refreshed on a background thread every 30 minutes; click the card for the full forecast, and while offline it says so and retries every five minutes).
-
-**4.34.0.** The shell finally **moves**: popups fade in, a fence **rolls up into its title bar along an eased curve** and turning a desktop page **crossfades** through the old one - all behind one switch, Personalize (or the desktop menu) > *Animations (menus, fences, page turns)*. Rest the pointer on the taskbar's **overflow chevron** and a strip appears above the bar listing **the buttons that no longer fit**, each with its icon and title, one click from the window. The launchpad search **ranks** what you type - an exact name first, then a prefix, then a substring, with folder-name hits between and your most-used apps floating up. The first start shows a **welcome tour**: one page of the four shortcuts worth knowing, each with its **live binding**, dismissible with *Got it* (and re-openable from the taskbar menu). A fence you drag or resize by hand now **snaps to whole cells** of the icon grid, and its menu grew *Snap the box to the icon grid*. The **media transport** card gained a **now-playing line** read out of the player's own window title, and the **weather** card an **hourly strip** plus a **place of your own** (right-click > *Set the place...*, `WxPlace`). The **snippet library** takes a **drag onto a folder title** to file a snippet and a **double-click on a folder title** to rename it, with every snippet inside following. Mission Control's right-click menu offers a **window rule for that window**, and a window rule can now name a **window class**, a **fragment the title must contain** and **one screen only** (`WinRules` grew to ten fields; older lines still load). Each of the four **desktop pages can wear its own wallpaper** and fill mode, falling back to the desktop's when it has none.
-
-**4.35.0.** Two new shortcuts sit beside Ctrl+Alt+R: **Ctrl+Alt+I** throws the icon and thumbnail caches away and refreshes - the shell's own `iconcache_*.db` and `thumbcache_*.db` files are deleted (only those, and only the ones not held open), `SHCNE_ASSOCCHANGED` makes Windows rebuild its cache, and the desktop re-reads every icon - and **Ctrl+Alt+N** creates a *New Text Document.txt* on the desktop with its name selected, taking the first free name so nothing is overwritten. Both are on the desktop menu too. The **launchpad** now keeps a **Recent searches** strip of chips above the grid (newest first, deduplicated, only searches that actually opened something) and runs one again on a click. **Snippets** grew placeholders - `{date}`, `{longdate}`, `{time}`, `{datetime}` and `{clipboard}` - expanded **when the snippet is pasted**, so a dated template is always today's. A **fence** can wear **its own colour and opacity** (right-click > *Appearance*: six tints plus the theme's, four opacity steps; a pre-4.35.0 fence line still loads). The **weather card** draws a **chance-of-rain bar** under every hour of its strip. A **Mission Control card dragged onto a fence** turns that program into a tile in that fence. And a **window rule can keep office hours** - an eleventh field, `540-1020`, with a *Hours* button that cycles any / 09:00-17:00 / 08:00-18:00 / all day / your own - and outside those hours the rule stops applying and undoes what it had done.
-
-**4.36.0.** A new shortcut joins them: **Ctrl+Alt+T** opens a terminal - `wt.exe -d "<dir>"` (Windows Terminal) in the folder of the program you are working in, else the desktop, else your profile, falling back to `powershell.exe` then `cmd.exe`. A **fence** can now wear **the accent of the desktop it sits on** (right-click > *Appearance* > *Accent colour (follows this desktop)*), so it recolours as you switch virtual desktops, keeping its own opacity. **Snippets** take single lines and ranges off the clipboard: `{clipboard:N}` and `{clipboard:A-B}` join `{clipboard}`, all expanding at paste time. The launchpad's **Recent searches** can be **pinned** to the front of the strip (an accent edge + dot, right-click to unpin or clear all). A **window rule** gained a **power-source field** - mains only or battery only - so a window can pin itself at your desk and stand down when you unplug (`WinRules` is now twelve fields, older lines still load). In **Mission Control**, hold **Ctrl** while dropping a card on a desktop dot to move **every window of that program** at once. The cache controls also moved into **Settings > Desktop** as three buttons (icons, thumbnails, both), and the desktop **New** submenu now groups Folder / Text document / Shortcut / Fence with an *Open a terminal here*.
-
-**4.37.0.** The Personalize menu (desktop and taskbar) gained a **Windows XP / 11 looks** submenu with five one-click looks - **Windows XP - Luna Blue**, **Luna Silver**, **Luna Olive**, **Windows 11 - Light** and **Windows 11 - Dark** - each a ready-made bundle of layout mode, colour scheme, custom colour, light/dark and aero (`ApplyThemePack`). StarDesktop can now wear a recognizable Luna or Windows 11 flavour without editing the registry; faithful XP (gradient taskbar, green Start orb) and Windows 11 (centred taskbar, Mica) layouts are a separate, larger effort.
-
-**4.38.0.** The desktop background can leave pictures behind: **Wallpaper > Solid colour** six preset colours, **Choose a colour...** for any of them - and **Wallpaper > Gradient** six two-colour looks whose both ends you can edit and whose **Direction** (top to bottom, left to right, diagonal) repaints while you point at it. **Wallpaper > Bing photo of the day** fetches the daily Bing wallpaper automatically. **Wallpaper > Photos from a feed** pulls the desktop's next photo from Reddit's **r/EarthPorn** feed - or from **any RSS / Atom / Reddit JSON URL** you type - downloading it in the background, checking the file really is a picture before showing it, keeping the newest six under %LOCALAPPDATA%\StarDesktop\wallfeed and turning over on a timer or on **Next photo**.
-
-**4.54.0.** Two hard-edged conveniences. **Esc twice within 350 ms** on the same active window or dialog now force-closes it: a polite close is tried first, and if the app is hung or refuses, its process is terminated outright. StarDesktop enables `SeDebugPrivilege` at startup so elevated processes can be closed too, with a guard list protecting the shell and critical Windows processes. And **Ctrl+Shift+T / Ctrl+Shift+R** power the machine off or restart instantly through the kernel (`NtShutdownSystem`), the way a hardware power button does - no dialogs, no waiting for apps or services. Unsaved work is lost. Both appear in the shortcut guide (Win+?).
-
-**4.55.0.** The power hotkeys grew a safety net. By default the first Ctrl+Shift+T/R only **arms** the action and the dynamic island asks you to press again; a second matching press within three seconds fires it. The confirmation guard can be turned off (`:powerguard off`), and **Enable instant power hotkeys** in Settings > Desktop or the taskbar menu stops the shell grabbing those keys at all, so editors and terminals that use Ctrl+Shift+T/R get them back (`:instantpower off`). Also new: **Mac-style smooth scrolling** - wheel notches in the Start menu, launcher and Settings lists ease toward their target at about 60 fps instead of jumping. Toggle it in Settings > Desktop or the taskbar menu, or with `:smoothscroll off` (all three default on).
-
-**4.57.0.** Faster startup ergonomics and crisp visuals: **Focus search on launch** places the cursor directly in the search box when StarDesktop starts, **Launch on Windows startup** registers automatic sign-in launch via `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`, **Ctrl+Left / Ctrl+Right** acts as the default master volume down/up shortcut (all three toggleable in Settings > Desktop), the **F2** interactive tutorial walks through every major feature live on first start or on demand, and taskbar icons render crisply at high DPI without blurriness.
-
-**4.58.0 (ExtraDock).** Docks gained ExtraDock-inspired upgrades: **4 visual surface themes** (**Frosted Dark**, **Liquid Glass**, **Neon Glow**, and **Clean Transparent**), **4-edge screen snapping** (**Bottom**, **Top**, **Left**, **Right**), a **temporary File Shelf** dock tile (drag & drop files onto the shelf to hold them while switching windows, with live item count badge), a **Live Running Apps Dock** (`DK_LIVEDOCK`) with optional **virtual-desktop Space Awareness** (mirroring only apps on the active desktop), and one-click **collapse into a floating mini-pill button**.
-
-**4.59.0 (OpenPixel & Drag-to-Create Widgets).** Dragging on any blank desktop space (or **Alt+drag**) draws a live `+ Add Widget` marquee and opens an interactive widget creator on release to drop **Clock & Date**, **System Monitor**, **Media Player**, **Sticky Note**, **Weather Card**, **Focus Timer**, **Folder Fence**, or a **Custom Widget** at that exact rectangle. The Dynamic Island gained **dual placement** (**Top Dynamic Island** or **Bottom Taskbar Notch** docked cleanly above the taskbar), **Liquid Glass** (specular optical highlight + crystalline rim) and **Candy Glass** (vibrant accent tint) surface themes across both the notch and floating desktop widgets, a **live 4-bar equalizer wave** during media playback, and the **OpenPixel Local Wi-Fi Remote Companion** — a private, zero-cloud HTTP deck on port `8973` (`http://<ip>:8973/`) for controlling media, volume, live CPU/RAM stats, and quick app launches from any phone on local Wi-Fi.
-
-**4.60.0 (Visual Widget Picker, Live Widgets, Updated Tutorial/Settings & Shortcuts).** Replaced the raw drag-to-create popup menu with a native GDI+ keyboard-first **Add Desktop Widget** picker (**Win+W** / **Ctrl+Alt+W**, blank-desktop drag, desktop menu, or `:widget`) featuring a 2×4 card grid (`1`–`8`, arrows + `Enter`, `Tab` glass surface selector, `Esc` cancel). Fixed floating widget live updates and interactions: added real `%media%`, `%artist%`, `%media_status%`, `%weather%`, `%temp%`, `%city%`, and `%focus%` tokens plus interactive click actions (`action=media|focus|weather`), real editable Sticky Notes (`NoteNewAt`), auto-enabling Fences mode for Folder Fences, live resize rendering with a visible corner grip, multi-monitor `ClientToScreen` placement, and full right-click widget management (change glass style, duplicate, edit, hide, delete). Expanded **Settings** (all 7 Start menu layouts, OpenPixel Notch placement & glass style, Wi-Fi Remote Companion toggle, ExtraDock theme / 4-edge snap / Space-aware Live Dock, and About tab Remote Deck status + F2 tutorial launcher), upgraded all 5 tabs of the **F2 Tutorial**, refreshed the **Win+? Shortcut Guide**, and added rebindable shortcuts (**Win+W**, **Win+Shift+P**, **Win+Shift+N**, **Win+Shift+I**) and global quick keys (**Ctrl+Alt+W**, **Ctrl+Alt+S**).
-
-**4.61.0 (Native Direct NTFS MFT File Search — Zero External Dependencies).** Dropped voidtools Everything (`Everything64.dll` / `Everything32.dll`, background service, and downloader) and replaced it with a built-in, zero-dependency **NTFS Master File Table** indexer (`FSCTL_ENUM_USN_DATA`) with live incremental **USN Journal** change tracking (`FSCTL_READ_USN_JOURNAL`) and automatic fast directory-scan fallback when unprivileged or on non-NTFS drives. Supports multi-word AND queries, `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:docs`, `!exclude`, `*` / `?` wildcards, persistent open-count ranking (`%LOCALAPPDATA%\StarDesktop\runcount.txt`), and `:mft` / `:reindex` launcher commands.
-
-**Flyouts from the keyboard.** None of the three flyouts needs a mouse. **Up / Left** and **Down / Right / Tab** walk a keyboard cursor over the controls in reading order - a thin accent ring marks where it is - and **Enter or Space** presses the control under it. On the volume and opacity sliders the arrows nudge the value 5% instead of moving on; in the notification centre **Enter** opens a notification and **Delete** dismisses it without opening; **Esc** closes the panel. The password prompt for a new network is a three-stop walk (field, Connect, Cancel).
-
-**Joining a Wi-Fi network.** The quick settings flyout lists every network in range, not just the profiles you have saved - saved ones first, then by signal strength, each with its strength and a padlock when it is secured. Pick a saved network and it connects; pick an open one and it joins; pick a secured one you have never used and the panel turns into a small password prompt that creates the profile and connects. A key under eight characters is refused with a notification. The list follows the radio: no Wi-Fi, or airplane mode, and it stays empty.
-
-**Settings window.** Right-click the taskbar > "Settings...", click the Start menu gear icon, or type `shellsettings` in the launcher. Five tabs (**General**, **Taskbar**, **Desktop**, **Keys**, **About**) hold every major shell setting in one searchable, resizable window: theme and accent, language and string editor, all 7 Start menu layouts and sizes, do-not-disturb, previews, drag snapping, custom file manager, taskbar height/edge/auto-hide/colour/opacity, virtual desktops, crash recovery, icon/thumbnail cache clearing, Dynamic Island / Taskbar Notch placement, OpenPixel Liquid & Candy Glass surfaces, Wi-Fi Remote Companion server (`:8973`), ExtraDock visual theme / 4-edge snapping / Space-aware Live Dock, Launch on Windows startup, auto-focus search on launch, Ctrl+Left/Right volume adjustment, and rebindable keyboard shortcuts. The **About** tab shows the version, Everything search status, Start-menu index count, live Wi-Fi Remote Companion URL, shell registration status, and a button to reopen the **Tutorial & Walkthrough (F2)**.
-
-**Start menu and launcher.** The start menu has a search box; Alt+Space opens the same search as a centred launcher. When idle, the menu shows your most-used apps in a **Recent** strip followed by the full app list grouped alphabetically under per-letter headers (the app column scrolls with the mouse wheel). As you type, the part of each result that matches your query is highlighted in the accent colour and bold. It finds programs, files and folders (directly from the NTFS Master File Table with zero external dependencies), runs commands, calculates, converts units and currencies, previews colours, switches windows and keeps a clipboard history. See the table below for the syntax.
-
-**Seven start-menu layouts.** Pick one in **Settings > General > Start menu layout**, on the appearance panel, with **`:ui classic|metro|win7|xp|vista|win11|win10`**, or by clicking the footer icon / **Win+Shift+U**, which cycles them all. The menu stays open while it switches. The layouts are: **Classic** (single-column app list), **Metro** (Windows 8 tile grid with bokeh wallpaper), **Windows 7** (account picture, pinned programs, jump links, All Programs), **Windows XP** (Luna blues, green All Programs pill), **Vista** (dark glass, bottom search), **Windows 11** (centred, pinned grid, recommended), and **Windows 10** (left nav rail, A-Z apps, live tiles).
-
-**Start menu size.** Drag the **bottom-right corner** of the start menu to resize it (the right or bottom edge changes one dimension). Or pick a size in **Settings > General > Start menu size** (Auto / Small / Medium / Large), or type **`:menusize auto|small|medium|large|900`** in the launcher. Your size is remembered.
-
-**Quick controls in the start menu.** The **bottom-right of the footer** holds a **gear** (opens Settings), a **layout icon** (cycles all 7 Start menu layouts on the spot — same as **Win+Shift+U**), and a **3x3 grid icon** (opens Launchpad — same as **Win+Shift+B**).
-
-**Docks, as many as you want (ExtraDock).** **Win+Shift+D** (or right-click the taskbar > **Dock** > *Show all docks*, or `:dock` in the launcher) opens a floating dock above the taskbar. It holds **apps** (click to launch, a dot shows which ones are running), **folder stacks** (a click pops up that folder's contents), a **temporary File Shelf** (drop files onto the shelf to park them across windows with a live item badge), a **Live Running Apps Dock** with optional **virtual-desktop Space Awareness**, separators, and **live widgets**: a clock, live CPU / RAM bars, a 2x2 quick-toggles tile (dark mode, taskbar transparency, quick settings, start-menu layout) and a search tile. Hovering magnifies the icons with parabolic glide, drag an item sideways to reorder it, and Right / Left with Enter works from the keyboard. Choose from **4 visual themes** (**Frosted Dark**, **Liquid Glass**, **Neon Glow**, **Clean Transparent**), snap to **any of the 4 screen edges** (**Bottom**, **Top**, **Left**, **Right**), or **collapse** a dock into a compact floating mini-pill button. Right-click the dock for icon size, labels, auto-hide, theme, edge, alignment, profiles, and items — or configure theme, edge, and Space-aware Live Dock directly in **Settings > Desktop** or the **F2** tutorial. **A dock goes where you put it:** grab the three-dot **grip** at its leading edge (or any empty part of it) and drag - drop it near any screen edge to snap, or anywhere else to float. **More than one:** up to 8 docks and up to 12 saved **profiles** (`:dock quiet`), remembered per monitor by device name.
-
-**Widgets — visual picker, drag-to-create, or custom `.ini`.** Press **Win+W** (or **Ctrl+Alt+W**), right-click the desktop > **Add desktop widget...**, type **`:widget`** in the launcher, or **drag on any blank desktop space** (or hold **Alt** and drag; press **Esc** mid-drag to cancel) to open the keyboard-friendly **Add Desktop Widget** picker. Pick a glass surface (**Dark Glass**, **Liquid Glass**, or **Candy Glass** — click or press **Tab**) and press **1–8** (or arrows + **Enter** / click) to place **Clock & Date**, **System Monitor**, **Media Player** (live track, click to Play/Pause), **Sticky Note** (real editable floating note), **Weather Card** (live wttr.in forecast, click to refresh), **Focus Timer** (live ticking 25/5 Pomodoro, click to Start/Pause), **Folder Fence** (auto-enables Fences mode), or a **Custom Widget**. Drag any floating widget to move it across monitors, drag its bottom-right corner grip to resize live, or right-click it to switch glass style, duplicate, edit, hide, or delete. Every custom card is a Rainmeter-style `.ini` file in `%LOCALAPPDATA%\StarDesktop\widgets` supporting live tokens (`%time%`, `%date%`, `%weekday%`, `%cpu%`, `%ram%`, `%up%`, `%ip%`, `%media%`, `%media_status%`, `%weather%`, `%temp%`, `%city%`, `%focus%`, `%free:C%`, `%used:C%`, `%data%`), `source=file|command`, `action=run|url|copy|media|focus|weather`, and `style=dark|liquid|candy|solid`.
-
-**Mission Control.** **Win+Shift+W** (or the taskbar / desktop menu, or `:mission`) spreads **every window of the desktop you are on** across the screen as **live thumbnails** - each card keeps the shape of the window it shows, the way Exposé looks. Click a card to bring that window forward (a minimised one is restored first), or walk the grid with the arrow keys and press **Enter**. The row of **desktop dots** underneath is your virtual desktops: click one to go there, or **drag a card onto a dot** to move that window to that desktop. Windows on other desktops are left out, **Esc** closes it, and any other shortcut closes it first. **Type to filter** the cards by title or executable name - the field at the top takes keystrokes straight from the keyboard, the grid narrows as you type, and **Backspace** / a second **Esc** clears the search. A **"This screen"** chip (top-right) shows only the windows on the monitor the pointer was on when Mission Control opened, dimming the rest - click it to toggle the filter. And every card carries a small **close ×** in its corner: click it to close that window (a minimised one is restored and then closed), and the card disappears from the grid.
-
-**Window management.** Snap by dragging to an edge or corner, snap layouts (Win+Z) including a **Windows 11 snap assist bar** that drops down when you drag a window to the top edge, Windows-style Win+Arrow snapping, **Aero Shake** (shake a titlebar to minimize everything else, shake again to restore), a thumbnail Alt+Tab switcher with **live search filtering** (type to narrow the cards), a **shortcut guide overlay** (Win+? shows every keyboard shortcut grouped by category), nine virtual desktops with their own strip on the taskbar, and hot corners. Windows that end up offscreen - after a monitor disconnect, a resolution change, or a misbehaving program - are **automatically recovered** into view. **Win+Z now also carries your own tiling zones** (the FancyZones idea): a mini monitor under the six presets shows them, one click puts the window in one, and **Edit zones...** opens a full-screen editor where you **drag out rectangles** - move them, pull their edges, right-click to delete, Clear all, and now a **Templates** button that stamps ready-made layouts (Halves, Thirds, Main + 2 stack, Main + 3 stack, Grid 2x2, Grid 3x2) onto the screen you are editing. Zones are kept per monitor in per mille of the work area (`Zones<i>`), so a resolution change does not lose them, and they snap through the same path as the presets, so Win+Down still restores the window's old size. `:zones` opens the editor on its own. **Drop a window into a zone** the same way FancyZones does: hold **Shift** and drag a sizable window; when it is over one of your zones a highlight shows where it will land and releasing snaps it exactly there (drop it outside any zone and the drag is just a normal move). And **Win+Alt+1..9** snaps the foreground window straight into zone 1..9 of the monitor it is on - no mouse needed.
-
-**Export and import your layout.** Right-click the desktop > **Export my layout...** writes one file that captures everything you have arranged: the launchpad arrangement (`LpLayout`), your custom zones for every monitor (`Zones<i>`), and every dock with its items and profiles (`DockCfg`, `DockItems<i>`, `DockProfs`, `DockProf<i>`). Bring it back on any machine with **Import a layout...** (also in the desktop menu), and the launchpad, zones and docks are restored exactly - including any single-icon folders you set. It is a plain text file (header `StarDesktop layout 1`) you can read or hand-edit, and it is the quickest way to move your whole desktop setup to another PC or to keep a snapshot before you experiment. For an even fuller snapshot, **Back up all settings...** in the same menu writes *every* value under `HKCU\Software\StarDesktop` to one file, and **Restore all settings...** brings the whole shell's state back (then restarts it).
-
-**Robustness.** A supervisor restarts the shell after a crash or hang, third-party shell extensions are fault-isolated, and crashes are written to `crash.log`. A set of recovery options sits in the taskbar menu under "Crash recovery".
-
-**Updates (opt-in).** Setting `UpdateCheck` plus `UpdateUrl` (a GitHub Releases API URL, or a text file whose first line is the version and second line the page) makes StarDesktop look for a newer release at start-up on a worker thread. When one exists the taskbar menu grows an "Update available: <version>" entry and a notification points at it. `:update` in the launcher reports the state, `:update <url>` sets the source. The check never installs anything - it opens the download page in your browser, because replacing the files of a shell that is running is not something it should do behind your back.
-
-### Launcher syntax
-
-| You type                                              | You get                                                                                 |
-| ----------------------------------------------------- | --------------------------------------------------------------------------------------- |
-| a name                                                | programs, files and folders; native MFT operators work (`ext:pdf;docx`, `folder:`, `file:`, `path:docs`, `!tmp`, `size:>100mb`, `dm:today`, `report*2026*.pdf`) with typo-tolerant fuzzy fallback |
-| `> dir` or `>> Get-Process`                           | run in Command Prompt or PowerShell, or show the output in a preview window             |
-| `= 2+2*3`, `20% of 150`, `sqrt(2)`                    | a calculator with history (`=` lists it, `ans` is the last result)                      |
-| `5 km to mi`, `100 usd to eur`                        | unit and currency conversion                                                            |
-| `#ff8800`, `rgb(255,136,0)`                           | colour preview in hex, rgb and hsl                                                      |
-| `? text`                                              | web search                                                                              |
-| `:lock`, `:vol 40`, `:dark`, `:qs`, `:mft`, `:reindex` | commands; `:` alone lists them                                                          |
-| `:diag`, `:frequent`, `:gallery`, `:backup`, `:restore` | live diagnostics & hotkey conflict check, top opened files, widget gallery pack, one-click settings backup/restore |
-| `:usb`, `:screentime`, `:mic`, `:uninstall [name]`    | safely eject removable USB drives, view today's app screen time, toggle mic mute, search & uninstall installed apps |
-| `clip`, `note text`, `kill name`, `w text`            | clipboard history (text, files and pictures), notes, end a process, switch to a window  |
-| `:hotkey`, `:lang`, `:tutorial`                       | rebind shortcuts (Keys tab), switch language, or open the interactive walkthrough       |
-| `:widget`, `:widgets`, `:notch`, `:remote`            | open Add Widget picker, toggle widget panel, flip Top Island / Bottom Notch, open Wi-Fi deck |
-| `:update [url]`                                       | report the update state, or set the update source                                       |
-| `:export` / `:layout`                                  | save the whole setup (launchpad, zones, docks) to a file                                 |
-| `:import`                                             | load a saved layout file back                                                            |
-| `:powerguard on|off`, `:instantpower on|off`          | require a second press before power off/restart, or disable the power hotkeys entirely    |
-| `:smoothscroll on|off`                                | Mac-style momentum scrolling in the menus and Settings                                   |
-
-In the result list: Enter opens, Ctrl+Enter runs as administrator, Shift+Enter opens the containing folder, Alt+Enter shows properties, F3 toggles the preview pane, Ctrl+Space opens Quick Look, Ctrl+D pins to the desktop, Ctrl+P pins to the taskbar, and a right-click gives the shell menu.
-
-## 5. Keyboard shortcuts
-
-| Keys                                  | Action                                                               |
-| ------------------------------------- | -------------------------------------------------------------------- |
-| Win                                   | start menu (tap again to close)                                      |
-| Alt+Space, Win+S, Win+Q               | launcher                                                             |
-| Win+E / Win+Shift+E                   | file manager (custom program or Windows Explorer) / Windows Explorer  |
-| Win+V                                 | clipboard history                                                    |
-| Win+N                                 | notification center                                                  |
-| Win+A                                 | quick settings                                                       |
-| Win+Z, Win+Arrows                     | snap layouts, your custom zones and zone templates, snap the active window |
-| Win+Alt+1 ... 9                       | snap the active window into custom zone 1..9 of its monitor          |
-| Win+Shift+W                           | mission control: every window of this desktop at once (type to filter, "This screen" chip, close ×) |
-| F2 (in Mission Control)               | rename the focused desktop (type a name; 1–6 sets its accent colour, 0 clears it) |
-| Win+Ctrl+Left / Right / 1-9           | switch virtual desktop (add Shift to move the window)                |
-| Win+1 ... 9                           | taskbar buttons                                                      |
-| Alt+Tab, Win+Tab                      | window switcher                                                      |
-| Win+D, Win+M, Win+Shift+M             | show desktop, minimize all, restore all                              |
-| Win+R, Win+X, Win+I, Win+P, Win+Pause | Run, power user menu, Settings, display switch, System               |
-| Win+T                                 | taskbar solid / transparent                                          |
-| Win+Shift+T                           | taskbar colour and opacity panel                                     |
-| Win+Y / Win+Shift+Y                   | next / previous taskbar colour                                       |
-| Win+PgUp / PgDn                       | taskbar more opaque / more transparent                               |
-| Win+Ctrl+T                            | keep the active window always on top                                 |
-| Win+Ctrl+PgUp / PgDn, Win+wheel       | fade the active window in / out                                      |
-| Win+Shift+G                           | new sticky note                                                      |
-| Win+Shift+B                           | launchpad (every app at once)                                        |
-| Ctrl+E (in the launchpad)             | edit layout: drag tiles to arrange, drop an app on a folder to add it |
-| Win+?                                 | shortcut guide overlay                                               |
-| Win+Shift+U                           | start menu layout: classic / Metro / Windows 7 / XP / Vista / Windows 11 / Windows 10 |
-| Win+Shift+D                           | show or hide every dock                                              |
-| Win+Shift+C                           | custom taskbar colours on / off                                      |
-| Win+Shift+L                           | StarDesktop light / dark                                             |
-| Win+Shift+R                           | window rules: always on top, opacity, the desktop a program opens on |
-| Win+Shift+V                           | clipboard snippets: save a text, paste it where you last typed       |
-| Ctrl+Alt+R                            | restart the shell                                                    |
-| Ctrl+Alt+Shift+R                      | emergency restore Windows Explorer and quit StarDesktop              |
-| Space (desktop icon selected)         | Quick Look                                                           |
-| Ctrl+P (in the Win+V panel)           | pin / unpin the selected clipboard entry                             |
-| Ctrl+S (in the Win+V panel)           | save the selected clipboard entry as a snippet                       |
-| Win+W, Ctrl+Alt+W                     | open the visual Add Desktop Widget picker (keys 1–8, Tab glass style, Esc cancel) |
-| Win+Shift+P                           | show or hide the docked desktop widget panel                         |
-| Win+Shift+N                           | show or hide Dynamic Island / Bottom Taskbar Notch                   |
-| Win+Shift+I, Ctrl+Alt+S               | open StarDesktop Settings window                                     |
-| F1 / F2, Shift+F2, F5, Del, Ctrl+A / C / X / V | open comprehensive tutorial, rename icon, refresh, delete, select all, copy, cut, paste on desktop |
-| Ctrl+Left / Ctrl+Right                | decrease / increase master volume (toggleable in Settings > Desktop) |
-| Drag blank desktop (or Alt+drag)      | draw a `+ Add Widget` marquee (Esc cancels) to open the widget picker at that exact size |
-| Esc twice within 350 ms | force-close the same active window or dialog (polite close first, then kill a hung process) |
-| Ctrl+Shift+T | power off instantly (first press arms, second confirms; unsaved work is lost) |
-| Ctrl+Shift+R | restart instantly (first press arms, second confirms; unsaved work is lost) |
-
-Every shortcut in this table except Win+1..9, Win+Ctrl+Left/Right/1..9, the Win tap, Alt+Space, Alt+Tab, Win+Tab and Ctrl+Alt+R can be changed: settings window > **Keys**, or `:hotkey`.
-
-## 6. File search (native NTFS MFT)
-
-File and folder search is built directly into StarDesktop — no voidtools Everything install, background service, or external DLL is needed.
-
-- **Direct NTFS MFT mode (Administrator / default shell):** On startup, StarDesktop opens each fixed NTFS volume (`\\.\C:`, etc.) and reads its Master File Table directly via `FSCTL_ENUM_USN_DATA`, indexing hundreds of thousands of files in about a second. Live file creations, renames, and deletions are tracked incrementally via `FSCTL_READ_USN_JOURNAL` with near-zero CPU overhead.
-- **Fast Scan fallback (standard user / non-NTFS drives):** If StarDesktop runs without Administrator privileges or encounters FAT32/exFAT volumes, it automatically indexes your user profile, Program Files, Start Menu, and secondary drives with `FindFirstFileExW` (`FIND_FIRST_EX_LARGE_FETCH`).
-- **Search operators & learning:** Supports multi-word AND queries, `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:downloads`, `!exclude`, `size:>100mb` / `size:<1gb`, `dm:today|yesterday|thisweek|thismonth|thisyear|YYYY-MM-DD`, `*` / `?` wildcards, and a typo-tolerant fuzzy fallback (`chrmoe` -> `chrome.exe`, `ntpd` -> `notepad.exe`). Frequently opened files float to the top via `%LOCALAPPDATA%\StarDesktop\runcount.txt` and can be browsed directly with `:frequent`. Type `:mft` to view indexed volumes and item counts, or `:reindex` to rebuild the index on demand.
-
-## 7. Using it as your default shell
-
-Right-click the taskbar, then "Default shell and alternate shell". "Make StarDesktop the default shell (this user)" writes the program's path into `HKCU\Software\Microsoft\Windows NT\CurrentVersion\Winlogon\Shell`, so Windows starts StarDesktop instead of Explorer at your next sign-in. The all-users option does the same under `HKLM` and asks for administrator rights. Both restore the old value from the same menu.
-
-Safety nets: exiting StarDesktop while it is the only shell asks whether to start the alternate shell (Explorer by default), holding Shift while signing in starts the alternate shell instead, and five crashes within a minute start it automatically. If the registered file is ever moved or deleted you get a black screen: press Ctrl+Alt+Del, open Task Manager, choose Run new task, start `explorer.exe`, then restore the shell from the menu or delete the `Shell` value. Try this on a spare account first.
-
-## 8. Settings, logs and troubleshooting
-
-Settings are stored under `HKCU\Software\StarDesktop` (taskbar colour and height, hot corners, virtual desktops, file manager, the shortcut bindings `Hk*`, the clipboard history `ClipHist`, the language `Lang`, and so on). The taskbar menus change them, and the settings window (right-click the taskbar > "Settings...") shows the same values in one place, so there is normally no need to edit the registry. `%LOCALAPPDATA%\StarDesktop` holds `crash.log`, `protocol.log`, `rates.txt` (cached currency rates), `runcount.txt` (MFT search open-count ranking), and `clips` (pictures from the clipboard history).
-
-If something crashes, the newest part of `crash.log` names the module involved; open it from the taskbar menu under "Crash recovery". "Safe shell extensions" restricts the shell to Microsoft-signed DLLs. Start with `--bare` to run without any shell extension and `--nowatchdog` to run without the restart supervisor. `StarDesktop.exe --self-test` checks the parts a release is most likely to break and writes `selftest.log` (see section 3).
-
-If a window goes missing after using virtual desktops, set the number of desktops to 1 (right-click a desktop box on the taskbar) and everything comes back.
-
-## 9. Files in this folder
-
-| File                                                  | Purpose                                                                               |
-| ----------------------------------------------------- | ------------------------------------------------------------------------------------- |
-| `main.cpp`, `version.h`, `version.rc`, `app.manifest` | the program                                                                           |
-| `build-all.bat`                                       | the whole release: 64-bit + 32-bit + installer + portable ZIP + self-test                            |
-| `build.bat`, `build32.bat`                            | 64-bit and 32-bit builds                                                              |
-| `build-installer.bat`, `sign.bat`                     | the installer into `dist\`, and optional Authenticode signing                         |
-| `build-portable.bat`                                   | the portable ZIP into `dist\` (both 64-bit and 32-bit shells)                          |
-| `assets\`                                             | icon (`StarDesktop.ico`, PNGs), installer images and `make_icon.py`, which draws them |
-| `installer\`                                          | Inno Setup script, `install.bat`, Paquet Builder notes                                |
-| `CHANGELOG.md`                                        | every release and what is unverified                                                  |
-| `LICENSE`                                             | the MIT license                                                                       |
-
-StarDesktop is made by Nossy Drelich.
-
-## 10. License
-
-StarDesktop is open source under the **MIT license** - see `LICENSE`. In short: use it, change it, ship it, sell it, as long as the copyright notice and the permission notice stay with it, and with no warranty of any kind.
-
-One thing that license does not cover:
-
-- **The name and the icon**, if you publish a modified build. Fork the code freely, but call your fork something else so people do not report its bugs here.
-
-If you would rather have a copyleft license (GPL-3.0) or one with an explicit patent grant (Apache-2.0), say so - swapping the file is a one-commit change.
-
+Open source under the **MIT License** — see [LICENSE](LICENSE). Built by Nossy Drelich.
