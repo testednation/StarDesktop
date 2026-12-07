@@ -46,6 +46,7 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #include <urlmon.h>       // launcher: exchange rates download
 #include <wininet.h>
 #include <winioctl.h>     // native direct NTFS MFT / USN journal file search
+#include <winsvc.h>       // 4.64.0: Geolocation service (lfsvc) auto-allow location
 #include <cstdio>
 #include <ctime>
 #include <climits>
@@ -277,6 +278,7 @@ static const UINT WM_APP_SCGUIDE   = WM_APP + 58;    // async Win+? shortcut gui
 static const UINT WM_APP_RESTORE_EXPLORER = WM_APP + 59; // 4.63.0: Ctrl+Alt+Shift+R - restore Windows Explorer and quit
 static const UINT WM_APP_INSTOFF   = WM_APP + 72;    // 4.54.0: Ctrl+Shift+T - instant power off (NtShutdownSystem)
 static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - instant restart (NtShutdownSystem)
+static const UINT WM_APP_NETREPAIR = WM_APP + 74;    // 4.64.0: background internet repair completed (lparam = NetRepairReport*)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 static const UINT WM_APP_AUTOSEARCH = WM_APP + 32;   // Focus search edit and position cursor on launch
@@ -5373,6 +5375,345 @@ static std::vector<UninstallEntry> UninstallEnum(const std::wstring& filter) {
     return out;
 }
 
+// ---- 4.64.0: Auto-allow all Windows location permissions & Internet Repair
+static bool g_autoAllowLocation = true;
+
+struct LocationAllowResult {
+    int allowedKeys = 0;
+    int failedKeys = 0;
+    bool hkcuOk = false;
+    bool hklmOk = false;
+    bool lfsvcOk = false;
+};
+
+static bool LocationSetAllowKey(HKEY root, const std::wstring& subKey, LocationAllowResult& res) {
+    HKEY k = nullptr;
+    if (RegCreateKeyExW(root, subKey.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &k, nullptr) != ERROR_SUCCESS) {
+        ++res.failedKeys;
+        return false;
+    }
+    static const wchar_t kAllow[] = L"Allow";
+    LONG rc = RegSetValueExW(k, L"Value", 0, REG_SZ, (const BYTE*)kAllow, (DWORD)sizeof(kAllow));
+    RegCloseKey(k);
+    if (rc == ERROR_SUCCESS) { ++res.allowedKeys; return true; }
+    ++res.failedKeys;
+    return false;
+}
+
+static bool LocationAllowConsentTree(HKEY root, const std::wstring& baseSubKey, LocationAllowResult& res) {
+    bool rootOk = LocationSetAllowKey(root, baseSubKey, res);
+    std::wstring npKey = baseSubKey + L"\\NonPackaged";
+    LocationSetAllowKey(root, npKey, res);
+
+    auto allowChildren = [&](const std::wstring& parent) {
+        HKEY pk = nullptr;
+        if (RegOpenKeyExW(root, parent.c_str(), 0, KEY_ENUMERATE_SUB_KEYS, &pk) != ERROR_SUCCESS) return;
+        std::vector<std::wstring> kids;
+        for (DWORD i = 0; ; ++i) {
+            wchar_t name[512] = {}; DWORD n = 512;
+            LONG r = RegEnumKeyExW(pk, i, name, &n, nullptr, nullptr, nullptr, nullptr);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r == ERROR_SUCCESS && n > 0) kids.emplace_back(name, n);
+        }
+        RegCloseKey(pk);
+        for (const auto& kid : kids) {
+            LocationSetAllowKey(root, parent + L"\\" + kid, res);
+        }
+    };
+    allowChildren(baseSubKey);
+    allowChildren(npKey);
+    return rootOk;
+}
+
+static LocationAllowResult LocationAllowAll(bool includeSystem = true) {
+    LocationAllowResult res = {};
+    static const wchar_t* kConsentLoc = L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location";
+    res.hkcuOk = LocationAllowConsentTree(HKEY_CURRENT_USER, kConsentLoc, res);
+    // Legacy Windows 10/11 per-user DeviceAccess global location consent keys
+    LocationSetAllowKey(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\DeviceAccess\\Global\\{BFA794E4-F964-4FDB-90F6-51056BFE4B44}", res);
+    LocationSetAllowKey(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\DeviceAccess\\Global\\LooselyCoupled", res);
+
+    if (includeSystem) {
+        res.hklmOk = LocationAllowConsentTree(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location", res);
+        // Enable Windows Geolocation Service (lfsvc) configuration flag when writable
+        HKEY cfg = nullptr;
+        if (RegCreateKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\lfsvc\\Service\\Configuration", 0, nullptr, 0, KEY_SET_VALUE, nullptr, &cfg, nullptr) == ERROR_SUCCESS) {
+            DWORD one = 1;
+            if (RegSetValueExW(cfg, L"Status", 0, REG_DWORD, (const BYTE*)&one, sizeof(one)) == ERROR_SUCCESS) res.lfsvcOk = true;
+            RegCloseKey(cfg);
+        }
+        // Clear policy blocks if present and writable (no-op when not elevated or absent)
+        HKEY pol = nullptr;
+        if (RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Policies\\Microsoft\\Windows\\LocationAndSensors", 0, KEY_SET_VALUE, &pol) == ERROR_SUCCESS) {
+            RegDeleteValueW(pol, L"DisableLocation");
+            RegDeleteValueW(pol, L"DisableWindowsLocationProvider");
+            RegCloseKey(pol);
+        }
+        // Ensure lfsvc is not disabled and try to start it when permitted
+        SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT);
+        if (scm) {
+            SC_HANDLE svc = OpenServiceW(scm, L"lfsvc", SERVICE_QUERY_CONFIG | SERVICE_CHANGE_CONFIG | SERVICE_QUERY_STATUS | SERVICE_START);
+            if (svc) {
+                DWORD need = 0;
+                QueryServiceConfigW(svc, nullptr, 0, &need);
+                if (need > 0 && need < 32768) {
+                    std::vector<BYTE> buf(need);
+                    auto* qsc = (QUERY_SERVICE_CONFIGW*)buf.data();
+                    if (QueryServiceConfigW(svc, qsc, need, &need) && qsc->dwStartType == SERVICE_DISABLED) {
+                        ChangeServiceConfigW(svc, SERVICE_NO_CHANGE, SERVICE_DEMAND_START, SERVICE_NO_CHANGE,
+                                             nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+                    }
+                }
+                SERVICE_STATUS st = {};
+                if (QueryServiceStatus(svc, &st) && st.dwCurrentState == SERVICE_STOPPED) {
+                    StartServiceW(svc, 0, nullptr);
+                }
+                res.lfsvcOk = true;
+                CloseServiceHandle(svc);
+            }
+            CloseServiceHandle(scm);
+        }
+    }
+    return res;
+}
+
+static std::wstring LocationStatusText() {
+    HKEY k = nullptr;
+    std::wstring val;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\CapabilityAccessManager\\ConsentStore\\location", 0, KEY_READ, &k) == ERROR_SUCCESS) {
+        wchar_t b[64] = {}; DWORD cb = sizeof(b), ty = 0;
+        if (RegQueryValueExW(k, L"Value", nullptr, &ty, (BYTE*)b, &cb) == ERROR_SUCCESS && ty == REG_SZ) val = b;
+        RegCloseKey(k);
+    }
+    bool allowed = Lower(Trim(val)) == L"allow";
+    if (g_autoAllowLocation) return allowed ? L"Allowed (auto-allow ON)" : L"Auto-allow ON";
+    return allowed ? L"Allowed (manual)" : L"Manual / restricted";
+}
+
+static void LocationToggleAuto(bool notify = true) {
+    g_autoAllowLocation = !g_autoAllowLocation;
+    RegSetDword(L"AutoAllowLocation", g_autoAllowLocation ? 1 : 0);
+    if (g_autoAllowLocation) {
+        LocationAllowResult r = LocationAllowAll(true);
+        if (notify) {
+            std::wstring msg = L"Allowed " + std::to_wstring(r.allowedKeys) + L" location permission entries" +
+                               (r.hklmOk ? L" (user + system)." : L" (current user).");
+            TipShow(L"Auto-allow all location: ON", msg, 0, false, nullptr, 0, nullptr);
+        }
+    } else if (notify) {
+        TipShow(L"Auto-allow all location: OFF", L"StarDesktop will no longer auto-allow location permissions.", 0, false, nullptr, 0, nullptr);
+    }
+}
+
+struct NetRepairStep { std::wstring name, status, detail; bool ok; };
+struct NetRepairReport {
+    bool online = false;
+    int rttMs = -1;
+    bool elevated = false;
+    int okSteps = 0;
+    int totalSteps = 0;
+    std::wstring summary;
+    std::vector<NetRepairStep> steps;
+};
+
+static volatile LONG g_netRepairBusy = 0;
+static volatile LONG g_netRepairCsInit = 0;
+static CRITICAL_SECTION g_netRepairCs;
+static NetRepairReport g_netRepairLast;
+static bool g_netRepairHasLast = false;
+
+static void NetRepairEnsureCs() {
+    if (InterlockedCompareExchange(&g_netRepairCsInit, 1, 0) == 0) {
+        InitializeCriticalSection(&g_netRepairCs);
+        InterlockedExchange(&g_netRepairCsInit, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_netRepairCsInit, 2, 2) != 2) Sleep(1);
+    }
+}
+
+static bool NetIsElevated() {
+    HANDLE tok = nullptr;
+    bool elev = false;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+        TOKEN_ELEVATION te = {}; DWORD sz = sizeof(te);
+        if (GetTokenInformation(tok, TokenElevation, &te, sizeof(te), &sz)) elev = te.TokenIsElevated != 0;
+        CloseHandle(tok);
+    }
+    return elev;
+}
+
+static bool NetRunHiddenTool(const std::wstring& exeName, const std::wstring& args, DWORD timeoutMs, DWORD& exitCode) {
+    exitCode = (DWORD)-1;
+    wchar_t sysDir[MAX_PATH] = {};
+    UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+    if (!n || n >= MAX_PATH) return false;
+    std::wstring exe = std::wstring(sysDir) + L"\\" + exeName;
+    if (GetFileAttributesW(exe.c_str()) == INVALID_FILE_ATTRIBUTES) return false;
+    std::wstring cmd = L"\"" + exe + L"\"";
+    if (!args.empty()) cmd += L" " + args;
+    STARTUPINFOW si = {}; si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(exe.c_str(), &cmd[0], nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) return false;
+    DWORD w = WaitForSingleObject(pi.hProcess, timeoutMs);
+    if (w == WAIT_OBJECT_0) {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+        CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+        return exitCode == 0;
+    }
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hThread); CloseHandle(pi.hProcess);
+    return false;
+}
+
+static bool NetProbeEndpoint(const wchar_t* ip, unsigned short port, DWORD timeoutMs, int& rttMs) {
+    SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    if (s == INVALID_SOCKET) return false;
+    u_long nb = 1;
+    ioctlsocket(s, FIONBIO, &nb);
+    sockaddr_in sa = {};
+    sa.sin_family = AF_INET;
+    sa.sin_port = htons(port);
+    if (InetPtonW(AF_INET, ip, &sa.sin_addr) != 1) { closesocket(s); return false; }
+    ULONGLONG t0 = GetTickCount64();
+    int cr = connect(s, (sockaddr*)&sa, sizeof(sa));
+    bool ok = false;
+    if (cr == 0) {
+        ok = true;
+    } else if (WSAGetLastError() == WSAEWOULDBLOCK) {
+        fd_set wfds, efds;
+        FD_ZERO(&wfds); FD_ZERO(&efds);
+        FD_SET(s, &wfds); FD_SET(s, &efds);
+        timeval tv = {};
+        tv.tv_sec = (long)(timeoutMs / 1000);
+        tv.tv_usec = (long)((timeoutMs % 1000) * 1000);
+        int sr = select(0, nullptr, &wfds, &efds, &tv);
+        if (sr > 0 && FD_ISSET(s, &wfds)) {
+            int err = 0; int len = sizeof(err);
+            if (getsockopt(s, SOL_SOCKET, SO_ERROR, (char*)&err, &len) == 0 && err == 0) ok = true;
+        }
+    }
+    rttMs = (int)(GetTickCount64() - t0);
+    closesocket(s);
+    return ok;
+}
+
+static bool NetProbeOnline(int& rttMs) {
+    rttMs = -1;
+    WSADATA wd = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;
+    bool ok = NetProbeEndpoint(L"1.1.1.1", 443, 2000, rttMs);
+    if (!ok) ok = NetProbeEndpoint(L"8.8.8.8", 53, 2000, rttMs);
+    WSACleanup();
+    return ok;
+}
+
+static bool NetRepairReconnectWifi(std::wstring& detail);   // defined with Wi-Fi helpers below
+
+static DWORD WINAPI NetRepairThread(LPVOID) {
+    auto* rep = new NetRepairReport();
+    rep->elevated = NetIsElevated();
+    auto runStep = [&](const wchar_t* name, const wchar_t* exe, const wchar_t* args, DWORD timeoutMs) {
+        DWORD ec = 0;
+        bool ok = NetRunHiddenTool(exe, args, timeoutMs, ec);
+        ++rep->totalSteps;
+        if (ok) ++rep->okSteps;
+        rep->steps.push_back({ name, ok ? L"OK" : L"Failed",
+            ok ? (std::wstring(exe) + L" " + args) : (std::wstring(exe) + L" " + args + L" (code " + std::to_wstring(ec) + L")"), ok });
+    };
+
+    runStep(L"Flush DNS cache", L"ipconfig.exe", L"/flushdns", 8000);
+    runStep(L"Register DNS", L"ipconfig.exe", L"/registerdns", 8000);
+    runStep(L"Release DHCP lease", L"ipconfig.exe", L"/release", 10000);
+    runStep(L"Renew DHCP lease", L"ipconfig.exe", L"/renew", 15000);
+
+    if (rep->elevated) {
+        runStep(L"Clear ARP cache", L"arp.exe", L"-d *", 6000);
+        runStep(L"Reset Winsock catalog", L"netsh.exe", L"winsock reset", 10000);
+        runStep(L"Reset TCP/IP stack", L"netsh.exe", L"int ip reset", 10000);
+        runStep(L"Reset WinHTTP proxy", L"netsh.exe", L"winhttp reset proxy", 8000);
+    } else {
+        rep->steps.push_back({ L"Winsock & TCP/IP reset", L"Admin needed",
+            L"Run 'Full network reset (as Administrator)' from :repair or the network menu for deep stack reset", false });
+    }
+
+    std::wstring wifiDet;
+    if (NetRepairReconnectWifi(wifiDet)) {
+        ++rep->totalSteps; ++rep->okSteps;
+        rep->steps.push_back({ L"Wi-Fi radio & reconnect", L"OK", wifiDet, true });
+    } else if (!wifiDet.empty()) {
+        rep->steps.push_back({ L"Wi-Fi check", L"Info", wifiDet, true });
+    }
+
+    int rtt = -1;
+    bool online = NetProbeOnline(rtt);
+    int nk = PollNet();
+    rep->online = online;
+    rep->rttMs = rtt;
+    rep->steps.push_back({ L"Internet connectivity", online ? L"Online" : L"Offline",
+        online ? (L"Verified reachable (" + std::to_wstring(imax(1, rtt)) + L" ms)")
+               : (nk ? L"Local adapter up, no external internet response" : L"No active network adapter with gateway"),
+        online });
+
+    if (online) {
+        rep->summary = L"Online (" + std::to_wstring(imax(1, rtt)) + L" ms) — " +
+                       std::to_wstring(rep->okSteps) + L"/" + std::to_wstring(rep->totalSteps) + L" repair steps succeeded.";
+    } else {
+        rep->summary = L"Still offline — " + std::to_wstring(rep->okSteps) + L"/" + std::to_wstring(rep->totalSteps) +
+                       L" steps succeeded." + (rep->elevated ? L" Check cable/router or reboot after Winsock reset." : L" Try Full network reset (Admin).");
+    }
+
+    NetRepairEnsureCs();
+    EnterCriticalSection(&g_netRepairCs);
+    g_netRepairLast = *rep;
+    g_netRepairHasLast = true;
+    LeaveCriticalSection(&g_netRepairCs);
+
+    InterlockedExchange(&g_netRepairBusy, 0);
+    if (g_taskbar && IsWindow(g_taskbar)) {
+        if (!PostMessageW(g_taskbar, WM_APP_NETREPAIR, 0, (LPARAM)rep)) delete rep;
+    } else {
+        delete rep;
+    }
+    return 0;
+}
+
+static void NetRepairStart(bool silent = false) {
+    if (InterlockedCompareExchange(&g_netRepairBusy, 1, 0) != 0) {
+        if (!silent) TipShow(L"Internet repair", L"Network repair is already running in the background...", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (!silent) TipShow(L"Repairing internet connection", L"Flushing DNS, renewing IP lease, resetting network stack and checking connectivity...", 0, false, nullptr, 0, nullptr);
+    HANDLE th = CreateThread(nullptr, 0, NetRepairThread, nullptr, 0, nullptr);
+    if (th) CloseHandle(th);
+    else InterlockedExchange(&g_netRepairBusy, 0);
+}
+
+static void NetRepairElevated() {
+    if (NetIsElevated()) { NetRepairStart(false); return; }
+    static const wchar_t* kCmd =
+        L"/c echo Repairing internet connection... & "
+        L"ipconfig /flushdns & ipconfig /registerdns & ipconfig /release & ipconfig /renew & "
+        L"arp -d * & netsh winsock reset & netsh int ip reset & netsh int ipv6 reset & netsh winhttp reset proxy & "
+        L"echo. & echo Internet repair complete. A restart may be needed for Winsock/TCP-IP reset. & pause";
+    ShellExecuteW(nullptr, L"runas", L"cmd.exe", kCmd, nullptr, SW_SHOWNORMAL);
+}
+
+static void NetFlushDnsOnly() {
+    DWORD ec = 0;
+    bool ok = NetRunHiddenTool(L"ipconfig.exe", L"/flushdns", 8000, ec);
+    TipShow(L"DNS resolver cache", ok ? L"Flushed DNS cache successfully (ipconfig /flushdns)." : L"Could not flush DNS cache (code " + std::to_wstring(ec) + L").", 0, false, nullptr, 0, nullptr);
+}
+
+static std::wstring NetRepairFormatReport(const NetRepairReport& rep) {
+    std::wstring s = L"StarDesktop Internet Repair — " + rep.summary + L"\r\n";
+    for (const auto& st : rep.steps) {
+        s += L"  [" + st.status + L"] " + st.name + L": " + st.detail + L"\r\n";
+    }
+    return s;
+}
+
 static void ReadClipboardHistory(HWND owner) {
     if (GetTickCount64() < g_selfClipUntil) return;
     static UINT excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");   // set by password managers
@@ -6051,6 +6392,8 @@ static const LCmd g_lcmds[] = {
     { L"screentime", L"", L"Today's active screen time ranked by app", LC_LIST },
     { L"uninstall", L"[filter]", L"Search installed apps and launch their uninstaller", LC_LIST },
     { L"mic", L"", L"Toggle default microphone mute on or off", LC_ACT },
+    { L"location", L"[on|off]", L"Auto-allow all Windows location permissions (or toggle on/off)", LC_ACT },
+    { L"repair", L"", L"Repair internet connection (DNS, DHCP, Winsock, TCP/IP, Wi-Fi)", LC_LIST },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
@@ -6083,6 +6426,8 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"usage" || w == L"st") return L"screentime";
     if (w == L"microphone") return L"mic";
     if (w == L"remove") return L"uninstall";
+    if (w == L"loc" || w == L"allowlocation" || w == L"geolocation") return L"location";
+    if (w == L"netrepair" || w == L"fixinternet" || w == L"internet" || w == L"fixnet") return L"repair";
     return w;
 }
 static void IpRows() {
@@ -6109,6 +6454,29 @@ static void FillResultIcons(size_t from);
 static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
     SYSTEMTIME st; GetLocalTime(&st);
     if (n == L"ip") IpRows();
+    else if (n == L"repair") {
+        bool busy = InterlockedCompareExchange(&g_netRepairBusy, 0, 0) != 0;
+        PushRow(RK_ACT, busy ? L"Internet repair is running..." : L"Repair internet connection now",
+                L"Flush DNS, register DNS, release/renew DHCP, reset Winsock/TCP-IP & check online", L"netrepair", L"");
+        PushRow(RK_ACT, L"Full network reset (as Administrator)",
+                L"Runs elevated Winsock, TCP/IP, IPv6, WinHTTP proxy, ARP & DHCP repair", L"netrepairadmin", L"");
+        PushRow(RK_ACT, L"Flush DNS resolver cache only",
+                L"Runs ipconfig /flushdns immediately", L"netflushdns", L"");
+        PushRow(RK_ACT, L"Open Windows Network Troubleshooter",
+                L"Launch Windows Network & Internet troubleshooting settings", L"nettroubleshoot", L"");
+        NetRepairEnsureCs();
+        EnterCriticalSection(&g_netRepairCs);
+        bool hasLast = g_netRepairHasLast;
+        NetRepairReport lastRep = g_netRepairLast;
+        LeaveCriticalSection(&g_netRepairCs);
+        if (hasLast) {
+            PushRow(RK_INFO, L"Last repair: " + lastRep.summary, L"");
+            for (const auto& st : lastRep.steps) {
+                PushRow(RK_INFO, L"[" + st.status + L"] " + st.name, st.detail);
+            }
+            PushRow(RK_ACT, L"Copy last repair report", L"Copies the step-by-step internet repair report to clipboard", L"diagcopy", NetRepairFormatReport(lastRep));
+        }
+    }
     else if (n == L"usb") {
         auto drives = UsbList();
         if (drives.empty()) {
@@ -7318,6 +7686,32 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         TipShow(L"Microphone", m < 0 ? L"No default microphone detected." : (m ? L"Microphone muted." : L"Microphone unmuted (live)."), 0, false, nullptr, 0, nullptr);
         return;
     }
+    if (n == L"location") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") {
+            g_autoAllowLocation = true;
+            RegSetDword(L"AutoAllowLocation", 1);
+            LocationAllowResult r = LocationAllowAll(true);
+            TipShow(L"Auto-allow all location: ON",
+                    L"Allowed " + std::to_wstring(r.allowedKeys) + L" location entries" + (r.hklmOk ? L" (user + system)." : L" (current user)."),
+                    0, false, nullptr, 0, nullptr);
+        } else if (v == L"off" || v == L"0") {
+            g_autoAllowLocation = false;
+            RegSetDword(L"AutoAllowLocation", 0);
+            TipShow(L"Auto-allow all location: OFF", L"StarDesktop will no longer auto-allow location permissions.", 0, false, nullptr, 0, nullptr);
+        } else {
+            LocationAllowResult r = LocationAllowAll(true);
+            TipShow(L"All location permissions allowed",
+                    L"Allowed " + std::to_wstring(r.allowedKeys) + L" location entries" + (r.hklmOk ? L" (user + system)." : L" (current user).") +
+                    (g_autoAllowLocation ? L" Auto-allow is ON." : L" Auto-allow is OFF (:location on to enable)."),
+                    0, false, nullptr, 0, nullptr);
+        }
+        return;
+    }
+    if (n == L"netrepair") { NetRepairStart(false); return; }
+    if (n == L"netrepairadmin") { NetRepairElevated(); return; }
+    if (n == L"netflushdns") { NetFlushDnsOnly(); return; }
+    if (n == L"nettroubleshoot") { ShellExecuteW(nullptr, L"open", L"ms-settings:troubleshoot", nullptr, nullptr, SW_SHOWNORMAL); return; }
     if (n == L"usbeject" && !a.empty()) {
         std::wstring err;
         if (UsbEjectDrive(a[0], err)) TipShow(L"Safe to remove hardware", L"Drive " + std::wstring(1, (wchar_t)towupper(a[0])) + L": has been safely ejected.", 0, false, nullptr, 0, nullptr);
@@ -7876,6 +8270,7 @@ enum {
     T_D_AUTOSTART, T_D_AUTOSTART_H, T_D_SEARCHLAUNCH, T_D_SEARCHLAUNCH_H, T_D_CTRLVOL, T_D_CTRLVOL_H,
     T_D_ISLAND_POS, T_D_ISLAND_POS_H, T_D_ISLAND_STYLE, T_D_ISLAND_STYLE_H, T_D_REMOTE, T_D_REMOTE_H,         // 4.59.0: OpenPixel
     T_D_DOCK_STYLE, T_D_DOCK_STYLE_H, T_D_DOCK_EDGE, T_D_DOCK_EDGE_H, T_D_DOCK_SPACE, T_D_DOCK_SPACE_H,       // 4.58.0: ExtraDock
+    T_D_AUTOLOC, T_D_AUTOLOC_H, T_D_NETREPAIR, T_D_NETREPAIR_H,                                                 // 4.64.0: location & internet repair
     T_A_TOUR,
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 44
@@ -8040,6 +8435,10 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_DOCK_EDGE_H   */ { L"4-edge snapping: bottom, top, left, or right", L"\u56db\u8fb9\u5438\u9644\uff1a\u5e95\u90e8\u3001\u9876\u90e8\u3001\u5de6\u4fa7\u6216\u53f3\u4fa7" },
     /* T_D_DOCK_SPACE    */ { L"Space-aware Live Dock", L"\u7a7a\u95f4\u611f\u77e5\u5b9e\u65f6\u7a0b\u5e8f\u575e" },
     /* T_D_DOCK_SPACE_H  */ { L"mirror only apps on the current virtual desktop", L"\u4ec5\u663e\u793a\u5f53\u524d\u865a\u62df\u684c\u9762\u4e0a\u8fd0\u884c\u7684\u5e94\u7528" },
+    /* T_D_AUTOLOC       */ { L"Auto-allow all location", L"\u81ea\u52a8\u5141\u8bb8\u6240\u6709\u4f4d\u7f6e\u6743\u9650" },
+    /* T_D_AUTOLOC_H     */ { L"automatically allow Windows location access for all apps", L"\u81ea\u52a8\u4e3a\u6240\u6709\u5e94\u7528\u5141\u8bb8 Windows \u4f4d\u7f6e\u8bbf\u95ee" },
+    /* T_D_NETREPAIR     */ { L"Repair internet connection", L"\u4fee\u590d\u7f51\u7edc\u8fde\u63a5" },
+    /* T_D_NETREPAIR_H   */ { L"flush DNS, renew DHCP, reset Winsock/TCP-IP & check online", L"\u5237\u65b0 DNS\u3001\u7eed\u79df IP\u3001\u91cd\u7f6e\u7f51\u7edc\u6808\u5e76\u68c0\u6d4b\u8054\u7f51" },
     /* T_A_TOUR          */ { L"Open Tutorial & Walkthrough (F2)", L"\u6253\u5f00\u4ea4\u4e92\u5f0f\u6559\u7a0b (F2)" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
@@ -15896,7 +16295,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == 11) { KillTimer(h, 11); if (g_hot >= 0 && g_hot < (int)g_icons.size() && g_icons[g_hot].dir) PeekShow(h, g_hot); }   // 4.33.0: the hover held: show the folder peek
         else if (w == 13) DeskFadeTick(h);                     // 4.34.0: one frame of the desktop crossfade
         else if (w == 14) FenceRollTick(h);                    // 4.34.0: one frame of the eased fence roll
-        else if (w == 9) { AutoThemeCheck(); RuleTimeTick(); }     // 4.30.0: auto light/dark by time, 4.35.0: the rules' hours
+        else if (w == 9) { AutoThemeCheck(); RuleTimeTick(); if (g_autoAllowLocation) LocationAllowAll(false); }     // 4.30.0: auto light/dark by time, 4.35.0: the rules' hours, 4.64.0: keep location allowed
     }
     return 0;
     case 0x0320:      // WM_DWMCOLORIZATIONCOLORCHANGED: the Windows accent colour changed
@@ -18221,6 +18620,41 @@ static void VolumeMenu(HWND h) {
     else if (c == 4) ShellExecuteW(nullptr, L"open", L"mmsys.cpl", nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+// ---- 4.64.0: the network indicator's right-click menu (internet repair + auto-allow location + Windows network settings)
+static void NetworkMenu(HWND h) {
+    HMENU m = CreatePopupMenu();
+    const wchar_t* st = g_netKind == 1 ? L"Status: Connected (Wi-Fi)" : (g_netKind == 2 ? L"Status: Connected (Ethernet)" : L"Status: Offline / No gateway");
+    AppendMenuW(m, MF_STRING | MF_GRAYED, 0, st);
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    bool busy = InterlockedCompareExchange(&g_netRepairBusy, 0, 0) != 0;
+    AppendMenuW(m, MF_STRING | (busy ? MF_GRAYED : 0), 1, busy ? L"Repairing internet connection..." : L"Repair internet connection");
+    AppendMenuW(m, MF_STRING, 2, L"Full network reset (as Administrator)");
+    AppendMenuW(m, MF_STRING, 3, L"Flush DNS cache");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_autoAllowLocation ? MF_CHECKED : 0), 4, L"Auto-allow all location");
+    AppendMenuW(m, MF_STRING, 5, L"Allow all location permissions now");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, 6, L"Network & Internet settings");
+    AppendMenuW(m, MF_STRING, 7, L"Network connections (ncpa.cpl)");
+    SetForegroundWindow(h);
+    g_barModal = true;
+    int c = TrackBarMenu(m, h, LayoutRight(g_scrW).net.left);
+    PostMessageW(h, WM_NULL, 0, 0); DestroyMenu(m);
+    g_barModal = false;
+    if (c == 1) NetRepairStart(false);
+    else if (c == 2) NetRepairElevated();
+    else if (c == 3) NetFlushDnsOnly();
+    else if (c == 4) LocationToggleAuto(true);
+    else if (c == 5) {
+        LocationAllowResult r = LocationAllowAll(true);
+        TipShow(L"All location permissions allowed",
+                L"Allowed " + std::to_wstring(r.allowedKeys) + L" location entries" + (r.hklmOk ? L" (user + system)." : L" (current user)."),
+                0, false, nullptr, 0, nullptr);
+    }
+    else if (c == 6) ShellExecuteW(nullptr, L"open", L"ms-settings:network-status", nullptr, nullptr, SW_SHOWNORMAL);
+    else if (c == 7) ShellExecuteW(nullptr, L"open", L"ncpa.cpl", nullptr, nullptr, SW_SHOWNORMAL);
+}
+
 // ---- 4.40.0: the clock's right-click menu. A check against an NTP server, the correction it measured, and
 // the PC's time zones (the same list the Windows settings page shows, with the current one checked).
 static void ClockMenu(HWND h) {
@@ -18616,6 +19050,8 @@ static void BarContextMenu(HWND h, int mon = 0) {
     AppendMenuW(pm, MF_STRING | (AutoStartEnabled() ? MF_CHECKED : 0), 69, L"Launch on Windows startup");
     AppendMenuW(pm, MF_STRING | (g_ctrlVolAdjust ? MF_CHECKED : 0), 70, L"Volume adjust with Ctrl+Left / Right arrows");
     AppendMenuW(pm, MF_STRING | (g_searchOnLaunch ? MF_CHECKED : 0), 71, L"Focus search automatically on launch");
+    AppendMenuW(pm, MF_STRING | (g_autoAllowLocation ? MF_CHECKED : 0), 72, L"Auto-allow all location permissions");
+    AppendMenuW(pm, MF_STRING, 73, L"Repair internet connection");
     AppendMenuW(pm, MF_STRING, 57, L"Comprehensive Tutorial & Walkthrough\tF2");   // 4.34.0 / 4.47.0: walkthrough & live settings
     AppendMenuW(pm, MF_STRING, 59, L"Window rules (always on top, opacity, desktop)\u2026\tWin+Shift+R");   // 4.31.0 (moved off 57 for the tour)
 
@@ -18787,6 +19223,8 @@ static void BarContextMenu(HWND h, int mon = 0) {
     else if (c == 69) { AutoStartSet(!AutoStartEnabled()); }
     else if (c == 70) { g_ctrlVolAdjust = !g_ctrlVolAdjust; RegSetDword(L"CtrlVolAdjust", g_ctrlVolAdjust ? 1 : 0); }
     else if (c == 71) { g_searchOnLaunch = !g_searchOnLaunch; RegSetDword(L"SearchOnLaunch", g_searchOnLaunch ? 1 : 0); }
+    else if (c == 72) LocationToggleAuto(true);
+    else if (c == 73) NetRepairStart(false);
     else if (c == 57) ShowTour();   // 4.34.0
     else if (c == 59) ShowRules();                                   // 4.31.0: per-program window rules
     else if (c == 5) ShowSnap(prevFg);
@@ -19345,6 +19783,8 @@ static const SetRow ST_ROWS[3][28] = {
         { T_D_DOCK_STYLE,   T_D_DOCK_STYLE_H,   3, 4 }, // 4.58.0: ExtraDock visual theme
         { T_D_DOCK_EDGE,    T_D_DOCK_EDGE_H,    3, 4 }, // 4.58.0: ExtraDock 4-edge screen snapping
         { T_D_DOCK_SPACE,   T_D_DOCK_SPACE_H,   0, 0 }, // 4.58.0: ExtraDock space-aware Live Dock
+        { T_D_AUTOLOC,      T_D_AUTOLOC_H,      0, 0 }, // 4.64.0: Auto-allow all Windows location permissions
+        { T_D_NETREPAIR,    T_D_NETREPAIR_H,    1, 0 }, // 4.64.0: Internet repair button
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
@@ -19472,6 +19912,7 @@ static int ST_Value(int tab, int row) {
         if (row == 21) return DockGetStyle();
         if (row == 22) return DockGetEdge();
         if (row == 23) return DockGetSpaceAware() ? 1 : 0;
+        if (row == 24) return g_autoAllowLocation ? 1 : 0;
     }
     return 0;
 }
@@ -19508,6 +19949,7 @@ static void ST_ApplyToggle(int tab, int row) {
         case 17: g_ctrlVolAdjust = !g_ctrlVolAdjust; RegSetDword(L"CtrlVolAdjust", g_ctrlVolAdjust ? 1 : 0); break;
         case 20: g_remoteServerOn = !g_remoteServerOn; RegSetDword(L"RemoteCompanion", g_remoteServerOn ? 1 : 0); if (g_remoteServerOn) RemoteServerStart(); else RemoteServerStop(); break;
         case 23: DockSetSpaceAware(!DockGetSpaceAware()); break;
+        case 24: LocationToggleAuto(true); break;
         }
     }
 }
@@ -19556,6 +19998,7 @@ static void ST_Run(int tab, int row) {
     const SetRow& setting = ST_ROWS[tab][row];
     if (setting.label == T_TRANSLATE) { ShowTranslate(); return; }
     if (setting.label == T_G_FM_PICK) { ChooseCustomFileManager(g_setWnd); return; }
+    if (setting.label == T_D_NETREPAIR) { NetRepairStart(false); return; }
     if (tab == 2 && row >= 6 && row <= 8) {                   // 4.36.0: the cache section - icons, thumbnails, both
         static const int kinds[3] = { 1, 2, 3 };
         g_cacheFlushedRow = row;
@@ -20393,6 +20836,55 @@ static bool WifiSetRadio(bool on) {                  // may need the right to ch
     WlanCloseHandle(hc, nullptr);
     return r == ERROR_SUCCESS;
 }
+static bool NetRepairReconnectWifi(std::wstring& detail) {  // thread-safe WLAN check/reconnect for background internet repair
+    HANDLE hc = nullptr; DWORD ver = 0;
+    if (WlanOpenHandle(2, nullptr, &ver, &hc) != ERROR_SUCCESS) return false;
+    PWLAN_INTERFACE_INFO_LIST il = nullptr;
+    bool acted = false;
+    if (WlanEnumInterfaces(hc, nullptr, &il) == ERROR_SUCCESS && il) {
+        if (il->dwNumberOfItems > 0) {
+            GUID guid = il->InterfaceInfo[0].InterfaceGuid;
+            WLAN_INTERFACE_STATE state = il->InterfaceInfo[0].isState;
+            // Ensure software radio is turned ON
+            DWORD sz = 0; WLAN_RADIO_STATE* rs = nullptr;
+            bool radioOff = false;
+            if (WlanQueryInterface(hc, &guid, wlan_intf_opcode_radio_state, nullptr, &sz, (PVOID*)&rs, nullptr) == ERROR_SUCCESS && rs) {
+                if (rs->dwNumberOfPhys > 0 && rs->PhyRadioState[0].dot11SoftwareRadioState == dot11_radio_state_off) radioOff = true;
+                WlanFreeMemory(rs);
+            }
+            if (radioOff) {
+                WLAN_PHY_RADIO_STATE ps = {}; ps.dwPhyIndex = 0; ps.dot11SoftwareRadioState = dot11_radio_state_on;
+                if (WlanSetInterface(hc, &guid, wlan_intf_opcode_radio_state, sizeof(ps), &ps, nullptr) == ERROR_SUCCESS) {
+                    acted = true; detail = L"Turned Wi-Fi software radio ON"; Sleep(500);
+                }
+            }
+            if (state != wlan_interface_state_connected) {
+                PWLAN_PROFILE_INFO_LIST pl = nullptr;
+                if (WlanGetProfileList(hc, &guid, nullptr, &pl) == ERROR_SUCCESS && pl) {
+                    if (pl->dwNumberOfItems > 0) {
+                        std::wstring prof = pl->ProfileInfo[0].strProfileName;
+                        WLAN_CONNECTION_PARAMETERS cp = {};
+                        cp.wlanConnectionMode = wlan_connection_mode_profile;
+                        cp.strProfile = prof.c_str();
+                        cp.dot11BssType = dot11_BSS_type_any;
+                        if (WlanConnect(hc, &guid, &cp, nullptr) == ERROR_SUCCESS) {
+                            acted = true;
+                            if (!detail.empty()) detail += L"; ";
+                            detail += L"Reconnecting to saved profile \"" + prof + L"\"";
+                            Sleep(900);
+                        }
+                    }
+                    WlanFreeMemory(pl);
+                }
+            } else if (detail.empty()) {
+                detail = L"Wi-Fi adapter already connected";
+            }
+        }
+        WlanFreeMemory(il);
+    }
+    WlanCloseHandle(hc, nullptr);
+    return acted;
+}
 static void VolSetPct(int pct) {
     if (!VolAttach()) return;
     if (pct < 0) pct = 0; if (pct > 100) pct = 100;
@@ -20496,8 +20988,9 @@ static int QsW()     { return imin(QS_MAX_W, imax(QS_MIN_W, g_qsUserW > 0 ? g_qs
 static int QsTrkX1() { return QsW() - 64; }
 static int QsCols()  { int w = QsW(); return w >= 560 ? 4 : (w >= 400 ? 3 : 2); }
 static int QsTileW() { return (QsW() - 24 - (QsCols() - 1) * QS_TGAP) / QsCols(); }
+static const int QS_TILES = 8;
 static int QsWifiRows() { return (g_wifi.present && !g_wifi.radioOff) ? imin(5, (int)g_wifiNets.size()) : 0; }
-static int QsTileRows(){ return (6 + QsCols() - 1) / QsCols(); }
+static int QsTileRows(){ return (QS_TILES + QsCols() - 1) / QsCols(); }
 static int QsVolY()   { return QS_TY + QsTileRows() * (QS_TH + QS_TGAP) + 14; }
 static int QsBrY()    { return QsVolY() + 44 + QsMixerH(); }
 static int QsMediaY() { return QsBrY() + 88; }
@@ -20544,7 +21037,7 @@ static int QsHit(int x, int y) {
         for (int i = 0; i < 2; ++i) { RECT r = QsPwBtn(i); if (PtInRect(&r, p)) return 60 + i; }
         return -1;
     }
-    for (int i = 0; i < 6; ++i) { RECT r = QsTile(i); if (PtInRect(&r, p)) return 10 + i; }
+    for (int i = 0; i < QS_TILES; ++i) { RECT r = QsTile(i); if (PtInRect(&r, p)) return 10 + i; }
     if (y >= QsVolY() + 4 && y < QsVolY() + 40) {
         if (x >= 12 && x < 52) return 20;
         if (x >= QS_TRK_X0 - 8 && x <= QsTrkX1() + 8) return 21;
@@ -20570,7 +21063,7 @@ static int QsHit(int x, int y) {
 static void QsNavList(std::vector<int>& v) {
     v.clear();
     if (g_qsPwMode) { v.push_back(62); v.push_back(60); v.push_back(61); return; }
-    for (int i = 0; i < 6; ++i) v.push_back(10 + i);
+    for (int i = 0; i < QS_TILES; ++i) v.push_back(10 + i);
     v.push_back(20); v.push_back(21);
     if (g_brState == 1) v.push_back(31);
     for (int i = 0; i < 3; ++i) v.push_back(32 + i);
@@ -20680,6 +21173,8 @@ static void QsClick(HWND h, int hit) {
     case 13: SetWindowsAppMode(WindowsUsesLight() ? false : true); RefreshTheme(); break;
     case 14: ToggleBarTransparency(); break;
     case 15: ToggleNightLight(); InvalidateRect(h, nullptr, FALSE); break;
+    case 16: LocationToggleAuto(true); InvalidateRect(h, nullptr, FALSE); break;
+    case 17: NetRepairStart(false); InvalidateRect(h, nullptr, FALSE); break;
     case 20: VolToggleMute(); PollIndicators(false); break;
     case 22:                                                    // 4.51.0: toggle volume mixer
         g_qsMixerOpen = !g_qsMixerOpen;
@@ -20875,14 +21370,17 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             struct Tile { const wchar_t* gl; const wchar_t* label; std::wstring sub; bool on; };
             std::wstring wifiSub = !g_wifi.present ? L"Not available" : (g_wifi.radioOff ? L"Off" : (g_wifi.connected ? g_wifi.ssid : L"Not connected"));
-            Tile tiles[6] = {
+            bool netBusy = InterlockedCompareExchange(&g_netRepairBusy, 0, 0) != 0;
+            Tile tiles[QS_TILES] = {
                 { L"\uE701", L"Wi-Fi", wifiSub, g_wifi.present && g_wifi.connected && !g_wifi.radioOff },
                 { L"\uE702", L"Bluetooth", L"Settings", false },
                 { L"\uE709", L"Airplane", L"Settings", false },
                 { L"\uE790", L"Dark mode", WindowsUsesLight() ? L"Off" : L"On", !WindowsUsesLight() },
                 { L"\uE7F4", L"Transparency", g_barOpacity < 100 ? L"On" : L"Off", g_barOpacity < 100 },
-                { L"\uE708", L"Night light", g_nightLight ? L"On" : L"Off", g_nightLight } };
-            for (int i = 0; i < 6; ++i) {
+                { L"\uE708", L"Night light", g_nightLight ? L"On" : L"Off", g_nightLight },
+                { L"\uE707", L"Location", g_autoAllowLocation ? L"Auto-allow" : L"Manual", g_autoAllowLocation },
+                { L"\uE90F", L"Net repair", netBusy ? L"Repairing..." : L"Fix internet", netBusy } };
+            for (int i = 0; i < QS_TILES; ++i) {
                 RECT tr = QsTile(i); int tw = tr.right - tr.left; bool hot = g_qsHot == 10 + i || g_qsKey == 10 + i, on = tiles[i].on;
                 FillRectC(g, on ? C_ACCENT : (hot ? C_HOVER : C_CONTROL), tr.left, tr.top, tw, QS_TH);
                 COLORREF fg = on ? RGB(0x20, 0x20, 0x20) : C_TEXT, sf = on ? RGB(0x20, 0x20, 0x20) : C_MUTED;
@@ -20991,6 +21489,7 @@ static void RightClick(HWND h, int rz, bool rightBtn) {
     }
     if (rightBtn) {
         if (rz == 1) VolumeMenu(h);
+        else if (rz == 2) NetworkMenu(h);               // 4.64.0: right-click the network icon: internet repair & location
         else if (rz == 4) ClockMenu(h);                 // 4.40.0: right-click the clock: time sync and the time zone (the notification center is Win+N and the taskbar menu)
         else if (rz == 5) EnsureWeather();
         else BarContextMenu(h);
@@ -28977,6 +29476,19 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_SCGUIDE: ShowShortcutGuide(); return 0;                        // async Win+? shortcut guide
     case WM_APP_INSTOFF: InstantPower(0); return 0;                            // 4.54.0: Ctrl+Shift+T
     case WM_APP_INSTRST: InstantPower(1); return 0;                            // 4.54.0: Ctrl+Shift+R
+    case WM_APP_NETREPAIR: {                                                   // 4.64.0: background internet repair completed
+        NetRepairReport* rep = (NetRepairReport*)l;
+        PollIndicators(true);
+        WifiRefresh();
+        InvalidateBar();
+        if (g_qsWnd && IsWindowVisible(g_qsWnd)) InvalidateRect(g_qsWnd, nullptr, FALSE);
+        if (rep) {
+            std::wstring title = rep->online ? L"Internet repair complete" : L"Internet repair finished";
+            TipShow(title, rep->summary, 0, false, nullptr, 0, nullptr);
+            NotifAdd(L"StarDesktop", title, rep->summary, nullptr, rep->online ? NIIF_INFO : NIIF_WARNING, nullptr);
+            delete rep;
+        }
+        return 0; }
     case WM_APP_SECREBUILD: SecRebuild(); return 0;
     case WM_CLIPBOARDUPDATE: ReadClipboardHistory(h); if (g_islandOn) IslandShowHud(5, 0); return 0;
     case WM_DPICHANGED: {
@@ -31769,10 +32281,10 @@ static int RunSelfTest() {
         STCheck(QsPower(0).bottom <= QsOutH() && QsPower(0).top >= QsMediaY(), L"the power row is anchored to the bottom of the flyout",
                 std::to_wstring(QsPower(0).top) + L".." + std::to_wstring(QsPower(0).bottom) + L" of " + std::to_wstring(QsOutH()));
         STCheck(QsWifiShown() == 0 || QsWifiRow(QsWifiShown() - 1).bottom <= QsPower(0).top, L"saved networks stop above the power row", L"");
-        STCheck(QsTile(5).bottom <= QsVolY(), L"the tile grid clears the volume row", L"");
+        STCheck(QsTile(QS_TILES - 1).bottom <= QsVolY(), L"the tile grid clears the volume row", L"");
         g_qsUserW = 620;
-        STCheck(QsTile(5).right <= QsW() && QsTile(5).bottom <= QsVolY(), L"four columns still fit the width",
-                std::to_wstring(QsTile(5).right) + L" <= " + std::to_wstring(QsW()));
+        STCheck(QsTile(QS_TILES - 1).right <= QsW() && QsTile(QS_TILES - 1).bottom <= QsVolY(), L"four columns still fit the width",
+                std::to_wstring(QsTile(QS_TILES - 1).right) + L" <= " + std::to_wstring(QsW()));
         g_qsUserW = sqw; g_qsUserH = sqh;
 
         int slw = g_lkUserW, slh = g_lkUserH;
@@ -34354,6 +34866,63 @@ static int RunSelfTest() {
                       CwValue(L"screentime", dummyW, stVal) && !stVal.empty() &&
                       CwValue(L"topapp", dummyW, topVal) && !topVal.empty();
         STCheck(cw63Ok, L"4.63.0 Live widget tokens (%mic%, %usb%, %screentime%, %topapp%) expand cleanly", L"");
+
+        // ---- 4.64.0: Auto-allow all location & Internet repair
+        {
+            const std::wstring scratch = L"Software\\StarDesktop\\_SelfTestLocation";
+            auto writeDeny = [&](const std::wstring& kpath) {
+                HKEY hk = nullptr;
+                if (RegCreateKeyExW(HKEY_CURRENT_USER, kpath.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr, &hk, nullptr) == ERROR_SUCCESS) {
+                    static const wchar_t kDeny[] = L"Deny";
+                    RegSetValueExW(hk, L"Value", 0, REG_SZ, (const BYTE*)kDeny, (DWORD)sizeof(kDeny));
+                    RegCloseKey(hk);
+                }
+            };
+            auto readVal = [&](const std::wstring& kpath) -> std::wstring {
+                HKEY hk = nullptr; std::wstring out;
+                if (RegOpenKeyExW(HKEY_CURRENT_USER, kpath.c_str(), 0, KEY_READ, &hk) == ERROR_SUCCESS) {
+                    wchar_t b[64] = {}; DWORD cb = sizeof(b), ty = 0;
+                    if (RegQueryValueExW(hk, L"Value", nullptr, &ty, (BYTE*)b, &cb) == ERROR_SUCCESS && ty == REG_SZ) out = b;
+                    RegCloseKey(hk);
+                }
+                return out;
+            };
+            writeDeny(scratch);
+            writeDeny(scratch + L"\\TestPackagedApp");
+            writeDeny(scratch + L"\\NonPackaged");
+            writeDeny(scratch + L"\\NonPackaged\\C:#Tools#TestApp.exe");
+            LocationAllowResult lr = {};
+            bool treeOk = LocationAllowConsentTree(HKEY_CURRENT_USER, scratch, lr);
+            bool allAllowed = treeOk &&
+                              readVal(scratch) == L"Allow" &&
+                              readVal(scratch + L"\\TestPackagedApp") == L"Allow" &&
+                              readVal(scratch + L"\\NonPackaged") == L"Allow" &&
+                              readVal(scratch + L"\\NonPackaged\\C:#Tools#TestApp.exe") == L"Allow";
+            RegDeleteTreeW(HKEY_CURRENT_USER, scratch.c_str());
+            STCheck(allAllowed, L"4.64.0 Auto-allow location updates root, packaged, and NonPackaged app keys to Allow",
+                    std::to_wstring(lr.allowedKeys) + L" key(s) allowed");
+        }
+        {
+            bool aliasOk = LcAlias(L"loc") == L"location" && LcAlias(L"allowlocation") == L"location" &&
+                           LcAlias(L"netrepair") == L"repair" && LcAlias(L"fixinternet") == L"repair";
+            NetRepairReport rep = {};
+            rep.online = true; rep.rttMs = 18; rep.okSteps = 2; rep.totalSteps = 2;
+            rep.summary = L"Online (18 ms) — 2/2 repair steps succeeded.";
+            rep.steps.push_back({ L"Flush DNS cache", L"OK", L"ipconfig.exe /flushdns", true });
+            std::wstring txt = NetRepairFormatReport(rep);
+            bool repOk = txt.find(L"Flush DNS cache") != std::wstring::npos && txt.find(L"Online (18 ms)") != std::wstring::npos;
+            STCheck(aliasOk && repOk, L"4.64.0 Internet repair (:repair) and :location aliases & report formatting work", L"");
+        }
+        {
+            int locRow = -1, repRow = -1;
+            int nDesk = ST_RowCount(2);
+            for (int i = 0; i < nDesk; ++i) {
+                if (ST_ROWS[2][i].label == T_D_AUTOLOC) locRow = i;
+                if (ST_ROWS[2][i].label == T_D_NETREPAIR) repRow = i;
+            }
+            STCheck(locRow >= 0 && repRow >= 0 && ST_ROWS[2][locRow].type == 0 && ST_ROWS[2][repRow].type == 1,
+                    L"4.64.0 Settings Desktop tab exposes Auto-allow location toggle and Internet repair button", L"");
+        }
     }
 
     // ---- hotkeys
@@ -34751,6 +35320,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_smoothScroll = RegGetDword(L"SmoothScroll", 1) != 0;
     g_searchOnLaunch = RegGetDword(L"SearchOnLaunch", 1) != 0;
     g_ctrlVolAdjust = RegGetDword(L"CtrlVolAdjust", 1) != 0;
+    g_autoAllowLocation = RegGetDword(L"AutoAllowLocation", 1) != 0;       // 4.64.0: auto-allow all Windows location permissions
+    if (g_autoAllowLocation) LocationAllowAll(true);
     LoadPins(); SeedDefaultPins();
     LoadBarMenus();                        // taskbar menus (buttons that open a list) and folder menus
     BuildMenuEntries();

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0"><img src="https://img.shields.io/badge/release-v4.63.0-blue?style=flat-square" alt="Release v4.63.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.64.0"><img src="https://img.shields.io/badge/release-v4.64.0-blue?style=flat-square" alt="Release v4.64.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.63.0`)
+## Download (`v4.64.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.64.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.63.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `6d145a3539a14e4bbc1b02872ecacd94cf8ef568fd08eace8bbf41900fb5aced` |
-| [`StarDesktop-Portable-4.63.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.63.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `3de36ee6e51bc908e2dd305171160bf31c37620d51147366ec7efd2d1963956f` |
+| [`StarDesktop-Setup-4.64.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.64.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `100ff997b4439415d80d47b680ff932d80d9e5d63c3b8c25c38345e1f885bcfb` |
+| [`StarDesktop-Portable-4.64.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.64.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `c796bff382f8a6f1fde09603c661af63cc2c14ece65675d42d700dbc77b1330e` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -38,12 +38,14 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **Native Direct NTFS MFT File Search (`4.61+`):** Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`) and tracks live file changes incrementally via the USN Journal (`FSCTL_READ_USN_JOURNAL`) — no voidtools Everything service or external DLL required. Automatic Fast Scan fallback on non-NTFS drives or standard user sessions.
 - **Powerful Search & Launcher (`Alt+Space` / `Win+S` / `Win+Q`):**
   - Operators: `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:docs`, `!exclude`, `size:>100mb`, `size:<1gb`, `dm:today|yesterday|thisweek|thismonth|thisyear|YYYY-MM-DD`, wildcards (`*`, `?`), and typo-tolerant fuzzy matching (`chrmoe` → `chrome.exe`, `ntpd` → `notepad.exe`).
-  - Built-in calculator with history, unit/currency converter, color preview, Command Prompt (`>`) & PowerShell (`>>`) runner, clipboard history, notes, process killer, window switcher, and colon commands (`:frequent`, `:diag`, `:usb`, `:screentime`, `:mic`, `:uninstall`, `:gallery`, `:backup`, `:restore`).
+  - Built-in calculator with history, unit/currency converter, color preview, Command Prompt (`>`) & PowerShell (`>>`) runner, clipboard history, notes, process killer, window switcher, and colon commands (`:repair`, `:location`, `:frequent`, `:diag`, `:usb`, `:screentime`, `:mic`, `:uninstall`, `:gallery`, `:backup`, `:restore`).
 - **7 Start Menu Layouts (`Win+Shift+U`):** Classic, Metro Live Tiles, Windows 7 (OpenShell style), Windows XP, Windows Vista, Windows 11 centered card, and Windows 10 Live Tiles — switchable in place without reopening.
 - **Customizable Multi-Monitor Taskbars & ExtraDock:** Dock to any screen edge, real Acrylic blur-behind (`SetWindowCompositionAttribute`), grouped window buttons with grid hover previews, custom nested taskbar menus & live folder menus, jump lists, per-monitor themes/accents, notification center (`Win+N`), quick settings (`Win+A`), and resizable flyouts.
 - **Desktop, Fences, Launchpad & Mission Control:** Real shell desktop icons with Quick Look (`Space`), 4-page Desktop Fences with per-page wallpapers, Launchpad app grid (`Win+Shift+B`), Mission Control (`Win+Shift+W`), custom Snap Zones (`Win+Z`), and per-app/per-window rules (`Win+Shift+R`).
 - **Dynamic Island / Taskbar Notch & Glass Desktop Widgets (`Win+W`):** Visual 2×4 Add Widget picker with Dark Glass, Liquid Glass, and Candy Glass surfaces, `:gallery` widget pack (`network.ini`, `battery.ini`, `calendar.ini`, `screentime.ini`, `usb.ini`), live tokens (`%net%`, `%battery%`, `%mic%`, `%usb%`, `%screentime%`, `%topapp%`, `%media%`, `%weather%`, `%focus%`, `%week%`, `%doy%`, `%daysleft%`), and custom `.ini` widget skins.
-- **Privacy & System Utilities (`4.63.0`):**
+- **Privacy, Location & Network Utilities (`4.63–4.64`):**
+  - **Auto-Allow All Location (`:location` / `:allowlocation`):** Automatically enables Windows Location access (`CapabilityAccessManager\ConsentStore\location`, `\NonPackaged`, all packaged & desktop app subkeys, legacy `DeviceAccess\Global` keys, and `lfsvc` when elevated) on startup and periodically in the background. Toggleable from Quick Settings (`Win+A`), Settings → Desktop, taskbar/network menus, or `:location on|off`.
+  - **Internet Repair (`:repair` / `:netrepair` / `:fixinternet`):** One-click non-blocking network repair from the launcher, Quick Settings, Settings → Desktop, or the taskbar network icon right-click menu. Flushes and registers DNS, releases and renews DHCP leases, clears ARP and resets Winsock/TCP-IP/WinHTTP proxy when elevated (plus a one-click elevated **Full network reset** option), ensures Wi-Fi radio is enabled and reconnects saved profiles, and verifies live connectivity (`1.1.1.1:443` / `8.8.8.8:53`) with a copyable report.
   - **Password-manager-aware clipboard history (`Win+V`):** Respects `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, and `Clipboard Viewer Ignore`, and ignores copies from 1Password, Bitwarden, KeePass/KeePassXC, Dashlane, LastPass, NordPass, Proton Pass, RoboForm, Enpass, and Keeper.
   - **USB Safe-Eject (`:usb` / `:eject`):** Safely locks, dismounts, and ejects removable drives without forcing busy volumes.
   - **Daily Screen Time Tracker (`:screentime`):** Tracks active foreground time per app (auto-pauses when idle ≥ 2 min) with daily persistence.
@@ -64,6 +66,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 | `? <query>` | Web search |
 | `clip`, `note <text>`, `kill <name>`, `w <title>` | Clipboard history, sticky notes, end process, switch window |
 | `:diag`, `:mft`, `:reindex`, `:frequent` | Live diagnostics & hotkey conflict report, MFT index stats, reindex, top opened files |
+| `:repair`, `:location [on\|off]` | Repair internet connection (DNS, DHCP, Winsock, TCP/IP, Wi-Fi), auto-allow all Windows location permissions |
 | `:usb`, `:screentime`, `:mic`, `:uninstall [name]` | Safe-eject USB drives, daily app screen time, toggle mic mute, search & uninstall apps |
 | `:gallery`, `:widget`, `:widgets`, `:notch`, `:remote` | Install gallery widgets, open widget picker, toggle panel/notch, open Wi-Fi Remote Deck (`:8973`) |
 | `:backup`, `:restore`, `:export`, `:import` | Full `HKCU\Software\StarDesktop` backup/restore or portable layout export/import |
