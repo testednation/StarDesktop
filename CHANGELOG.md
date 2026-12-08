@@ -1,5 +1,31 @@
 # StarDesktop changelog
 
+## 4.65.0
+- **System Repair & Maintenance Suite (`:sysrepair`, `:clean`, `:startupmgr`, `:audio`, `:ports`).**
+  - **Windows Health Repair (`:sysrepair`):** Background `DISM /Online /Cleanup-Image /RestoreHealth` + `sfc /scannow`, quick `DISM /CheckHealth`, and Windows Update `SoftwareDistribution\Download` cache reset (auto-elevates when not running as Administrator).
+  - **Disk & Temp Cleaner (`:clean` / `:cleanup`):** Scans User Temp, Windows Temp, DirectX Shader Cache, Explorer Thumbnail Cache, and Recycle Bin with exact reclaimable sizes and safe one-click cleanup.
+  - **Startup Manager (`:startupmgr`):** Enumerates `HKCU`/`HKLM` Run keys with Task Manager-compatible `StartupApproved\Run` enable/disable toggling.
+  - **Audio Device Quick-Switch (`:audio` + Volume icon right-click submenu):** Lists active Core Audio render endpoints and switches the default playback device in one click.
+  - **TCP Port & Process Inspector (`:ports [port|app]`):** Lists active listening/established TCP ports, PIDs, and owning executables via `GetExtendedTcpTable`, with safe process termination.
+- **Power-User Productivity & Shell Polish (`:awake`, `:pick`, `:pinclip`, `:ocr`).**
+  - **Keep-Awake / Caffeine Mode (`:awake [30m|2h|off]` + Battery right-click menu & `%awake%`):** Prevents display and PC sleep via `SetThreadExecutionState` with optional countdown timer.
+  - **Screen Color Picker & Pixel Ruler (`:pick` / `:eyedropper`):** Multi-monitor 11×11 zoomed loupe copying `#RRGGBB` (with RGB/HSL preview) on click and measuring pixel distances on right-drag.
+  - **Pin Clipboard Image (`:pinclip`):** Turns the current clipboard image into a frameless, draggable, resizable always-on-top reference overlay with scroll-wheel opacity and PNG save.
+  - **Quick WinRT OCR Text Grab (`:ocr`):** Drag-select any screen region to recognize and copy text using Windows' built-in WinRT `Windows.Media.Ocr.OcrEngine` (zero external DLLs).
+- **Network, Privacy & Security (`:dns`, `:firewall`, `:privacy`, `:proxy`, `:hosts`).**
+  - **DNS Quick Switcher (`:dns` + Network right-click submenu):** One-click switch between Automatic (DHCP), Cloudflare (`1.1.1.1`), Google (`8.8.8.8`), Quad9 (`9.9.9.9`), and AdGuard DNS.
+  - **Firewall Quick-Block (`:firewall [app]`):** Toggle outbound Windows Firewall block rules per running application.
+  - **Per-App Privacy Dashboard (`:privacy`):** View/toggle Location, Camera, and Microphone access and detect live active camera/mic apps (automatically driving the Dynamic Island privacy indicator dot).
+  - **System Proxy & Hosts (`:proxy`, `:hosts`):** Toggle Windows system proxy with live WinINet refresh, inspect active `hosts` mappings, and open `hosts` as Administrator.
+- **Window Management & Power (`:workspace`, `:power`, `:gamemode`, Battery right-click menu).**
+  - **Workspace Profiles (`:workspace [save|load|delete <name>]`):** Snapshots and restores open app executables, window rectangles, and maximized states.
+  - **Power Plan Switcher (`:power` + Battery icon right-click menu & `%power%`):** Lazy-loaded `powrprof.dll` power scheme switching (WinPE-safe).
+  - **Auto Game / Performance Mode (`:gamemode` & `%gamemode%`):** Automatically enables DND and High Performance power plan while fullscreen games run and restores when exited.
+- **Launcher & Search Upgrades (`in:<text>`, `b <query>`, `:hash`, `:imgconv`, file quick actions).**
+  - **File Content Grep (`in:<text>`):** Filter NTFS MFT search results by case-insensitive text inside files (e.g. `in:todo ext:cpp;md`).
+  - **Pure C++ SHA-256 (`:hash`) & Result Quick Actions:** Right-click any launcher file result for **Compute SHA-256 hash**, **Compress to .zip**, **Open Terminal here**, or **Convert image (PNG / JPEG / BMP)** via built-in GDI+ encoders (`:imgconv`).
+  - **Browser Bookmarks Search (`b <query>` / `:bookmarks`):** Searches local BrowserOS, Chrome, Edge, Brave, and Vivaldi bookmarks read-only.
+
 ## 4.64.0
 - **Auto-Allow All Location (`:location` / `:allowlocation`, Settings → Desktop, Quick Settings, Taskbar & Network menus).** Automatically sets Windows Location permissions to `Allow` on startup and periodically on the background timer across `HKCU` (and `HKLM` when elevated) `CapabilityAccessManager\ConsentStore\location`, `\NonPackaged`, all packaged and desktop app subkeys, legacy `DeviceAccess\Global` location keys, and the Windows Geolocation Service (`lfsvc`). Toggleable via `AutoAllowLocation` in Settings → Desktop, Quick Settings, taskbar/network right-click menus, or `:location on|off`.
 - **Internet Repair (`:repair` / `:netrepair` / `:fixinternet`, Quick Settings, Network right-click menu, Settings → Desktop).** Non-blocking background network repair pipeline that flushes and registers DNS (`ipconfig /flushdns`, `/registerdns`), releases and renews DHCP leases (`/release`, `/renew`), clears ARP cache and resets Winsock, TCP/IP, and WinHTTP proxy when elevated (with a one-click **Full network reset (as Administrator)** option when running unelevated), ensures Wi-Fi radio is enabled and reconnects saved profiles thread-safely, and verifies external connectivity (`1.1.1.1:443` / `8.8.8.8:53`) with toast + notification summary and a copyable step-by-step report.
