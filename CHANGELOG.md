@@ -1,5 +1,21 @@
 # StarDesktop changelog
 
+## 4.66.0
+- **Developer & Power-User Toolkit (`:b64`, `:url`, `:json`, `:case`, `:qr`, `:env`, `:services`, `:top`, `:trimmem`).**
+  - **Text & Data Transformers:** Instant Base64 encode/decode, URL percent-encode/decode, JSON pretty-print/minify, and `UPPER`/`lower`/`Title`/`camel`/`snake`/`kebab` case transforms from argument or clipboard.
+  - **Offline ISO/IEC 18004 QR Code Generator (`:qr`):** Pure C++ Reed-Solomon QR encoder (Versions 1–6) rendered as a crisp floating GDI+ card with one-click copy.
+  - **Environment Variable & PATH Inspector (`:env`):** Searches User & System environment variables and cleans missing/broken folders from User `PATH`.
+  - **Windows Services Manager (`:services`)** & **Process RAM Top / Memory Trimmer (`:top`, `:trimmem`):** Search & Start/Stop Windows services, rank processes by live working-set RAM, and safely trim working sets.
+- **Display, Monitor & Ergonomics (`:monitor`, `:mon`, `:dim`, `:spotlight`, `:eyebreak`).**
+  - **External Monitor DDC/CI Brightness & Input Switch (`:monitor` + Quick Settings slider fallback):** Lazy-loaded `dxva2.dll` hardware backlight control and VCP `0x60` HDMI/DisplayPort/USB-C input switching for desktop monitors.
+  - **Multi-Monitor Cursor Teleport & Lock (`:mon next|lock|unlock`), Screen Dimmer (`:dim`), Focus Spotlight (`:spotlight`), and 20-20-20 Eye-Break Reminder (`:eyebreak`).**
+- **Clipboard, Typing & Automation (`:plain`, `:expand`, `:timer`, `:tz`, `:automute`).**
+  - **Paste Plain Text (`:plain`), Global Text Expander (`:expand` with `%date%`/`%time%`/`%clip%`), Named Countdown Timers (`:timer` & `%timer%`), World Clock (`:tz`), and Auto-Mute on Lock (`:automute` via `WM_WTSSESSION_CHANGE`).**
+- **Storage, Files & Desktop Intelligence (`:disk`, `:dupes`, `:whoislocking`, `:organize`).**
+  - **Disk Largest Files Analyzer (`:disk`), Exact Duplicate Finder (`:dupes` via size + SHA-256), Restart Manager File Lock Inspector (`:whoislocking` + launcher right-click menu), and Desktop Auto-Organizer (`:organize` / `:organize undo` into Fences).**
+- **Network, Hardware & Diagnostics (`:lan`, `:wol`, `:ping`, `:hw`, `:wifipass`).**
+  - **LAN ARP Device Scanner & Wake-on-LAN (`:lan`, `:wol`), Live ICMP Ping (`:ping` & `%ping%`), Hardware/GPU/RAM/Storage/Battery Report (`:hw`), and Wi-Fi Password Reveal + Scannable Wi-Fi QR Code (`:wifipass` + Network menu).**
+
 ## 4.65.0
 - **System Repair & Maintenance Suite (`:sysrepair`, `:clean`, `:startupmgr`, `:audio`, `:ports`).**
   - **Windows Health Repair (`:sysrepair`):** Background `DISM /Online /Cleanup-Image /RestoreHealth` + `sfc /scannow`, quick `DISM /CheckHealth`, and Windows Update `SoftwareDistribution\Download` cache reset (auto-elevates when not running as Administrator).

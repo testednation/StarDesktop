@@ -1,2 +1,2 @@
-4.65.0
+4.66.0
 https://gitlab.com/ibay770/stardesktop/-/releases

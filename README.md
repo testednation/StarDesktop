@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.65.0"><img src="https://img.shields.io/badge/release-v4.65.0-blue?style=flat-square" alt="Release v4.65.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0"><img src="https://img.shields.io/badge/release-v4.66.0-blue?style=flat-square" alt="Release v4.66.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.65.0`)
+## Download (`v4.66.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.65.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.65.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.65.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `164a5fffd04e53fc60cee1182a7f4f4e0e39cd84bf0a2396da964c6d26b5014f` |
-| [`StarDesktop-Portable-4.65.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.65.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `52d3e88162373b1c6c93297c3020b4ced97dbe18435f887d5e2d3cd3c0202e3f` |
+| [`StarDesktop-Setup-4.66.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `d10f980054b45ec9a2075a91893380dd247cff0835ee1cd9f78044d6150f17ff` |
+| [`StarDesktop-Portable-4.66.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `3721fa176faa6470fd73810eeb1101dd5d5d861de9bc7ab652a60efe4b632080` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -42,14 +42,14 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **7 Start Menu Layouts (`Win+Shift+U`):** Classic, Metro Live Tiles, Windows 7 (OpenShell style), Windows XP, Windows Vista, Windows 11 centered card, and Windows 10 Live Tiles — switchable in place without reopening.
 - **Customizable Multi-Monitor Taskbars & ExtraDock:** Dock to any screen edge, real Acrylic blur-behind (`SetWindowCompositionAttribute`), grouped window buttons with grid hover previews, custom nested taskbar menus & live folder menus, jump lists, per-monitor themes/accents, notification center (`Win+N`), quick settings (`Win+A`), and resizable flyouts.
 - **Desktop, Fences, Launchpad & Mission Control:** Real shell desktop icons with Quick Look (`Space`), 4-page Desktop Fences with per-page wallpapers, Launchpad app grid (`Win+Shift+B`), Mission Control (`Win+Shift+W`), custom Snap Zones (`Win+Z`), and per-app/per-window rules (`Win+Shift+R`).
-- **Dynamic Island / Taskbar Notch & Glass Desktop Widgets (`Win+W`):** Visual 2×4 Add Widget picker with Dark Glass, Liquid Glass, and Candy Glass surfaces, `:gallery` widget pack (`network.ini`, `battery.ini`, `calendar.ini`, `screentime.ini`, `usb.ini`), live tokens (`%net%`, `%battery%`, `%mic%`, `%usb%`, `%screentime%`, `%topapp%`, `%awake%`, `%power%`, `%gamemode%`, `%location%`, `%media%`, `%weather%`, `%focus%`, `%week%`, `%doy%`, `%daysleft%`), and custom `.ini` widget skins.
-- **System, Privacy, Network & Productivity Suite (`4.63–4.65`):**
-  - **System Repair & Maintenance (`:sysrepair`, `:clean`, `:startupmgr`, `:audio`, `:ports`):** Background `DISM` + `SFC` health repair & Windows Update cache reset, temp/shader/thumbcache/Recycle Bin disk cleaner, Task Manager-compatible startup app toggle, one-click audio playback device switcher (also in Volume right-click menu), and live TCP port & PID inspector.
-  - **Power-User Tools (`:awake`, `:pick`, `:pinclip`, `:ocr`):** Keep-Awake / Caffeine timer, multi-monitor 11×11 zoomed Screen Color Picker & pixel ruler, always-on-top Pin Clipboard Image overlay with wheel opacity, and drag-select Windows WinRT OCR text grab.
-  - **Network, Privacy & Location (`:repair`, `:dns`, `:firewall`, `:privacy`, `:proxy`, `:hosts`, `:location`):** One-click non-blocking Internet Repair, DNS preset switcher (DHCP, Cloudflare, Google, Quad9, AdGuard), per-app outbound Windows Firewall blocker, CapabilityAccessManager Privacy Dashboard with live camera/mic Dynamic Island dot, system proxy & hosts viewer, and automatic Windows Location allow (`:location`).
-  - **Workspaces, Power Plans & Game Mode (`:workspace`, `:power`, `:gamemode`):** Save/restore open multi-monitor window layouts, switch Windows power plans from `:power` or the Battery right-click menu, and auto-boost DND + High Performance during fullscreen games.
-  - **Password-manager-aware clipboard history (`Win+V`):** Respects `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory`, and `Clipboard Viewer Ignore`, and ignores copies from 1Password, Bitwarden, KeePass/KeePassXC, Dashlane, LastPass, NordPass, Proton Pass, RoboForm, Enpass, and Keeper.
-  - **USB Safe-Eject (`:usb`), Screen Time (`:screentime`), Mic Mute (`:mic`), Quick Uninstaller (`:uninstall`), & Diagnostics (`:diag`).**
+- **Dynamic Island / Taskbar Notch & Glass Desktop Widgets (`Win+W`):** Visual 2×4 Add Widget picker with Dark Glass, Liquid Glass, and Candy Glass surfaces, `:gallery` widget pack (`network.ini`, `battery.ini`, `calendar.ini`, `screentime.ini`, `usb.ini`), live tokens (`%net%`, `%battery%`, `%mic%`, `%usb%`, `%screentime%`, `%topapp%`, `%awake%`, `%power%`, `%gamemode%`, `%location%`, `%timer%`, `%ping%`, `%media%`, `%weather%`, `%focus%`, `%week%`, `%doy%`, `%daysleft%`), and custom `.ini` widget skins.
+- **System, Developer, Privacy, Network & Display Suite (`4.63–4.66`):**
+  - **Developer & Power-User Toolkit (`:b64`, `:url`, `:json`, `:case`, `:qr`, `:env`, `:services`, `:top`, `:trimmem`):** Base64/URL/JSON/case transformers, pure C++ offline ISO/IEC 18004 QR code card generator, User/System env var & broken `PATH` cleaner, Windows Services start/stop manager, and live RAM top & working-set trimmer.
+  - **Display & Ergonomics (`:monitor`, `:mon`, `:dim`, `:spotlight`, `:eyebreak`):** External desktop monitor DDC/CI hardware brightness & VCP input switcher (wired into Quick Settings brightness slider fallback), multi-monitor cursor teleport/lock, click-through screen dimmer & Focus Spotlight behind the active window, and 20-20-20 eye-break reminders.
+  - **Clipboard, Timers & Automation (`:plain`, `:expand`, `:timer`, `:tz`, `:automute`, `Win+V`):** Plain-text paste, global abbreviation text expander (`;date`, `;time`, `;dt`, `;shrug` + custom rules), named countdown timers, 23-city World Clock, auto-mute on screen lock (`WTS_SESSION_LOCK`), and password-manager-aware clipboard history.
+  - **Storage & Desktop Intelligence (`:disk`, `:dupes`, `:whoislocking`, `:organize`):** Largest-files disk scanner, exact size + SHA-256 duplicate finder, Restart Manager file lock inspector (also on launcher right-click), and one-click Desktop Fence Auto-Organizer with undo.
+  - **System Repair, Network, Hardware & Location (`:repair`, `:sysrepair`, `:clean`, `:startupmgr`, `:audio`, `:ports`, `:dns`, `:firewall`, `:privacy`, `:proxy`, `:hosts`, `:lan`, `:wol`, `:ping`, `:hw`, `:wifipass`, `:location`):** Non-blocking Internet Repair, DISM/SFC health repair, disk cleaner, startup manager, audio & DNS & power plan switchers, TCP port inspector, LAN ARP scanner + Wake-on-LAN, ICMP ping monitor, hardware report, Wi-Fi password reveal + scannable Wi-Fi QR, Privacy Dashboard with live cam/mic Dynamic Island dot, and auto-allow Windows location.
+  - **Screen Tools & Workspaces (`:awake`, `:pick`, `:pinclip`, `:ocr`, `:workspace`, `:power`, `:gamemode`):** Keep-Awake timer, 11×11 zoomed Color Picker & pixel ruler, always-on-top Pin Clipboard Image, drag-select WinRT OCR text grab, multi-monitor window layout workspaces, and auto Game Mode.
 
 ---
 
@@ -66,6 +66,12 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 | `? <query>` | Web search |
 | `clip`, `note <text>`, `kill <name>`, `w <title>` | Clipboard history, sticky notes, end process, switch window |
 | `:diag`, `:mft`, `:reindex`, `:frequent` | Live diagnostics & hotkey conflict report, MFT index stats, reindex, top opened files |
+| `:b64`, `:url`, `:json`, `:case`, `:qr` | Base64/URL/JSON/case transforms & offline scannable QR code card |
+| `:env`, `:services`, `:top`, `:trimmem` | Env vars & broken PATH cleaner, Windows Services start/stop, RAM top & working-set trim |
+| `:monitor`, `:mon`, `:dim`, `:spotlight`, `:eyebreak` | External monitor DDC/CI brightness/input, cursor teleport/lock, dimmer/spotlight, 20-20-20 reminder |
+| `:plain`, `:expand`, `:timer`, `:tz`, `:automute` | Plain-text paste, global text expander, countdown timers, world clock, auto-mute on lock |
+| `:disk`, `:dupes`, `:whoislocking`, `:organize` | Largest files scanner, SHA-256 duplicate finder, file lock inspector, Desktop Fence organizer |
+| `:lan`, `:wol`, `:ping`, `:hw`, `:wifipass` | LAN ARP devices, Wake-on-LAN, ICMP ping latency, hardware report, Wi-Fi password & QR |
 | `:repair`, `:dns`, `:firewall`, `:proxy`, `:hosts` | Internet repair, DNS switcher, per-app firewall blocker, system proxy toggle, hosts file viewer |
 | `:sysrepair`, `:clean`, `:startupmgr`, `:audio`, `:ports` | DISM/SFC health repair, temp/cache disk cleaner, startup manager, audio output switch, TCP port inspector |
 | `:awake`, `:pick`, `:pinclip`, `:ocr` | Keep-Awake timer, screen color picker & pixel ruler, pin clipboard image on top, WinRT OCR text grab |

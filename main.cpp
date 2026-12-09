@@ -47,6 +47,7 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #include <wininet.h>
 #include <winioctl.h>     // native direct NTFS MFT / USN journal file search
 #include <winsvc.h>       // 4.64.0: Geolocation service (lfsvc) auto-allow location
+#include <intrin.h>       // 4.66.0: __cpuid hardware report
 #include <cstdio>
 #include <ctime>
 #include <climits>
@@ -175,6 +176,11 @@ extern "C" DWORD WINAPI WlanGetProfileList(HANDLE hClientHandle, CONST GUID* pIn
     Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanGetProfileList");
     return f ? f(hClientHandle, pInterfaceGuid, pReserved, ppProfileList) : (DWORD)ERROR_PROC_NOT_FOUND;
 }
+extern "C" DWORD WINAPI WlanGetProfile(HANDLE hClientHandle, CONST GUID* pInterfaceGuid, LPCWSTR strProfileName, PVOID pReserved, LPWSTR* pstrProfileXml, DWORD* pdwFlags, DWORD* pdwGrantedAccess) {
+    using Fn = DWORD (WINAPI *)(HANDLE, CONST GUID*, LPCWSTR, PVOID, LPWSTR*, DWORD*, DWORD*);
+    Fn f = SdPeGetFn<Fn>(SdPeLoadMod(g_sdPeWlan, L"wlanapi.dll"), "WlanGetProfile");
+    return f ? f(hClientHandle, pInterfaceGuid, strProfileName, pReserved, pstrProfileXml, pdwFlags, pdwGrantedAccess) : (DWORD)ERROR_PROC_NOT_FOUND;
+}
 extern "C" VOID WINAPI WlanFreeMemory(PVOID pMemory) {
     using Fn = VOID (WINAPI *)(PVOID);
     Fn f = SdPeGetFn<Fn>(g_sdPeWlan, "WlanFreeMemory");
@@ -281,6 +287,8 @@ static const UINT WM_APP_INSTRST   = WM_APP + 73;    // 4.54.0: Ctrl+Shift+R - i
 static const UINT WM_APP_NETREPAIR = WM_APP + 74;    // 4.64.0: background internet repair completed (lparam = NetRepairReport*)
 static const UINT WM_APP_SYSREPAIR = WM_APP + 75;    // 4.65.0: background Windows health repair completed
 static const UINT WM_APP_OCR_DONE  = WM_APP + 76;    // 4.65.0: background WinRT OCR grab completed (lparam = std::wstring*)
+static const UINT WM_APP_PING_DONE = WM_APP + 77;    // 4.66.0: background ICMP ping completed (lparam = PingReport*)
+static const UINT WM_APP_EXPAND    = WM_APP + 78;    // 4.66.0: async text expander trigger (wparam = trigLen, lparam = std::wstring*)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 static const UINT WM_APP_AUTOSEARCH = WM_APP + 32;   // Focus search edit and position cursor on launch
@@ -7194,6 +7202,1433 @@ static void ZipPathAction(const std::wstring& path) {
     TipShow(L"Compressing to ZIP", L"Creating " + FileNameOf(dst) + L" in the background...", 0, false, nullptr, 0, nullptr);
 }
 
+// ---- 4.66.0: Dev Transformers, Offline QR, Env/Services/Top/Trim, DDC/CI Monitor,
+//              Multi-Mon Teleport/Lock, Spotlight Dimmer, EyeBreak, Plain Paste, Text Expander,
+//              Timers/World Clock, Auto-Mute on Lock, Disk/Dupes/FileLock/Organize, LAN/WoL/Ping/HW/WiFiQR
+
+static std::wstring ReadClipboardTextW() {
+    std::wstring out;
+    if (!OpenClipboard(g_taskbar)) return out;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h) {
+        const wchar_t* p = (const wchar_t*)GlobalLock(h);
+        if (p) { size_t n = wcsnlen(p, 262144); out.assign(p, n); GlobalUnlock(h); }
+    }
+    CloseClipboard();
+    return out;
+}
+
+// 1.1 Text & Data Transformers (:b64, :url, :json, :case)
+static std::string B64Encode(const std::string& in) {
+    static const char* kT = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out; out.reserve(((in.size() + 2) / 3) * 4);
+    for (size_t i = 0; i < in.size(); i += 3) {
+        uint32_t v = ((uint8_t)in[i]) << 16;
+        if (i + 1 < in.size()) v |= ((uint8_t)in[i + 1]) << 8;
+        if (i + 2 < in.size()) v |= ((uint8_t)in[i + 2]);
+        out.push_back(kT[(v >> 18) & 63]);
+        out.push_back(kT[(v >> 12) & 63]);
+        out.push_back((i + 1 < in.size()) ? kT[(v >> 6) & 63] : '=');
+        out.push_back((i + 2 < in.size()) ? kT[v & 63] : '=');
+    }
+    return out;
+}
+
+static bool B64Decode(const std::string& in, std::string& out) {
+    out.clear();
+    std::string clean;
+    for (char c : in) if (c != ' ' && c != '\r' && c != '\n' && c != '\t') clean.push_back(c);
+    if (clean.empty() || (clean.size() % 4) != 0) return false;
+    auto val = [](char c) -> int {
+        if (c >= 'A' && c <= 'Z') return c - 'A';
+        if (c >= 'a' && c <= 'z') return c - 'a' + 26;
+        if (c >= '0' && c <= '9') return c - '0' + 52;
+        if (c == '+' || c == '-') return 62;
+        if (c == '/' || c == '_') return 63;
+        return -1;
+    };
+    for (size_t i = 0; i < clean.size(); i += 4) {
+        int a = val(clean[i]), b = val(clean[i + 1]);
+        int c = clean[i + 2] == '=' ? -2 : val(clean[i + 2]);
+        int d = clean[i + 3] == '=' ? -2 : val(clean[i + 3]);
+        if (a < 0 || b < 0 || c == -1 || d == -1) return false;
+        out.push_back((char)((a << 2) | (b >> 4)));
+        if (c >= 0) out.push_back((char)(((b & 15) << 4) | (c >> 2)));
+        if (d >= 0) out.push_back((char)(((c & 3) << 6) | d));
+    }
+    return true;
+}
+
+static std::string UrlEncode(const std::string& in) {
+    static const char* hx = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : in) {
+        if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.' || c == '~')
+            out.push_back((char)c);
+        else { out.push_back('%'); out.push_back(hx[c >> 4]); out.push_back(hx[c & 15]); }
+    }
+    return out;
+}
+
+static std::string UrlDecode(const std::string& in) {
+    auto hexv = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    std::string out;
+    for (size_t i = 0; i < in.size(); ++i) {
+        if (in[i] == '%' && i + 2 < in.size()) {
+            int h = hexv(in[i + 1]), l = hexv(in[i + 2]);
+            if (h >= 0 && l >= 0) { out.push_back((char)((h << 4) | l)); i += 2; continue; }
+        } else if (in[i] == '+') { out.push_back(' '); continue; }
+        out.push_back(in[i]);
+    }
+    return out;
+}
+
+static std::wstring JsonTransform(const std::wstring& in, bool pretty) {
+    std::wstring out; out.reserve(in.size() + 64);
+    bool inStr = false, esc = false;
+    int indent = 0;
+    auto nl = [&]() { out.push_back(L'\r'); out.push_back(L'\n'); for (int k = 0; k < indent * 2; ++k) out.push_back(L' '); };
+    for (size_t i = 0; i < in.size(); ++i) {
+        wchar_t c = in[i];
+        if (inStr) {
+            out.push_back(c);
+            if (esc) esc = false;
+            else if (c == L'\\') esc = true;
+            else if (c == L'"') inStr = false;
+            continue;
+        }
+        if (c == L' ' || c == L'\t' || c == L'\r' || c == L'\n') continue;
+        if (c == L'"') { inStr = true; out.push_back(c); }
+        else if (c == L'{' || c == L'[') {
+            out.push_back(c);
+            if (pretty) { ++indent; nl(); }
+        } else if (c == L'}' || c == L']') {
+            if (pretty) { if (indent > 0) --indent; nl(); }
+            out.push_back(c);
+        } else if (c == L',') {
+            out.push_back(c);
+            if (pretty) nl();
+        } else if (c == L':') {
+            out.push_back(c);
+            if (pretty) out.push_back(L' ');
+        } else {
+            out.push_back(c);
+        }
+    }
+    return out;
+}
+
+static std::vector<std::wstring> CaseSplitWords(const std::wstring& s) {
+    std::vector<std::wstring> words;
+    std::wstring cur;
+    for (size_t i = 0; i < s.size(); ++i) {
+        wchar_t c = s[i];
+        if (iswalnum(c)) {
+            if (iswupper(c) && !cur.empty() && iswlower(cur.back())) { words.push_back(Lower(cur)); cur.clear(); }
+            cur.push_back(c);
+        } else if (!cur.empty()) { words.push_back(Lower(cur)); cur.clear(); }
+    }
+    if (!cur.empty()) words.push_back(Lower(cur));
+    return words;
+}
+
+static std::wstring CaseToUpper(const std::wstring& s) { std::wstring r = s; for (auto& c : r) c = (wchar_t)towupper(c); return r; }
+static std::wstring CaseToTitle(const std::wstring& s) {
+    std::wstring r; bool cap = true;
+    for (wchar_t c : s) {
+        if (iswalnum(c)) { r.push_back(cap ? (wchar_t)towupper(c) : (wchar_t)towlower(c)); cap = false; }
+        else { r.push_back(c); cap = true; }
+    }
+    return r;
+}
+static std::wstring CaseToCamel(const std::wstring& s) {
+    auto w = CaseSplitWords(s); std::wstring r;
+    for (size_t i = 0; i < w.size(); ++i) {
+        if (w[i].empty()) continue;
+        std::wstring t = w[i];
+        if (i > 0) t[0] = (wchar_t)towupper(t[0]);
+        r += t;
+    }
+    return r;
+}
+static std::wstring CaseJoin(const std::wstring& s, wchar_t sep) {
+    auto w = CaseSplitWords(s); std::wstring r;
+    for (size_t i = 0; i < w.size(); ++i) { if (i) r.push_back(sep); r += w[i]; }
+    return r;
+}
+
+// 1.2 Pure C++ Offline ISO/IEC 18004 QR Code Encoder (Versions 1-6 ECC-L, up to 134 UTF-8 bytes) + Floating GDI+ Card
+struct QrMatrix { int size = 0; std::vector<uint8_t> mod; };
+
+static uint8_t QrGfMul(uint8_t a, uint8_t b) {
+    uint8_t p = 0;
+    for (int i = 0; i < 8; ++i) {
+        if (b & 1) p ^= a;
+        bool hi = (a & 0x80) != 0;
+        a <<= 1;
+        if (hi) a ^= 0x1D;
+        b >>= 1;
+    }
+    return p;
+}
+
+static std::vector<uint8_t> QrRsEcc(const uint8_t* data, size_t dataLen, int ecLen) {
+    std::vector<uint8_t> gen(ecLen + 1, 0);
+    gen[0] = 1;
+    uint8_t root = 1;
+    for (int i = 0; i < ecLen; ++i) {
+        for (int j = i + 1; j >= 1; --j) gen[j] = gen[j] ^ QrGfMul(gen[j - 1], root);
+        root = QrGfMul(root, 2);
+    }
+    std::vector<uint8_t> rem(ecLen, 0);
+    for (size_t i = 0; i < dataLen; ++i) {
+        uint8_t factor = data[i] ^ rem[0];
+        memmove(rem.data(), rem.data() + 1, (size_t)ecLen - 1);
+        rem[ecLen - 1] = 0;
+        for (int j = 0; j < ecLen; ++j) rem[j] ^= QrGfMul(gen[j + 1], factor);
+    }
+    return rem;
+}
+
+static bool QrEncodeUtf8(const std::string& text, QrMatrix& out) {
+    struct VerSpec { int ver, size, dataCw, ecPerBlk, blocks, align; };
+    static const VerSpec kVers[6] = {
+        { 1, 21,  19,  7, 1,  0 },
+        { 2, 25,  34, 10, 1, 18 },
+        { 3, 29,  55, 15, 1, 22 },
+        { 4, 33,  80, 20, 1, 26 },
+        { 5, 37, 108, 26, 1, 30 },
+        { 6, 41, 136, 18, 2, 34 },
+    };
+    const VerSpec* sp = nullptr;
+    for (const auto& v : kVers) if ((int)text.size() + 2 <= v.dataCw) { sp = &v; break; }
+    if (!sp) return false;
+
+    // Build bit stream: Byte mode (0100), 8-bit length, bytes, terminator, pad bytes 0xEC / 0x11
+    std::vector<uint8_t> bits;
+    auto pushBits = [&](uint32_t val, int n) { for (int i = n - 1; i >= 0; --i) bits.push_back((uint8_t)((val >> i) & 1)); };
+    pushBits(0x4, 4);
+    pushBits((uint32_t)text.size(), 8);
+    for (unsigned char c : text) pushBits(c, 8);
+    int maxBits = sp->dataCw * 8;
+    for (int i = 0; i < 4 && (int)bits.size() < maxBits; ++i) bits.push_back(0);
+    while ((bits.size() % 8) != 0) bits.push_back(0);
+    std::vector<uint8_t> dataCw;
+    for (size_t i = 0; i < bits.size(); i += 8) {
+        uint8_t b = 0; for (int k = 0; k < 8; ++k) b = (uint8_t)((b << 1) | bits[i + k]);
+        dataCw.push_back(b);
+    }
+    static const uint8_t pad[2] = { 0xEC, 0x11 };
+    for (int p = 0; (int)dataCw.size() < sp->dataCw; ++p) dataCw.push_back(pad[p & 1]);
+
+    // Split into blocks, compute RS ECC, and interleave
+    int blkData = sp->dataCw / sp->blocks;
+    std::vector<std::vector<uint8_t>> dBlks(sp->blocks), eBlks(sp->blocks);
+    for (int b = 0; b < sp->blocks; ++b) {
+        dBlks[b].assign(dataCw.begin() + b * blkData, dataCw.begin() + (b + 1) * blkData);
+        eBlks[b] = QrRsEcc(dBlks[b].data(), dBlks[b].size(), sp->ecPerBlk);
+    }
+    std::vector<uint8_t> finalCw;
+    for (int i = 0; i < blkData; ++i) for (int b = 0; b < sp->blocks; ++b) finalCw.push_back(dBlks[b][i]);
+    for (int i = 0; i < sp->ecPerBlk; ++i) for (int b = 0; b < sp->blocks; ++b) finalCw.push_back(eBlks[b][i]);
+
+    int S = sp->size;
+    std::vector<uint8_t> fn(S * S, 0), base(S * S, 0);
+    auto setFn = [&](int x, int y, uint8_t dark) {
+        if (x >= 0 && y >= 0 && x < S && y < S) { fn[y * S + x] = 1; base[y * S + x] = dark; }
+    };
+    auto finder = [&](int ox, int oy) {
+        for (int dy = -1; dy <= 7; ++dy) for (int dx = -1; dx <= 7; ++dx) {
+            bool dark = (dx >= 0 && dx <= 6 && dy >= 0 && dy <= 6) &&
+                        (dx == 0 || dx == 6 || dy == 0 || dy == 6 || (dx >= 2 && dx <= 4 && dy >= 2 && dy <= 4));
+            setFn(ox + dx, oy + dy, dark ? 1 : 0);
+        }
+    };
+    finder(0, 0); finder(S - 7, 0); finder(0, S - 7);
+    for (int i = 8; i < S - 8; ++i) { setFn(i, 6, (i & 1) == 0); setFn(6, i, (i & 1) == 0); }
+    if (sp->align > 0) {
+        int c = sp->align;
+        for (int dy = -2; dy <= 2; ++dy) for (int dx = -2; dx <= 2; ++dx)
+            setFn(c + dx, c + dy, (abs(dx) == 2 || abs(dy) == 2 || (dx == 0 && dy == 0)) ? 1 : 0);
+    }
+    // Reserve format info strips + dark module
+    for (int i = 0; i < 9; ++i) { if (!fn[8 * S + i]) setFn(i, 8, 0); if (!fn[i * S + 8]) setFn(8, i, 0); }
+    for (int i = 0; i < 8; ++i) { setFn(S - 1 - i, 8, 0); setFn(8, S - 1 - i, 0); }
+    setFn(8, S - 8, 1);
+
+    // Place data bits zig-zag bottom-right to top-left
+    size_t bitIdx = 0, totalBits = finalCw.size() * 8;
+    int dir = -1;
+    for (int x = S - 1; x >= 1; x -= 2) {
+        if (x == 6) --x;
+        for (int step = 0; step < S; ++step) {
+            int y = (dir < 0) ? (S - 1 - step) : step;
+            for (int dx = 0; dx < 2; ++dx) {
+                int cx = x - dx;
+                if (fn[y * S + cx]) continue;
+                uint8_t bit = 0;
+                if (bitIdx < totalBits) bit = (finalCw[bitIdx >> 3] >> (7 - (bitIdx & 7))) & 1;
+                ++bitIdx;
+                base[y * S + cx] = bit;
+            }
+        }
+        dir = -dir;
+    }
+
+    // Try all 8 masks and pick lowest penalty
+    static const uint16_t kFmtL[8] = { 0x77c4, 0x72f3, 0x7daa, 0x789d, 0x662f, 0x6318, 0x6c41, 0x6976 };
+    int bestPen = INT_MAX;
+    std::vector<uint8_t> best;
+    for (int m = 0; m < 8; ++m) {
+        std::vector<uint8_t> g = base;
+        for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) {
+            if (fn[y * S + x]) continue;
+            bool inv = false;
+            switch (m) {
+            case 0: inv = ((x + y) % 2) == 0; break;
+            case 1: inv = (y % 2) == 0; break;
+            case 2: inv = (x % 3) == 0; break;
+            case 3: inv = ((x + y) % 3) == 0; break;
+            case 4: inv = (((y / 2) + (x / 3)) % 2) == 0; break;
+            case 5: inv = ((x * y) % 2 + (x * y) % 3) == 0; break;
+            case 6: inv = ((((x * y) % 2) + ((x * y) % 3)) % 2) == 0; break;
+            case 7: inv = ((((x + y) % 2) + ((x * y) % 3)) % 2) == 0; break;
+            }
+            if (inv) g[y * S + x] ^= 1;
+        }
+        uint16_t fb = kFmtL[m];
+        auto fbit = [&](int i) -> uint8_t { return (fb >> i) & 1; };
+        for (int i = 0; i <= 5; ++i) g[i * S + 8] = fbit(i);
+        g[7 * S + 8] = fbit(6); g[8 * S + 8] = fbit(7); g[8 * S + 7] = fbit(8);
+        for (int i = 9; i < 15; ++i) g[8 * S + (14 - i)] = fbit(i);
+        for (int i = 0; i < 8; ++i) g[8 * S + (S - 1 - i)] = fbit(i);
+        for (int i = 8; i < 15; ++i) g[(S - 15 + i) * S + 8] = fbit(i);
+        g[(S - 8) * S + 8] = 1;
+
+        int pen = 0;
+        for (int y = 0; y < S; ++y) {
+            int run = 1;
+            for (int x = 1; x < S; ++x) {
+                if (g[y * S + x] == g[y * S + x - 1]) { if (++run == 5) pen += 3; else if (run > 5) ++pen; }
+                else run = 1;
+            }
+        }
+        for (int x = 0; x < S; ++x) {
+            int run = 1;
+            for (int y = 1; y < S; ++y) {
+                if (g[y * S + x] == g[(y - 1) * S + x]) { if (++run == 5) pen += 3; else if (run > 5) ++pen; }
+                else run = 1;
+            }
+        }
+        for (int y = 0; y < S - 1; ++y) for (int x = 0; x < S - 1; ++x) {
+            uint8_t c = g[y * S + x];
+            if (c == g[y * S + x + 1] && c == g[(y + 1) * S + x] && c == g[(y + 1) * S + x + 1]) pen += 3;
+        }
+        if (pen < bestPen) { bestPen = pen; best = std::move(g); }
+    }
+    out.size = S;
+    out.mod = std::move(best);
+    return true;
+}
+
+static const wchar_t* CLS_QRCARD = L"StarDesktopQrCard";
+struct QrCardState { QrMatrix qr; std::wstring title, sub, rawText; };
+
+static LRESULT CALLBACK QrCardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    auto* st = (QrCardState*)GetWindowLongPtrW(h, GWLP_USERDATA);
+    switch (m) {
+    case WM_ERASEBKGND: return 1;
+    case WM_KEYDOWN: if (w == VK_ESCAPE) { DestroyWindow(h); return 0; } return 0;
+    case WM_NCHITTEST: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &pt);
+        RECT r; GetClientRect(h, &r);
+        if (pt.y > r.bottom - 44) return HTCLIENT;
+        return HTCAPTION;
+    }
+    case WM_LBUTTONUP: {
+        int x = (short)LOWORD(l), y = (short)HIWORD(l);
+        RECT r; GetClientRect(h, &r);
+        if (y >= r.bottom - 40 && st) {
+            if (x < r.right / 2) { CopyText(g_taskbar, st->rawText); TipShow(L"QR text copied", st->rawText, 0, false, nullptr, 0, nullptr); }
+            else DestroyWindow(h);
+        }
+        return 0; }
+    case WM_RBUTTONUP: DestroyWindow(h); return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
+        HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
+        HGDIOBJ old = SelectObject(mem, bmp);
+        {
+            Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
+            FillRectC(g, C_PANEL, 0, 0, r.right, r.bottom);
+            { Pen p(ToColor(C_ACCENT), 2.f); g.DrawRectangle(&p, 1, 1, r.right - 2, r.bottom - 2); }
+            if (st) {
+                DrawTextC(g, st->title, C_TEXT, RectF(16.f, 12.f, (REAL)(r.right - 32), 22.f), 11.f, true, StringAlignmentCenter);
+                DrawTextC(g, st->sub, C_MUTED, RectF(16.f, 34.f, (REAL)(r.right - 32), 18.f), 8.5f, false, StringAlignmentCenter);
+                int quiet = 4, total = st->qr.size + quiet * 2;
+                int cell = imax(4, (r.right - 48) / imax(1, total));
+                int qpix = cell * total;
+                int ox = (r.right - qpix) / 2, oy = 60;
+                FillRectC(g, RGB(0xFF, 0xFF, 0xFF), ox, oy, qpix, qpix);
+                SolidBrush blk(Color(255, 0, 0, 0));
+                for (int y = 0; y < st->qr.size; ++y)
+                    for (int x = 0; x < st->qr.size; ++x)
+                        if (st->qr.mod[y * st->qr.size + x])
+                            g.FillRectangle(&blk, ox + (x + quiet) * cell, oy + (y + quiet) * cell, cell, cell);
+                int by = r.bottom - 38, bw = (r.right - 36) / 2;
+                FillRectC(g, C_CONTROL, 14, by, bw, 28);
+                DrawTextC(g, L"Copy text", C_TEXT, RectF(14.f, (REAL)by, (REAL)bw, 28.f), 9.f, true, StringAlignmentCenter);
+                FillRectC(g, C_ACCENT, 22 + bw, by, bw, 28);
+                DrawTextC(g, L"Close (Esc)", RGB(0x18, 0x18, 0x18), RectF((REAL)(22 + bw), (REAL)by, (REAL)bw, 28.f), 9.f, true, StringAlignmentCenter);
+            }
+        }
+        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        EndPaint(h, &ps); return 0; }
+    case WM_NCDESTROY:
+        if (st) { delete st; SetWindowLongPtrW(h, GWLP_USERDATA, 0); }
+        return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static bool ShowQrCard(const std::wstring& title, const std::wstring& sub, const std::wstring& text) {
+    QrMatrix qm;
+    if (!QrEncodeUtf8(StToUtf8(text), qm)) {
+        TipShow(L"QR Code", L"Text too long for offline QR card (max 134 bytes).", 0, false, nullptr, 0, nullptr);
+        return false;
+    }
+    WNDCLASSEXW wc = { sizeof(wc), 0, QrCardProc, 0, 0, g_inst, nullptr, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, CLS_QRCARD, nullptr };
+    RegisterClassExW(&wc);
+    int w = 340, h = 410;
+    HWND wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_QRCARD, title.c_str(), WS_POPUP | WS_VISIBLE,
+                               (g_scrW - w) / 2, (g_scrH - h) / 2, w, h, nullptr, nullptr, g_inst, nullptr);
+    if (!wnd) return false;
+    auto* st = new QrCardState{ std::move(qm), title, sub, text };
+    SetWindowLongPtrW(wnd, GWLP_USERDATA, (LONG_PTR)st);
+    SetForegroundWindow(wnd);
+    InvalidateRect(wnd, nullptr, FALSE);
+    return true;
+}
+
+// 1.3 Environment Variable & PATH Inspector (:env)
+struct EnvEntry { std::wstring name, value, scope; };
+static std::vector<EnvEntry> EnvEnumAll(const std::wstring& filter = L"") {
+    std::vector<EnvEntry> out;
+    std::wstring fl = Lower(Trim(filter));
+    struct Src { HKEY hk; const wchar_t* sub; const wchar_t* scope; };
+    static const Src srcs[] = {
+        { HKEY_CURRENT_USER,  L"Environment", L"User" },
+        { HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment", L"System" },
+    };
+    for (const auto& s : srcs) {
+        HKEY k = nullptr;
+        if (RegOpenKeyExW(s.hk, s.sub, 0, KEY_READ, &k) != ERROR_SUCCESS) continue;
+        for (DWORD idx = 0; ; ++idx) {
+            wchar_t vn[256] = {}; DWORD vnl = 256, ty = 0, dl = 16384;
+            std::vector<wchar_t> val(dl / 2 + 1, 0);
+            LONG r = RegEnumValueW(k, idx, vn, &vnl, nullptr, &ty, (BYTE*)val.data(), &dl);
+            if (r == ERROR_NO_MORE_ITEMS) break;
+            if (r != ERROR_SUCCESS || (ty != REG_SZ && ty != REG_EXPAND_SZ)) continue;
+            std::wstring nm = vn, vl = val.data();
+            if (!fl.empty() && Lower(nm).find(fl) == std::wstring::npos && Lower(vl).find(fl) == std::wstring::npos) continue;
+            out.push_back({ nm, vl, s.scope });
+        }
+        RegCloseKey(k);
+    }
+    std::sort(out.begin(), out.end(), [](const EnvEntry& a, const EnvEntry& b) { return Lower(a.name) < Lower(b.name); });
+    return out;
+}
+
+static int EnvCleanBrokenUserPath() {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, L"Environment", 0, KEY_READ | KEY_SET_VALUE, &k) != ERROR_SUCCESS) return 0;
+    DWORD ty = 0, cb = 0;
+    if (RegQueryValueExW(k, L"Path", nullptr, &ty, nullptr, &cb) != ERROR_SUCCESS || cb < 2) { RegCloseKey(k); return 0; }
+    std::vector<wchar_t> buf(cb / 2 + 2, 0);
+    if (RegQueryValueExW(k, L"Path", nullptr, &ty, (BYTE*)buf.data(), &cb) != ERROR_SUCCESS) { RegCloseKey(k); return 0; }
+    std::wstring pathStr = buf.data(), kept;
+    int removed = 0; size_t a = 0;
+    while (a <= pathStr.size()) {
+        size_t b = pathStr.find(L';', a); if (b == std::wstring::npos) b = pathStr.size();
+        std::wstring seg = Trim(pathStr.substr(a, b - a));
+        if (!seg.empty()) {
+            wchar_t exp[MAX_PATH * 2] = {};
+            ExpandEnvironmentStringsW(seg.c_str(), exp, MAX_PATH * 2);
+            if (GetFileAttributesW(exp) != INVALID_FILE_ATTRIBUTES) {
+                if (!kept.empty()) kept.push_back(L';');
+                kept += seg;
+            } else ++removed;
+        }
+        if (b == pathStr.size()) break;
+        a = b + 1;
+    }
+    if (removed > 0) {
+        RegSetValueExW(k, L"Path", 0, ty == REG_EXPAND_SZ ? REG_EXPAND_SZ : REG_SZ,
+                       (const BYTE*)kept.c_str(), (DWORD)((kept.size() + 1) * sizeof(wchar_t)));
+        DWORD_PTR res = 0;
+        SendMessageTimeoutW(HWND_BROADCAST, WM_SETTINGCHANGE, 0, (LPARAM)L"Environment", SMTO_ABORTIFHUNG, 1000, &res);
+    }
+    RegCloseKey(k);
+    return removed;
+}
+
+// 1.4 Windows Services Quick Manager (:services)
+struct SvcInfo { std::wstring name, display; bool running = false; };
+static std::vector<SvcInfo> ServicesEnum(const std::wstring& filter = L"") {
+    std::vector<SvcInfo> out;
+    SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ENUMERATE_SERVICE);
+    if (!scm) return out;
+    DWORD need = 0, count = 0, resume = 0;
+    EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, nullptr, 0, &need, &count, &resume, nullptr);
+    if (need > 0 && need < 4 * 1024 * 1024) {
+        std::vector<BYTE> buf(need);
+        if (EnumServicesStatusExW(scm, SC_ENUM_PROCESS_INFO, SERVICE_WIN32, SERVICE_STATE_ALL, buf.data(), need, &need, &count, &resume, nullptr)) {
+            auto* arr = (ENUM_SERVICE_STATUS_PROCESSW*)buf.data();
+            std::wstring fl = Lower(Trim(filter));
+            for (DWORD i = 0; i < count; ++i) {
+                std::wstring nm = arr[i].lpServiceName ? arr[i].lpServiceName : L"";
+                std::wstring dp = arr[i].lpDisplayName ? arr[i].lpDisplayName : L"";
+                if (!fl.empty() && Lower(nm).find(fl) == std::wstring::npos && Lower(dp).find(fl) == std::wstring::npos) continue;
+                out.push_back({ nm, dp, arr[i].ServiceStatusProcess.dwCurrentState == SERVICE_RUNNING });
+            }
+        }
+    }
+    CloseServiceHandle(scm);
+    std::sort(out.begin(), out.end(), [](const SvcInfo& a, const SvcInfo& b) {
+        if (a.running != b.running) return a.running;
+        return Lower(a.name) < Lower(b.name);
+    });
+    return out;
+}
+
+static void ServiceToggle(const std::wstring& svcName, bool wantStart) {
+    std::wstring args = std::wstring(wantStart ? L"start \"" : L"stop \"") + svcName + L"\"";
+    if (NetIsElevated()) {
+        DWORD ec = 0;
+        bool ok = NetRunHiddenTool(L"sc.exe", args, 15000, ec);
+        TipShow(L"Windows Service", ok ? (svcName + (wantStart ? L" started." : L" stopped.")) : (L"sc " + args + L" returned code " + std::to_wstring(ec)), 0, false, nullptr, 0, nullptr);
+    } else {
+        ShellExecuteW(nullptr, L"runas", L"sc.exe", args.c_str(), nullptr, SW_HIDE);
+        TipShow(L"Windows Service", (wantStart ? L"Starting " : L"Stopping ") + svcName + L" (elevated).", 0, false, nullptr, 0, nullptr);
+    }
+}
+
+// 1.5 Process Resource Top & Memory Trimmer (:top, :trimmem)
+struct TopProc { DWORD pid = 0; std::wstring name, path; SIZE_T ramBytes = 0; };
+struct SdProcMemCounters {
+    DWORD cb, PageFaultCount;
+    SIZE_T PeakWorkingSetSize, WorkingSetSize, QuotaPeakPagedPoolUsage, QuotaPagedPoolUsage,
+           QuotaPeakNonPagedPoolUsage, QuotaNonPagedPoolUsage, PagefileUsage, PeakPagefileUsage;
+};
+
+static std::vector<TopProc> TopListByRam(const std::wstring& filter = L"") {
+    std::vector<TopProc> out;
+    using FnMem = BOOL (WINAPI*)(HANDLE, SdProcMemCounters*, DWORD);
+    auto pMem = (FnMem)GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "K32GetProcessMemoryInfo");
+    HMODULE psapi = nullptr;
+    if (!pMem) { psapi = LoadLibraryW(L"psapi.dll"); if (psapi) pMem = (FnMem)GetProcAddress(psapi, "GetProcessMemoryInfo"); }
+    if (!pMem) return out;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe = { sizeof(pe) };
+        std::wstring fl = Lower(Trim(filter));
+        if (Process32FirstW(snap, &pe)) do {
+            if (pe.th32ProcessID <= 4) continue;
+            std::wstring nm = pe.szExeFile;
+            if (!fl.empty() && Lower(nm).find(fl) == std::wstring::npos) continue;
+            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ, FALSE, pe.th32ProcessID);
+            if (!hp) hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+            if (!hp) continue;
+            SdProcMemCounters mc = {}; mc.cb = sizeof(mc);
+            SIZE_T ws = 0;
+            if (pMem(hp, &mc, sizeof(mc))) ws = mc.WorkingSetSize;
+            wchar_t fp[MAX_PATH] = {}; DWORD n = MAX_PATH; std::wstring path;
+            if (QueryFullProcessImageNameW(hp, 0, fp, &n)) path = fp;
+            CloseHandle(hp);
+            if (ws > 0) out.push_back({ pe.th32ProcessID, nm, path, ws });
+        } while (Process32NextW(snap, &pe));
+        CloseHandle(snap);
+    }
+    if (psapi) FreeLibrary(psapi);
+    std::sort(out.begin(), out.end(), [](const TopProc& a, const TopProc& b) { return a.ramBytes > b.ramBytes; });
+    return out;
+}
+
+static bool TrimSingleProcess(DWORD pid) {
+    HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_QUOTA, FALSE, pid);
+    if (!hp) return false;
+    BOOL ok = SetProcessWorkingSetSize(hp, (SIZE_T)-1, (SIZE_T)-1);
+    CloseHandle(hp);
+    return ok != FALSE;
+}
+
+static int TrimAllUserProcesses(ULONGLONG& freedBytes) {
+    freedBytes = 0;
+    auto before = TopListByRam();
+    ULONGLONG sumBefore = 0; for (const auto& p : before) sumBefore += p.ramBytes;
+    int trimmed = 0; DWORD me = GetCurrentProcessId();
+    for (const auto& p : before) {
+        if (p.pid <= 4 || p.pid == me) continue;
+        if (!p.path.empty() && EscForceProtected(p.path)) continue;
+        if (TrimSingleProcess(p.pid)) ++trimmed;
+    }
+    auto after = TopListByRam();
+    ULONGLONG sumAfter = 0; for (const auto& p : after) sumAfter += p.ramBytes;
+    if (sumBefore > sumAfter) freedBytes = sumBefore - sumAfter;
+    return trimmed;
+}
+
+// 2.1 External Monitor Hardware Brightness & DDC/CI Input Switch (:monitor) — lazy dxva2.dll
+struct DdcMonitor { int idx = 0; std::wstring desc; DWORD minB = 0, curB = 0, maxB = 100; bool ddcOk = false; };
+struct SdPhysMon { HANDLE hPhys; wchar_t desc[128]; };
+
+static std::vector<DdcMonitor> MonDdcEnum() {
+    std::vector<DdcMonitor> out;
+    HMODULE dx = LoadLibraryW(L"dxva2.dll");
+    if (!dx) return out;
+    using FnCnt = BOOL (WINAPI*)(HMONITOR, LPDWORD);
+    using FnGet = BOOL (WINAPI*)(HMONITOR, DWORD, SdPhysMon*);
+    using FnBri = BOOL (WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+    using FnDst = BOOL (WINAPI*)(DWORD, SdPhysMon*);
+    auto pCnt = (FnCnt)GetProcAddress(dx, "GetNumberOfPhysicalMonitorsFromHMONITOR");
+    auto pGet = (FnGet)GetProcAddress(dx, "GetPhysicalMonitorsFromHMONITOR");
+    auto pBri = (FnBri)GetProcAddress(dx, "GetMonitorBrightness");
+    auto pDst = (FnDst)GetProcAddress(dx, "DestroyPhysicalMonitors");
+    if (pCnt && pGet && pDst) {
+        std::vector<HMONITOR> hms;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+            ((std::vector<HMONITOR>*)lp)->push_back(hm); return TRUE;
+        }, (LPARAM)&hms);
+        int idx = 0;
+        for (HMONITOR hm : hms) {
+            DWORD cnt = 0;
+            if (!pCnt(hm, &cnt) || cnt == 0 || cnt > 8) continue;
+            std::vector<SdPhysMon> pm(cnt);
+            if (!pGet(hm, cnt, pm.data())) continue;
+            for (DWORD i = 0; i < cnt; ++i) {
+                DdcMonitor dm = {}; dm.idx = idx++; dm.desc = pm[i].desc[0] ? pm[i].desc : (L"Monitor " + std::to_wstring(dm.idx + 1));
+                if (pBri && pBri(pm[i].hPhys, &dm.minB, &dm.curB, &dm.maxB)) dm.ddcOk = true;
+                out.push_back(std::move(dm));
+            }
+            pDst(cnt, pm.data());
+        }
+    }
+    FreeLibrary(dx);
+    return out;
+}
+
+static bool MonDdcApply(int targetIdx, int briPct, DWORD vcpInput) {
+    HMODULE dx = LoadLibraryW(L"dxva2.dll");
+    if (!dx) return false;
+    using FnCnt = BOOL (WINAPI*)(HMONITOR, LPDWORD);
+    using FnGet = BOOL (WINAPI*)(HMONITOR, DWORD, SdPhysMon*);
+    using FnBri = BOOL (WINAPI*)(HANDLE, LPDWORD, LPDWORD, LPDWORD);
+    using FnSetB = BOOL (WINAPI*)(HANDLE, DWORD);
+    using FnSetV = BOOL (WINAPI*)(HANDLE, BYTE, DWORD);
+    using FnDst = BOOL (WINAPI*)(DWORD, SdPhysMon*);
+    auto pCnt = (FnCnt)GetProcAddress(dx, "GetNumberOfPhysicalMonitorsFromHMONITOR");
+    auto pGet = (FnGet)GetProcAddress(dx, "GetPhysicalMonitorsFromHMONITOR");
+    auto pBri = (FnBri)GetProcAddress(dx, "GetMonitorBrightness");
+    auto pSetB = (FnSetB)GetProcAddress(dx, "SetMonitorBrightness");
+    auto pSetV = (FnSetV)GetProcAddress(dx, "SetVCPFeature");
+    auto pDst = (FnDst)GetProcAddress(dx, "DestroyPhysicalMonitors");
+    bool anyOk = false;
+    if (pCnt && pGet && pDst) {
+        std::vector<HMONITOR> hms;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+            ((std::vector<HMONITOR>*)lp)->push_back(hm); return TRUE;
+        }, (LPARAM)&hms);
+        int idx = 0;
+        for (HMONITOR hm : hms) {
+            DWORD cnt = 0;
+            if (!pCnt(hm, &cnt) || cnt == 0 || cnt > 8) continue;
+            std::vector<SdPhysMon> pm(cnt);
+            if (!pGet(hm, cnt, pm.data())) continue;
+            for (DWORD i = 0; i < cnt; ++i, ++idx) {
+                if (targetIdx >= 0 && idx != targetIdx) continue;
+                if (briPct >= 0 && pSetB) {
+                    DWORD mn = 0, cu = 0, mx = 100;
+                    if (pBri && pBri(pm[i].hPhys, &mn, &cu, &mx) && mx > mn) {
+                        DWORD v = mn + (DWORD)((mx - mn) * imax(0, imin(100, briPct)) / 100);
+                        if (pSetB(pm[i].hPhys, v)) anyOk = true;
+                    }
+                }
+                if (vcpInput > 0 && pSetV) {
+                    if (pSetV(pm[i].hPhys, 0x60, vcpInput)) anyOk = true;
+                }
+            }
+            pDst(cnt, pm.data());
+        }
+    }
+    FreeLibrary(dx);
+    return anyOk;
+}
+
+// 2.2 Multi-Monitor Mouse Teleport & Cursor Lock (:mon)
+static bool g_cursorLocked = false;
+static bool MonTeleportNext() {
+    std::vector<RECT> rects;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT rc, LPARAM lp) -> BOOL {
+        ((std::vector<RECT>*)lp)->push_back(*rc); return TRUE;
+    }, (LPARAM)&rects);
+    if (rects.size() < 2) return false;
+    POINT cur = {}; GetCursorPos(&cur);
+    int curIdx = 0;
+    for (size_t i = 0; i < rects.size(); ++i) if (PtInRect(&rects[i], cur)) { curIdx = (int)i; break; }
+    RECT nxt = rects[(curIdx + 1) % rects.size()];
+    if (g_cursorLocked) ClipCursor(nullptr);
+    SetCursorPos((nxt.left + nxt.right) / 2, (nxt.top + nxt.bottom) / 2);
+    if (g_cursorLocked) ClipCursor(&nxt);
+    return true;
+}
+
+static void MonSetCursorLock(bool lock) {
+    g_cursorLocked = lock;
+    if (!lock) { ClipCursor(nullptr); TipShow(L"Cursor unlocked", L"Mouse can move freely across all displays.", 0, false, nullptr, 0, nullptr); return; }
+    POINT cur = {}; GetCursorPos(&cur);
+    HMONITOR hm = MonitorFromPoint(cur, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi = { sizeof(mi) };
+    if (GetMonitorInfoW(hm, &mi)) {
+        ClipCursor(&mi.rcMonitor);
+        TipShow(L"Cursor locked to monitor", L"Use :mon unlock to release cursor lock.", 0, false, nullptr, 0, nullptr);
+    }
+}
+
+// 2.3 Screen Dimmer & Focus Spotlight Overlay (:dim, :spotlight)
+static const wchar_t* CLS_SPOTLIGHT = L"StarDesktopSpotlight";
+static HWND g_spotWnd = nullptr;
+static int g_spotDimPct = 0;          // 0..80
+static bool g_spotFocusMode = false;  // true = dim behind foreground window
+
+static LRESULT CALLBACK SpotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_PAINT) {
+        PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
+        FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
+        EndPaint(h, &ps); return 0;
+    }
+    return DefWindowProcW(h, m, w, l);
+}
+
+static void SpotEnsureWnd() {
+    if (g_spotWnd && IsWindow(g_spotWnd)) return;
+    WNDCLASSEXW wc = { sizeof(wc), 0, SpotProc, 0, 0, g_inst, nullptr, nullptr, (HBRUSH)GetStockObject(BLACK_BRUSH), nullptr, CLS_SPOTLIGHT, nullptr };
+    RegisterClassExW(&wc);
+    int vx = GetSystemMetrics(SM_XVIRTUALSCREEN), vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int vw = GetSystemMetrics(SM_CXVIRTUALSCREEN), vh = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (vw <= 0 || vh <= 0) { vx = 0; vy = 0; vw = g_scrW; vh = g_scrH; }
+    g_spotWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST,
+                                CLS_SPOTLIGHT, L"", WS_POPUP, vx, vy, vw, vh, nullptr, nullptr, g_inst, nullptr);
+}
+
+static void SpotUpdate() {
+    if (g_spotDimPct <= 0 && !g_spotFocusMode) {
+        if (g_spotWnd && IsWindowVisible(g_spotWnd)) ShowWindow(g_spotWnd, SW_HIDE);
+        return;
+    }
+    SpotEnsureWnd();
+    if (!g_spotWnd) return;
+    int pct = g_spotDimPct > 0 ? imin(80, g_spotDimPct) : 45;
+    SetLayeredWindowAttributes(g_spotWnd, 0, (BYTE)(pct * 255 / 100), LWA_ALPHA);
+    if (g_spotFocusMode) {
+        HWND fg = GetForegroundWindow();
+        if (fg && fg != g_spotWnd && fg != g_desktop && fg != g_taskbar && IsWindowVisible(fg)) {
+            SetWindowPos(g_spotWnd, fg, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            return;
+        }
+    }
+    SetWindowPos(g_spotWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+}
+
+// 2.4 20-20-20 Eye-Break Reminder (:eyebreak)
+static bool g_eyeBreakOn = false;
+static DWORD g_eyeActiveSecs = 0;
+static void EyeBreakTick() {
+    if (!g_eyeBreakOn) return;
+    LASTINPUTINFO lii = { sizeof(lii) };
+    if (GetLastInputInfo(&lii) && (GetTickCount() - lii.dwTime) >= 120000) { g_eyeActiveSecs = 0; return; }
+    if (++g_eyeActiveSecs >= 20 * 60) {
+        g_eyeActiveSecs = 0;
+        TipShow(L"20-20-20 Eye Break", L"Look at something 20 feet away for 20 seconds to rest your eyes.", 0, false, nullptr, 0, nullptr);
+        NotifAdd(L"StarDesktop", L"20-20-20 Eye Break", L"Look 20 feet away for 20 seconds.", nullptr, NIIF_INFO, nullptr);
+    }
+}
+
+// 3.1 Paste Plain Text (:plain)
+static void SendPasteKeys();
+static void PastePlainTextNow(bool alsoPaste) {
+    std::wstring txt = ReadClipboardTextW();
+    if (txt.empty()) {
+        TipShow(L"Paste plain text", L"Clipboard has no text to strip formatting from.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    CopyText(g_taskbar, txt);
+    if (alsoPaste && g_taskbar) SetTimer(g_taskbar, 6, 80, nullptr);
+    else TipShow(L"Plain text ready", L"Stripped rich formatting — clipboard now holds plain text.", 0, false, nullptr, 0, nullptr);
+}
+
+// 3.2 Text Expander / Abbreviations (:expand)
+static bool g_expandOn = false;
+static bool g_expandLoaded = false;
+static std::vector<std::pair<std::wstring, std::wstring>> g_expandRules;
+static std::wstring g_expRing;
+
+static std::wstring ExpandFilePath() {
+    wchar_t la[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, la))) return L"";
+    std::wstring d = std::wstring(la) + L"\\StarDesktop";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\expand.txt";
+}
+
+static void ExpandSave() {
+    std::wstring p = ExpandFilePath(); if (p.empty()) return;
+    std::string out;
+    for (const auto& kv : g_expandRules) out += StToUtf8(kv.first) + "\t" + StToUtf8(kv.second) + "\n";
+    HANDLE f = CreateFileW(p.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f != INVALID_HANDLE_VALUE) { DWORD w = 0; WriteFile(f, out.data(), (DWORD)out.size(), &w, nullptr); CloseHandle(f); }
+}
+
+static void ExpandLoad() {
+    if (g_expandLoaded) return;
+    g_expandLoaded = true;
+    g_expandRules.clear();
+    std::wstring p = ExpandFilePath();
+    HANDLE f = !p.empty() ? CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr) : INVALID_HANDLE_VALUE;
+    if (f != INVALID_HANDLE_VALUE) {
+        DWORD sz = GetFileSize(f, nullptr);
+        if (sz > 0 && sz < 262144) {
+            std::string buf(sz, '\0'); DWORD rd = 0;
+            if (ReadFile(f, &buf[0], sz, &rd, nullptr)) {
+                std::wstring ws = StFromUtf8(buf.substr(0, rd));
+                size_t pos = 0;
+                while (pos < ws.size()) {
+                    size_t nl = ws.find(L'\n', pos); if (nl == std::wstring::npos) nl = ws.size();
+                    std::wstring line = Trim(ws.substr(pos, nl - pos)); pos = nl + 1;
+                    size_t tab = line.find(L'\t');
+                    if (tab != std::wstring::npos && tab > 0) g_expandRules.push_back({ line.substr(0, tab), line.substr(tab + 1) });
+                }
+            }
+        }
+        CloseHandle(f);
+    }
+    if (g_expandRules.empty()) {
+        g_expandRules = {
+            { L";date",  L"%date%" },
+            { L";time",  L"%time%" },
+            { L";dt",    L"%date% %time%" },
+            { L";shrug", L"\u00AF\\_(\u30C4)_/\u00AF" },
+        };
+    }
+}
+
+static std::wstring ExpandResolvePlaceholders(const std::wstring& tmpl) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t dBuf[24], tBuf[24];
+    swprintf_s(dBuf, L"%04d-%02d-%02d", st.wYear, st.wMonth, st.wDay);
+    swprintf_s(tBuf, L"%02d:%02d", st.wHour, st.wMinute);
+    std::wstring s = tmpl;
+    auto rep = [&](const wchar_t* tok, const std::wstring& val) {
+        size_t p = 0, tl = wcslen(tok);
+        while ((p = s.find(tok, p)) != std::wstring::npos) { s.replace(p, tl, val); p += val.size(); }
+    };
+    rep(L"%date%", dBuf);
+    rep(L"%time%", tBuf);
+    if (s.find(L"%clip%") != std::wstring::npos) rep(L"%clip%", ReadClipboardTextW());
+    return s;
+}
+
+static void ExpandFeedHookKey(DWORD vk, bool shift, bool ctrl, bool alt) {
+    if (!g_expandOn || ctrl || alt) { if (ctrl || alt) g_expRing.clear(); return; }
+    if (vk == VK_BACK) { if (!g_expRing.empty()) g_expRing.pop_back(); return; }
+    if (vk == VK_RETURN || vk == VK_ESCAPE || vk == VK_TAB || vk == VK_SPACE) { g_expRing.clear(); return; }
+    wchar_t ch = 0;
+    if (vk >= 'A' && vk <= 'Z') ch = (wchar_t)(shift ? vk : (vk + 32));
+    else if (vk >= '0' && vk <= '9' && !shift) ch = (wchar_t)vk;
+    else if (vk == VK_OEM_1) ch = shift ? L':' : L';';
+    else if (vk == VK_OEM_MINUS) ch = shift ? L'_' : L'-';
+    else if (vk == VK_OEM_2 && !shift) ch = L'/';
+    else return;
+    g_expRing.push_back(ch);
+    if (g_expRing.size() > 32) g_expRing.erase(0, g_expRing.size() - 32);
+    ExpandLoad();
+    for (const auto& kv : g_expandRules) {
+        if (kv.first.empty() || g_expRing.size() < kv.first.size()) continue;
+        if (g_expRing.compare(g_expRing.size() - kv.first.size(), kv.first.size(), kv.first) == 0) {
+            size_t len = kv.first.size();
+            g_expRing.clear();
+            if (g_taskbar) PostMessageW(g_taskbar, WM_APP_EXPAND, (WPARAM)len, (LPARAM)new std::wstring(kv.second));
+            return;
+        }
+    }
+}
+
+static void ExpandExecuteAsync(size_t eraseLen, const std::wstring& tmpl) {
+    std::wstring expanded = ExpandResolvePlaceholders(tmpl);
+    std::vector<INPUT> bs;
+    for (size_t i = 0; i < eraseLen; ++i) {
+        INPUT d = {}; d.type = INPUT_KEYBOARD; d.ki.wVk = VK_BACK;
+        INPUT u = d; u.ki.dwFlags = KEYEVENTF_KEYUP;
+        bs.push_back(d); bs.push_back(u);
+    }
+    if (!bs.empty()) SendInput((UINT)bs.size(), bs.data(), sizeof(INPUT));
+    CopyText(g_taskbar, expanded);
+    if (g_taskbar) SetTimer(g_taskbar, 6, 40, nullptr);
+}
+
+// 3.3 Quick Named Timers & World Clock (:timer, :tz)
+struct NamedTimer { int id = 0; std::wstring label; ULONGLONG endTick = 0; };
+static std::vector<NamedTimer> g_timers;
+static int g_nextTimerId = 1;
+
+static int TimerParseSeconds(const std::wstring& tok) {
+    std::wstring s = Lower(Trim(tok));
+    if (s.empty()) return 0;
+    wchar_t* end = nullptr;
+    long v = wcstol(s.c_str(), &end, 10);
+    if (end == s.c_str() || v <= 0) return 0;
+    if (*end == L'h') return (int)imin(86400, (int)(v * 3600));
+    if (*end == L's') return (int)imin(86400, (int)v);
+    return (int)imin(86400, (int)(v * 60));   // default minutes ("15" or "15m")
+}
+
+static int TimerAdd(int secs, const std::wstring& label) {
+    if (secs <= 0) return 0;
+    NamedTimer t = { g_nextTimerId++, label.empty() ? L"Timer" : label, GetTickCount64() + (ULONGLONG)secs * 1000ULL };
+    g_timers.push_back(t);
+    return t.id;
+}
+
+static void TimerTick() {
+    if (g_timers.empty()) return;
+    ULONGLONG now = GetTickCount64();
+    for (size_t i = 0; i < g_timers.size(); ) {
+        if (now >= g_timers[i].endTick) {
+            std::wstring lbl = g_timers[i].label;
+            g_timers.erase(g_timers.begin() + i);
+            MessageBeep(MB_ICONASTERISK);
+            TipShow(L"Timer complete: " + lbl, L"Your countdown timer has finished!", 0, false, nullptr, 0, nullptr);
+            NotifAdd(L"StarDesktop", L"Timer finished", lbl, nullptr, NIIF_INFO, nullptr);
+        } else ++i;
+    }
+}
+
+static std::wstring TimerStatusText() {
+    if (g_timers.empty()) return L"No active timers";
+    ULONGLONG now = GetTickCount64();
+    const NamedTimer* soon = &g_timers[0];
+    for (const auto& t : g_timers) if (t.endTick < soon->endTick) soon = &t;
+    DWORD rem = soon->endTick > now ? (DWORD)((soon->endTick - now + 999) / 1000) : 0;
+    wchar_t b[64];
+    if (rem >= 3600) swprintf_s(b, L"%lu:%02lu:%02lu", rem / 3600, (rem % 3600) / 60, rem % 60);
+    else swprintf_s(b, L"%lu:%02lu", rem / 60, rem % 60);
+    return soon->label + L" " + b;
+}
+
+struct TzCity { const wchar_t* city; const wchar_t* aliases; int offsetMin; };
+static const TzCity g_tzCities[] = {
+    { L"UTC",            L"gmt",              0 },
+    { L"Los Angeles",    L"la pst pdt sf", -480 },
+    { L"Denver",         L"mst mdt",       -420 },
+    { L"Chicago",        L"cst cdt",       -360 },
+    { L"New York",       L"nyc est edt",   -300 },
+    { L"Toronto",        L"canada",        -300 },
+    { L"Sao Paulo",      L"brazil brt",    -180 },
+    { L"London",         L"uk bst",           0 },
+    { L"Paris",          L"france cet",      60 },
+    { L"Berlin",         L"germany cet",     60 },
+    { L"Jerusalem",      L"israel telaviv", 120 },
+    { L"Cairo",          L"egypt eet",      120 },
+    { L"Moscow",         L"russia msk",     180 },
+    { L"Dubai",          L"uae gst",        240 },
+    { L"Mumbai",         L"india ist delhi",330 },
+    { L"Bangkok",        L"thailand ict",   420 },
+    { L"Singapore",      L"sg sgt",         480 },
+    { L"Hong Kong",      L"hk hkt",         480 },
+    { L"Shanghai",       L"beijing china",  480 },
+    { L"Tokyo",          L"japan jst",      540 },
+    { L"Seoul",          L"korea kst",      540 },
+    { L"Sydney",         L"australia aest", 600 },
+    { L"Auckland",       L"nz nzst",        720 },
+};
+
+static std::wstring TzFormatCityTime(const TzCity& c) {
+    FILETIME ft = {}; GetSystemTimeAsFileTime(&ft);
+    ULARGE_INTEGER ui = {}; ui.LowPart = ft.dwLowDateTime; ui.HighPart = ft.dwHighDateTime;
+    LONGLONG shifted = (LONGLONG)ui.QuadPart + (LONGLONG)c.offsetMin * 60LL * 10000000LL;
+    ui.QuadPart = (ULONGLONG)shifted;
+    ft.dwLowDateTime = ui.LowPart; ft.dwHighDateTime = ui.HighPart;
+    SYSTEMTIME st = {}; FileTimeToSystemTime(&ft, &st);
+    int ah = abs(c.offsetMin) / 60, am = abs(c.offsetMin) % 60;
+    wchar_t b[96];
+    if (am) swprintf_s(b, L"%02d:%02d  (%04d-%02d-%02d, UTC%c%d:%02d)", st.wHour, st.wMinute, st.wYear, st.wMonth, st.wDay, c.offsetMin >= 0 ? L'+' : L'-', ah, am);
+    else swprintf_s(b, L"%02d:%02d  (%04d-%02d-%02d, UTC%c%d)", st.wHour, st.wMinute, st.wYear, st.wMonth, st.wDay, c.offsetMin >= 0 ? L'+' : L'-', ah);
+    return b;
+}
+
+// 3.4 Auto-Mute on Lock (:automute) — lazy wtsapi32.dll
+static bool g_autoMuteLock = false;
+static bool g_autoMuteWasMuted = false;
+static bool g_autoMuteDidMute = false;
+static bool g_wtsRegistered = false;
+
+static void AutoMuteRegisterWts(HWND h) {
+    if (g_wtsRegistered || !h) return;
+    HMODULE m = LoadLibraryW(L"wtsapi32.dll");
+    if (!m) return;
+    using FnReg = BOOL (WINAPI*)(HWND, DWORD);
+    auto fn = (FnReg)GetProcAddress(m, "WTSRegisterSessionNotification");
+    if (fn && fn(h, 0)) g_wtsRegistered = true;   // NOTIFY_FOR_THIS_SESSION = 0
+}
+
+static void AutoMuteOnSessionChange(WPARAM ev) {
+    if (!g_autoMuteLock) return;
+    if (ev == 0x7) {           // WTS_SESSION_LOCK
+        g_autoMuteWasMuted = g_volMute;
+        if (!g_volMute && VolAttach() && g_epv) {
+            g_epv->SetMute(TRUE, nullptr);
+            g_autoMuteDidMute = true;
+            PollIndicators(false);
+        }
+    } else if (ev == 0x8) {    // WTS_SESSION_UNLOCK
+        if (g_autoMuteDidMute && !g_autoMuteWasMuted && VolAttach() && g_epv) {
+            g_epv->SetMute(FALSE, nullptr);
+            PollIndicators(false);
+        }
+        g_autoMuteDidMute = false;
+    }
+}
+
+// 4.1 Disk Space & Largest Files Analyzer (:disk, :bigfiles)
+struct DiskItem { std::wstring path; ULONGLONG bytes = 0; };
+
+static void DiskCollectTop(const std::wstring& dir, std::vector<DiskItem>& topFiles, ULONGLONG& dirBytes, int depth, ULONGLONG t0, int& scanned) {
+    if (depth > 5 || scanned > 35000 || GetTickCount64() - t0 > 2000) return;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        ++scanned;
+        std::wstring full = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            ULONGLONG sub = 0;
+            DiskCollectTop(full, topFiles, sub, depth + 1, t0, scanned);
+            dirBytes += sub;
+        } else {
+            ULONGLONG sz = (((ULONGLONG)fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            dirBytes += sz;
+            if (sz >= 5ULL * 1024 * 1024) topFiles.push_back({ full, sz });
+        }
+    } while (scanned <= 35000 && FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+// 4.2 Duplicate File Finder (:dupes)
+struct DupeGroup { ULONGLONG size = 0; std::wstring sha; std::vector<std::wstring> paths; };
+
+static void DupesWalkDir(const std::wstring& dir, int depth, std::map<ULONGLONG, std::vector<std::wstring>>& bySize, int& scanned, ULONGLONG t0) {
+    if (depth > 5 || scanned > 15000 || GetTickCount64() - t0 > 2500) return;
+    WIN32_FIND_DATAW fd = {};
+    HANDLE h = FindFirstFileExW((dir + L"\\*").c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return;
+    do {
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == 0 || (fd.cFileName[1] == L'.' && fd.cFileName[2] == 0))) continue;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) continue;
+        ++scanned;
+        std::wstring full = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) DupesWalkDir(full, depth + 1, bySize, scanned, t0);
+        else {
+            ULONGLONG sz = (((ULONGLONG)fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            if (sz >= 1024 && sz <= 512ULL * 1024 * 1024) bySize[sz].push_back(full);
+        }
+    } while (scanned <= 15000 && FindNextFileW(h, &fd));
+    FindClose(h);
+}
+
+static std::vector<DupeGroup> DupesScanFolder(const std::wstring& rootDir) {
+    std::map<ULONGLONG, std::vector<std::wstring>> bySize;
+    int scanned = 0; ULONGLONG t0 = GetTickCount64();
+    DupesWalkDir(rootDir, 0, bySize, scanned, t0);
+    std::vector<DupeGroup> out;
+    for (const auto& kv : bySize) {
+        if (kv.second.size() < 2) continue;
+        std::map<std::wstring, std::vector<std::wstring>> byHash;
+        for (const auto& p : kv.second) {
+            std::wstring hx;
+            if (Sha256File(p, hx)) byHash[hx].push_back(p);
+        }
+        for (auto& hk : byHash) {
+            if (hk.second.size() >= 2) out.push_back({ kv.first, hk.first, std::move(hk.second) });
+        }
+    }
+    std::sort(out.begin(), out.end(), [](const DupeGroup& a, const DupeGroup& b) {
+        return a.size * (a.paths.size() - 1) > b.size * (b.paths.size() - 1);
+    });
+    return out;
+}
+
+// 4.3 File Lock Inspector (:whoislocking) — lazy rstrtmgr.dll (zero extra import lib)
+struct LockHolder { DWORD pid = 0; std::wstring appName, procName; };
+struct SdRmUniqueProc { DWORD dwProcessId; FILETIME ProcessStartTime; };
+struct SdRmProcInfo {
+    SdRmUniqueProc Process;
+    wchar_t strAppName[256];
+    wchar_t strServiceShortName[64];
+    DWORD ApplicationType;
+    ULONG AppStatus;
+    DWORD TSSessionId;
+    BOOL bRestartable;
+};
+
+static std::vector<LockHolder> FileLockFindHolders(const std::wstring& filePath) {
+    std::vector<LockHolder> out;
+    HMODULE rm = LoadLibraryW(L"rstrtmgr.dll");
+    if (!rm) return out;
+    using FnStart = DWORD (WINAPI*)(DWORD*, DWORD, WCHAR[]);
+    using FnReg = DWORD (WINAPI*)(DWORD, UINT, LPCWSTR[], UINT, SdRmUniqueProc[], UINT, LPCWSTR[]);
+    using FnList = DWORD (WINAPI*)(DWORD, UINT*, UINT*, SdRmProcInfo[], LPDWORD);
+    using FnEnd = DWORD (WINAPI*)(DWORD);
+    auto pStart = (FnStart)GetProcAddress(rm, "RmStartSession");
+    auto pReg = (FnReg)GetProcAddress(rm, "RmRegisterResources");
+    auto pList = (FnList)GetProcAddress(rm, "RmGetList");
+    auto pEnd = (FnEnd)GetProcAddress(rm, "RmEndSession");
+    if (pStart && pReg && pList && pEnd) {
+        DWORD sess = 0; WCHAR key[64] = {};
+        if (pStart(&sess, 0, key) == ERROR_SUCCESS) {
+            LPCWSTR files[1] = { filePath.c_str() };
+            if (pReg(sess, 1, files, 0, nullptr, 0, nullptr) == ERROR_SUCCESS) {
+                UINT needed = 0, count = 0; DWORD reasons = 0;
+                DWORD r = pList(sess, &needed, &count, nullptr, &reasons);
+                if (r == ERROR_MORE_DATA && needed > 0 && needed < 256) {
+                    std::vector<SdRmProcInfo> info(needed);
+                    count = needed;
+                    if (pList(sess, &needed, &count, info.data(), &reasons) == ERROR_SUCCESS) {
+                        for (UINT i = 0; i < count; ++i) {
+                            DWORD pid = info[i].Process.dwProcessId;
+                            std::wstring pnm = info[i].strAppName;
+                            HANDLE hp = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                            if (hp) {
+                                wchar_t fp[MAX_PATH] = {}; DWORD n = MAX_PATH;
+                                if (QueryFullProcessImageNameW(hp, 0, fp, &n)) pnm = FileNameOf(fp);
+                                CloseHandle(hp);
+                            }
+                            out.push_back({ pid, info[i].strAppName, pnm });
+                        }
+                    }
+                }
+            }
+            pEnd(sess);
+        }
+    }
+    FreeLibrary(rm);
+    return out;
+}
+
+// 4.4 Desktop Auto-Organizer (:organize) — implemented alongside g_fences below
+static int DesktopOrganizeIntoFences(bool undo);
+
+// 5.1 Live LAN Device Scanner & Wake-on-LAN (:lan, :wol)
+struct LanDevice { std::wstring ip, mac, type; };
+static std::vector<LanDevice> LanReadArpTable() {
+    std::vector<LanDevice> out;
+    ULONG sz = 0;
+    GetIpNetTable(nullptr, &sz, TRUE);
+    if (!sz) return out;
+    std::vector<BYTE> buf(sz);
+    if (GetIpNetTable((PMIB_IPNETTABLE)buf.data(), &sz, TRUE) != NO_ERROR) return out;
+    auto* tbl = (PMIB_IPNETTABLE)buf.data();
+    std::set<std::wstring> seen;
+    for (DWORD i = 0; i < tbl->dwNumEntries; ++i) {
+        const auto& r = tbl->table[i];
+        if (r.dwType != MIB_IPNET_TYPE_DYNAMIC && r.dwType != MIB_IPNET_TYPE_STATIC) continue;
+        if (r.dwPhysAddrLen != 6) continue;
+        // Skip broadcast / multicast MACs
+        if (r.bPhysAddr[0] == 0xFF || (r.bPhysAddr[0] == 0x01 && r.bPhysAddr[1] == 0x00)) continue;
+        in_addr ia = {}; ia.S_un.S_addr = r.dwAddr;
+        wchar_t ip[32] = {}; InetNtopW(AF_INET, &ia, ip, 32);
+        if (!seen.insert(ip).second) continue;
+        wchar_t mac[32];
+        swprintf_s(mac, L"%02X:%02X:%02X:%02X:%02X:%02X",
+                   r.bPhysAddr[0], r.bPhysAddr[1], r.bPhysAddr[2], r.bPhysAddr[3], r.bPhysAddr[4], r.bPhysAddr[5]);
+        out.push_back({ ip, mac, r.dwType == MIB_IPNET_TYPE_DYNAMIC ? L"Dynamic" : L"Static" });
+    }
+    return out;
+}
+
+static bool WolParseMac(const std::wstring& s, uint8_t mac[6]) {
+    std::wstring hex;
+    for (wchar_t c : s) {
+        if ((c >= L'0' && c <= L'9') || (c >= L'a' && c <= L'f') || (c >= L'A' && c <= L'F')) hex.push_back(c);
+    }
+    if (hex.size() != 12) return false;
+    auto hv = [](wchar_t c) -> int {
+        if (c >= L'0' && c <= L'9') return c - L'0';
+        if (c >= L'a' && c <= L'f') return c - L'a' + 10;
+        return c - L'A' + 10;
+    };
+    for (int i = 0; i < 6; ++i) mac[i] = (uint8_t)((hv(hex[2 * i]) << 4) | hv(hex[2 * i + 1]));
+    return true;
+}
+
+static bool WolSendMagicPacket(const std::wstring& macStr) {
+    uint8_t mac[6] = {};
+    if (!WolParseMac(macStr, mac)) return false;
+    uint8_t pkt[102];
+    memset(pkt, 0xFF, 6);
+    for (int i = 0; i < 16; ++i) memcpy(pkt + 6 + i * 6, mac, 6);
+    WSADATA wd = {};
+    if (WSAStartup(MAKEWORD(2, 2), &wd) != 0) return false;
+    SOCKET s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    bool ok = false;
+    if (s != INVALID_SOCKET) {
+        BOOL br = TRUE;
+        setsockopt(s, SOL_SOCKET, SO_BROADCAST, (const char*)&br, sizeof(br));
+        sockaddr_in sa = {}; sa.sin_family = AF_INET; sa.sin_port = htons(9); sa.sin_addr.s_addr = INADDR_BROADCAST;
+        ok = sendto(s, (const char*)pkt, sizeof(pkt), 0, (sockaddr*)&sa, sizeof(sa)) == sizeof(pkt);
+        closesocket(s);
+    }
+    WSACleanup();
+    return ok;
+}
+
+// 5.2 Live ICMP Ping & Latency Monitor (:ping) — lazy iphlpapi.dll IcmpSendEcho
+struct PingReport { std::wstring host, ip, summary; int sent = 0, recv = 0, minMs = 0, avgMs = 0, maxMs = 0, jitterMs = 0; };
+static PingReport g_lastPing;
+static bool g_hasLastPing = false;
+static volatile LONG g_pingBusy = 0;
+
+struct SdIcmpEchoReply {
+    ULONG Address, Status, RoundTripTime;
+    USHORT DataSize, Reserved;
+    PVOID Data;
+    BYTE Ttl, Tos, Flags, OptionsSize;
+    PVOID OptionsData;
+};
+
+static DWORD WINAPI PingWorkerThread(LPVOID param) {
+    std::wstring* pHost = (std::wstring*)param;
+    std::wstring host = (pHost && !pHost->empty()) ? *pHost : L"1.1.1.1";
+    delete pHost;
+    auto* rep = new PingReport();
+    rep->host = host;
+
+    WSADATA wd = {};
+    bool wsaOk = WSAStartup(MAKEWORD(2, 2), &wd) == 0;
+    ULONG addr = INADDR_NONE;
+    if (wsaOk) {
+        in_addr ia = {};
+        if (InetPtonW(AF_INET, host.c_str(), &ia) == 1) {
+            addr = ia.S_un.S_addr;
+            rep->ip = host;
+        } else {
+            ADDRINFOW hints = {}, *ai = nullptr;
+            hints.ai_family = AF_INET;
+            if (GetAddrInfoW(host.c_str(), nullptr, &hints, &ai) == 0 && ai) {
+                addr = ((sockaddr_in*)ai->ai_addr)->sin_addr.S_un.S_addr;
+                wchar_t ipb[32] = {}; InetNtopW(AF_INET, &((sockaddr_in*)ai->ai_addr)->sin_addr, ipb, 32);
+                rep->ip = ipb;
+                FreeAddrInfoW(ai);
+            }
+        }
+    }
+
+    HMODULE iph = LoadLibraryW(L"iphlpapi.dll");
+    using FnCreate = HANDLE (WINAPI*)();
+    using FnSend = DWORD (WINAPI*)(HANDLE, ULONG, LPVOID, WORD, LPVOID, LPVOID, DWORD, DWORD);
+    using FnClose = BOOL (WINAPI*)(HANDLE);
+    auto pCreate = iph ? (FnCreate)GetProcAddress(iph, "IcmpCreateFile") : nullptr;
+    auto pSend = iph ? (FnSend)GetProcAddress(iph, "IcmpSendEcho") : nullptr;
+    auto pClose = iph ? (FnClose)GetProcAddress(iph, "IcmpCloseHandle") : nullptr;
+
+    if (addr != INADDR_NONE && pCreate && pSend && pClose) {
+        HANDLE hIcmp = pCreate();
+        if (hIcmp && hIcmp != INVALID_HANDLE_VALUE) {
+            char payload[32] = "StarDesktopPingPayload123456789";
+            BYTE replyBuf[256] = {};
+            std::vector<int> rtts;
+            rep->sent = 4;
+            for (int i = 0; i < 4; ++i) {
+                DWORD rc = pSend(hIcmp, addr, payload, sizeof(payload), nullptr, replyBuf, sizeof(replyBuf), 1500);
+                if (rc > 0) {
+                    auto* er = (SdIcmpEchoReply*)replyBuf;
+                    if (er->Status == 0) { ++rep->recv; rtts.push_back((int)er->RoundTripTime); }
+                }
+                if (i < 3) Sleep(150);
+            }
+            pClose(hIcmp);
+            if (!rtts.empty()) {
+                int mn = rtts[0], mx = rtts[0], sum = 0, jsum = 0;
+                for (size_t i = 0; i < rtts.size(); ++i) {
+                    if (rtts[i] < mn) mn = rtts[i];
+                    if (rtts[i] > mx) mx = rtts[i];
+                    sum += rtts[i];
+                    if (i > 0) jsum += abs(rtts[i] - rtts[i - 1]);
+                }
+                rep->minMs = mn; rep->maxMs = mx; rep->avgMs = sum / (int)rtts.size();
+                rep->jitterMs = rtts.size() > 1 ? (jsum / (int)(rtts.size() - 1)) : 0;
+                int loss = ((rep->sent - rep->recv) * 100) / rep->sent;
+                rep->summary = host + L" (" + rep->ip + L"): avg " + std::to_wstring(rep->avgMs) + L" ms  (min " +
+                               std::to_wstring(rep->minMs) + L", max " + std::to_wstring(rep->maxMs) + L", jitter " +
+                               std::to_wstring(rep->jitterMs) + L" ms, " + std::to_wstring(loss) + L"% loss)";
+            } else {
+                rep->summary = host + L" (" + rep->ip + L"): 100% packet loss (request timed out)";
+            }
+        }
+    } else {
+        rep->summary = L"Could not resolve host \"" + host + L"\"";
+    }
+    if (iph) FreeLibrary(iph);
+    if (wsaOk) WSACleanup();
+    InterlockedExchange(&g_pingBusy, 0);
+    if (g_taskbar && IsWindow(g_taskbar)) {
+        if (!PostMessageW(g_taskbar, WM_APP_PING_DONE, 0, (LPARAM)rep)) delete rep;
+    } else delete rep;
+    return 0;
+}
+
+static void PingStart(const std::wstring& host) {
+    if (InterlockedCompareExchange(&g_pingBusy, 1, 0) != 0) {
+        TipShow(L"Ping", L"A ping test is already running...", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    std::wstring h = Trim(host).empty() ? L"1.1.1.1" : Trim(host);
+    TipShow(L"Pinging " + h, L"Sending 4 ICMP echo requests...", 0, false, nullptr, 0, nullptr);
+    HANDLE th = CreateThread(nullptr, 0, PingWorkerThread, new std::wstring(h), 0, nullptr);
+    if (th) CloseHandle(th); else InterlockedExchange(&g_pingBusy, 0);
+}
+
+// 5.3 Hardware & Battery Health Report (:hw, :bathealth)
+static std::vector<std::pair<std::wstring, std::wstring>> HardwareReportLines() {
+    std::vector<std::pair<std::wstring, std::wstring>> out;
+    // CPU brand via __cpuid
+    int regs[4] = {}; char brand[49] = {};
+    __cpuid(regs, 0x80000000);
+    if ((unsigned)regs[0] >= 0x80000004u) {
+        for (int i = 0; i < 3; ++i) {
+            __cpuid(regs, 0x80000002 + i);
+            memcpy(brand + i * 16, regs, 16);
+        }
+    }
+    SYSTEM_INFO si = {}; GetNativeSystemInfo(&si);
+    std::wstring cpu = Trim(StFromUtf8(brand));
+    if (cpu.empty()) cpu = L"x86/x64 Processor";
+    out.push_back({ L"CPU", cpu + L"  (" + std::to_wstring(si.dwNumberOfProcessors) + L" logical cores)" });
+
+    // Memory
+    MEMORYSTATUSEX ms = { sizeof(ms) };
+    if (GlobalMemoryStatusEx(&ms)) {
+        wchar_t b[96];
+        double tot = (double)ms.ullTotalPhys / (1024.0 * 1024.0 * 1024.0);
+        double avail = (double)ms.ullAvailPhys / (1024.0 * 1024.0 * 1024.0);
+        swprintf_s(b, L"%.1f GB total  ·  %.1f GB free  (%lu%% used)", tot, avail, (unsigned long)ms.dwMemoryLoad);
+        out.push_back({ L"Memory (RAM)", b });
+    }
+
+    // GPU adapters
+    std::set<std::wstring> gpus;
+    for (DWORD i = 0; i < 16; ++i) {
+        DISPLAY_DEVICEW dd = { sizeof(dd) };
+        if (!EnumDisplayDevicesW(nullptr, i, &dd, 0)) break;
+        if (dd.DeviceString[0] && gpus.insert(dd.DeviceString).second)
+            out.push_back({ L"GPU", dd.DeviceString });
+    }
+
+    // Uptime & Power Plan
+    ULONGLONG upSec = GetTickCount64() / 1000ULL;
+    wchar_t upb[64];
+    swprintf_s(upb, L"%llud %lluh %llum  ·  Power plan: %s",
+               (unsigned long long)(upSec / 86400), (unsigned long long)((upSec % 86400) / 3600),
+               (unsigned long long)((upSec % 3600) / 60), PowerActivePlanName().c_str());
+    out.push_back({ L"Uptime & Power", upb });
+
+    // Fixed Drives
+    DWORD dmask = GetLogicalDrives();
+    for (int i = 2; i < 26; ++i) {
+        if (!(dmask & (1u << i))) continue;
+        wchar_t root[4] = { (wchar_t)(L'A' + i), L':', L'\\', 0 };
+        if (GetDriveTypeW(root) != DRIVE_FIXED) continue;
+        ULARGE_INTEGER av = {}, tot = {}, fr = {};
+        if (GetDiskFreeSpaceExW(root, &av, &tot, &fr) && tot.QuadPart > 0) {
+            wchar_t db[96];
+            double tGb = (double)tot.QuadPart / (1024.0 * 1024.0 * 1024.0);
+            double fGb = (double)fr.QuadPart / (1024.0 * 1024.0 * 1024.0);
+            swprintf_s(db, L"%.1f GB free of %.1f GB  (%.0f%% free)", fGb, tGb, (fGb * 100.0) / tGb);
+            out.push_back({ std::wstring(L"Drive ") + root, db });
+        }
+    }
+
+    // Battery status
+    SYSTEM_POWER_STATUS sps = {};
+    if (GetSystemPowerStatus(&sps) && !(sps.BatteryFlag & 128) && sps.BatteryFlag != 255) {
+        std::wstring bs = std::to_wstring((int)sps.BatteryLifePercent) + L"%  ·  " +
+                          (sps.ACLineStatus == 1 ? L"AC connected / charging" : L"On battery");
+        if (sps.BatteryLifeTime != (DWORD)-1)
+            bs += L"  ·  ~" + std::to_wstring(sps.BatteryLifeTime / 60) + L" min remaining";
+        out.push_back({ L"Battery", bs });
+    } else {
+        out.push_back({ L"Battery", L"Desktop / AC power (no battery)" });
+    }
+    return out;
+}
+
+// 5.4 Wi-Fi Password Reveal & Shareable Wi-Fi QR (:wifipass)
+static bool WifiRevealConnected(std::wstring& outSsid, std::wstring& outPass, std::wstring& outErr) {
+    outSsid.clear(); outPass.clear(); outErr.clear();
+    HANDLE hc = nullptr; DWORD ver = 0;
+    if (WlanOpenHandle(2, nullptr, &ver, &hc) != ERROR_SUCCESS) { outErr = L"WLAN service unavailable."; return false; }
+    PWLAN_INTERFACE_INFO_LIST il = nullptr;
+    bool ok = false;
+    if (WlanEnumInterfaces(hc, nullptr, &il) == ERROR_SUCCESS && il) {
+        for (DWORD i = 0; i < il->dwNumberOfItems; ++i) {
+            GUID g = il->InterfaceInfo[i].InterfaceGuid;
+            DWORD sz = 0; WLAN_CONNECTION_ATTRIBUTES* ca = nullptr;
+            if (WlanQueryInterface(hc, &g, wlan_intf_opcode_current_connection, nullptr, &sz, (PVOID*)&ca, nullptr) == ERROR_SUCCESS && ca) {
+                outSsid = ca->strProfileName;
+                WlanFreeMemory(ca);
+                if (!outSsid.empty()) {
+                    LPWSTR xml = nullptr; DWORD flags = WLAN_PROFILE_GET_PLAINTEXT_KEY, access = 0;
+                    if (WlanGetProfile(hc, &g, outSsid.c_str(), nullptr, &xml, &flags, &access) == ERROR_SUCCESS && xml) {
+                        std::wstring xs = xml;
+                        WlanFreeMemory(xml);
+                        size_t a = xs.find(L"<keyMaterial>");
+                        size_t b = a != std::wstring::npos ? xs.find(L"</keyMaterial>", a + 13) : std::wstring::npos;
+                        if (a != std::wstring::npos && b != std::wstring::npos) outPass = xs.substr(a + 13, b - (a + 13));
+                        ok = true;
+                        break;
+                    } else {
+                        outErr = L"Could not read plaintext key for \"" + outSsid + L"\" (may require Administrator).";
+                    }
+                }
+            }
+        }
+        WlanFreeMemory(il);
+    }
+    WlanCloseHandle(hc, nullptr);
+    if (!ok && outErr.empty()) outErr = L"Not currently connected to a Wi-Fi network.";
+    return ok;
+}
+
+static std::wstring WifiQrEscape(const std::wstring& s) {
+    std::wstring r;
+    for (wchar_t c : s) {
+        if (c == L'\\' || c == L';' || c == L',' || c == L':' || c == L'"') r.push_back(L'\\');
+        r.push_back(c);
+    }
+    return r;
+}
+
+static std::wstring WifiBuildQrPayload(const std::wstring& ssid, const std::wstring& pass) {
+    if (pass.empty()) return L"WIFI:T:nopass;S:" + WifiQrEscape(ssid) + L";;";
+    return L"WIFI:T:WPA;S:" + WifiQrEscape(ssid) + L";P:" + WifiQrEscape(pass) + L";;";
+}
+
 static void ReadClipboardHistory(HWND owner) {
     if (GetTickCount64() < g_selfClipUntil) return;
     static UINT excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");   // set by password managers
@@ -7904,6 +9339,34 @@ static const LCmd g_lcmds[] = {
     { L"bookmarks", L"[query]", L"Search Chrome, Edge, Brave & BrowserOS bookmarks (also: b <query>)", LC_LIST },
     { L"hash", L"<file|text>", L"Compute SHA-256 checksum of a file path or text", LC_LIST },
     { L"imgconv", L"<path> <png|jpg|bmp>", L"Convert image format using built-in GDI+ encoders", LC_ACT },
+    { L"b64", L"[text]", L"Base64 encode and decode text (or clipboard)", LC_LIST },
+    { L"url", L"[text]", L"URL percent-encode and decode text (or clipboard)", LC_LIST },
+    { L"json", L"[text]", L"Pretty-print or minify JSON from clipboard or argument", LC_LIST },
+    { L"case", L"[text]", L"Transform text/clipboard to UPPER, lower, Title, camel, snake, kebab", LC_LIST },
+    { L"qr", L"[text|url]", L"Generate an offline scannable QR code card (or clipboard/Remote URL)", LC_ACT },
+    { L"env", L"[filter]", L"Inspect User & System environment variables and clean broken PATH", LC_LIST },
+    { L"services", L"[filter]", L"Search Windows services and Start/Stop them", LC_LIST },
+    { L"top", L"[filter]", L"Rank running processes by RAM usage (Enter trims Working Set)", LC_LIST },
+    { L"trimmem", L"", L"Trim working-set memory of background user processes", LC_ACT },
+    { L"monitor", L"[0-100]", L"External monitor DDC/CI hardware brightness & input switcher", LC_LIST },
+    { L"mon", L"[next|lock|unlock]", L"Teleport cursor to next monitor or lock cursor to active monitor", LC_ACT },
+    { L"dim", L"[0-80]", L"Click-through screen dimmer overlay (0 disables)", LC_ACT },
+    { L"spotlight", L"[on|off]", L"Focus spotlight: dim everything behind the active foreground window", LC_ACT },
+    { L"eyebreak", L"[on|off]", L"Toggle 20-20-20 eye-break reminder every 20 active minutes", LC_ACT },
+    { L"plain", L"", L"Strip rich formatting from clipboard and paste plain text", LC_ACT },
+    { L"expand", L"[on|off|add <trig> <text>]", L"Manage lightweight global text-expander abbreviations", LC_LIST },
+    { L"timer", L"[15m label]", L"Start or list named countdown timers with completion alert", LC_LIST },
+    { L"tz", L"[city]", L"World clock: live local time across major cities", LC_LIST },
+    { L"automute", L"[on|off]", L"Automatically mute audio on screen lock and restore on unlock", LC_ACT },
+    { L"disk", L"[folder]", L"Analyze largest files and folder sizes (defaults to user profile)", LC_LIST },
+    { L"dupes", L"[folder]", L"Find exact duplicate files via size + SHA-256 (defaults to Downloads)", LC_LIST },
+    { L"whoislocking", L"<file>", L"Find which process is locking a file via Restart Manager", LC_LIST },
+    { L"organize", L"[undo]", L"Auto-organize Desktop files into category Fences (with undo)", LC_ACT },
+    { L"lan", L"", L"List local LAN devices (IP + MAC) from ARP table (Enter sends WoL)", LC_LIST },
+    { L"wol", L"<MAC>", L"Send a Wake-on-LAN magic packet to AA:BB:CC:DD:EE:FF", LC_ACT },
+    { L"ping", L"[host]", L"Send 4 ICMP pings with min/avg/max/jitter latency report", LC_LIST },
+    { L"hw", L"", L"Hardware, GPU, RAM, storage & battery health summary (Enter copies)", LC_LIST },
+    { L"wifipass", L"", L"Reveal current Wi-Fi password and show scannable Wi-Fi QR card", LC_LIST },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
@@ -7953,6 +9416,21 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"perf" || w == L"performance") return L"gamemode";
     if (w == L"bm" || w == L"bookmark") return L"bookmarks";
     if (w == L"sha256" || w == L"checksum") return L"hash";
+    if (w == L"base64") return L"b64";
+    if (w == L"urlencode") return L"url";
+    if (w == L"qrcode") return L"qr";
+    if (w == L"path") return L"env";
+    if (w == L"svc" || w == L"service") return L"services";
+    if (w == L"ram" || w == L"mem") return L"top";
+    if (w == L"ddc" || w == L"display") return L"monitor";
+    if (w == L"focusdim") return L"spotlight";
+    if (w == L"worldclock" || w == L"timezone") return L"tz";
+    if (w == L"bigfiles" || w == L"storage") return L"disk";
+    if (w == L"duplicates") return L"dupes";
+    if (w == L"lockfile" || w == L"locked") return L"whoislocking";
+    if (w == L"nettest" || w == L"latency") return L"ping";
+    if (w == L"hardware" || w == L"specs" || w == L"bathealth") return L"hw";
+    if (w == L"wifiqr") return L"wifipass";
     return w;
 }
 static void IpRows() {
@@ -7976,6 +9454,7 @@ static void IpRows() {
 }
 static Result MakeResultFromPath(const std::wstring& p, int forceFolder);
 static void FillResultIcons(size_t from);
+static std::wstring HomeDirW();
 static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
     SYSTEMTIME st; GetLocalTime(&st);
     if (n == L"ip") IpRows();
@@ -8176,6 +9655,232 @@ static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
                 hex = Sha256Bytes((const uint8_t*)u8.data(), u8.size());
                 PushRow(RK_CALC, hex, L"SHA-256 of UTF-8 text   |  Enter copies", hex);
             }
+        }
+    }
+    else if (n == L"b64") {
+        std::wstring src = Trim(arg).empty() ? ReadClipboardTextW() : arg;
+        if (src.empty()) { PushRow(RK_INFO, L"Usage: :b64 <text> (or copy text to clipboard first)", L""); }
+        else {
+            std::string u8 = StToUtf8(src);
+            std::wstring enc = StFromUtf8(B64Encode(u8));
+            PushRow(RK_CALC, enc, L"Base64 encoded   |  Enter copies", enc);
+            std::string dec;
+            if (B64Decode(u8, dec) && !dec.empty()) {
+                std::wstring dw = StFromUtf8(dec);
+                PushRow(RK_CALC, dw, L"Base64 decoded   |  Enter copies", dw);
+            }
+        }
+    }
+    else if (n == L"url") {
+        std::wstring src = Trim(arg).empty() ? ReadClipboardTextW() : arg;
+        if (src.empty()) { PushRow(RK_INFO, L"Usage: :url <text> (or copy text to clipboard first)", L""); }
+        else {
+            std::string u8 = StToUtf8(src);
+            std::wstring enc = StFromUtf8(UrlEncode(u8)), dec = StFromUtf8(UrlDecode(u8));
+            PushRow(RK_CALC, enc, L"URL encoded   |  Enter copies", enc);
+            if (dec != src) PushRow(RK_CALC, dec, L"URL decoded   |  Enter copies", dec);
+        }
+    }
+    else if (n == L"json") {
+        std::wstring src = Trim(arg).empty() ? ReadClipboardTextW() : arg;
+        if (src.empty()) { PushRow(RK_INFO, L"Copy JSON to clipboard or type :json {\"a\":1}", L""); }
+        else {
+            std::wstring pretty = JsonTransform(src, true), mini = JsonTransform(src, false);
+            PushRow(RK_CALC, L"Copy pretty-printed JSON (" + std::to_wstring(pretty.size()) + L" chars)", mini.substr(0, 90), pretty);
+            PushRow(RK_CALC, L"Copy minified JSON (" + std::to_wstring(mini.size()) + L" chars)", mini.substr(0, 90), mini);
+        }
+    }
+    else if (n == L"case") {
+        std::wstring src = Trim(arg).empty() ? ReadClipboardTextW() : arg;
+        if (src.empty()) { PushRow(RK_INFO, L"Usage: :case <text> (or copy text to clipboard)", L""); }
+        else {
+            std::wstring up = CaseToUpper(src), lo = Lower(src), ti = CaseToTitle(src), ca = CaseToCamel(src), sn = CaseJoin(src, L'_'), kb = CaseJoin(src, L'-');
+            PushRow(RK_CALC, up, L"UPPERCASE   |  Enter copies", up);
+            PushRow(RK_CALC, lo, L"lowercase   |  Enter copies", lo);
+            PushRow(RK_CALC, ti, L"Title Case   |  Enter copies", ti);
+            if (!ca.empty()) PushRow(RK_CALC, ca, L"camelCase   |  Enter copies", ca);
+            if (!sn.empty()) PushRow(RK_CALC, sn, L"snake_case   |  Enter copies", sn);
+            if (!kb.empty()) PushRow(RK_CALC, kb, L"kebab-case   |  Enter copies", kb);
+        }
+    }
+    else if (n == L"env") {
+        PushRow(RK_ACT, L"Clean missing/broken directories from User PATH", L"Removes non-existent folders from HKCU\\Environment\\Path", L"envcleanpath", L"");
+        auto list = EnvEnumAll(arg);
+        int shown = 0;
+        for (const auto& e : list) {
+            PushRow(RK_CALC, e.name + L"  [" + e.scope + L"]", e.value + L"   |  Enter copies value", e.value);
+            if (++shown >= 18) break;
+        }
+        if (!shown) PushRow(RK_INFO, L"No matching environment variables", L"");
+    }
+    else if (n == L"services") {
+        auto list = ServicesEnum(arg);
+        int shown = 0;
+        for (const auto& s : list) {
+            PushRow(RK_ACT, std::wstring(s.running ? L"[Running]  " : L"[Stopped]  ") + s.name,
+                    s.display + L"   |  Enter " + (s.running ? L"stops" : L"starts") + L" service", L"svctoggle",
+                    std::wstring(s.running ? L"0|" : L"1|") + s.name);
+            if (++shown >= 18) break;
+        }
+        if (!shown) PushRow(RK_INFO, L"No matching Windows services", L"Try :services wuauserv or :services spooler");
+    }
+    else if (n == L"top") {
+        PushRow(RK_ACT, L"Trim RAM working sets of all background user apps", L"Reclaims unused working-set pages safely (:trimmem)", L"trimmem", L"");
+        auto procs = TopListByRam(arg);
+        int shown = 0;
+        for (const auto& p : procs) {
+            PushRow(RK_ACT, p.name + L"  —  " + CleanFmtSize(p.ramBytes) + L"  (PID " + std::to_wstring(p.pid) + L")",
+                    L"Enter trims working-set RAM for this process", L"trimone", std::to_wstring(p.pid) + L"|" + p.name);
+            if (++shown >= 18) break;
+        }
+    }
+    else if (n == L"monitor") {
+        auto mons = MonDdcEnum();
+        if (mons.empty()) {
+            PushRow(RK_INFO, L"No DDC/CI physical monitors enumerated", L"Ensure DDC/CI is enabled in your monitor's OSD settings");
+        } else {
+            for (const auto& m : mons) {
+                std::wstring sub = m.ddcOk ? (L"DDC/CI brightness: " + std::to_wstring(m.curB) + L"/" + std::to_wstring(m.maxB)) : L"DDC/CI unavailable on this display";
+                PushRow(RK_INFO, L"Display " + std::to_wstring(m.idx + 1) + L": " + m.desc, sub);
+            }
+            static const int pcts[4] = { 25, 50, 75, 100 };
+            for (int p : pcts)
+                PushRow(RK_ACT, L"Set all DDC/CI monitors to " + std::to_wstring(p) + L"% brightness", L"Applies hardware backlight brightness via dxva2.dll", L"monbri", std::to_wstring(p));
+            PushRow(RK_ACT, L"Switch primary monitor input: HDMI-1", L"VCP 0x60 -> 0x11", L"moninp", L"17");
+            PushRow(RK_ACT, L"Switch primary monitor input: HDMI-2", L"VCP 0x60 -> 0x12", L"moninp", L"18");
+            PushRow(RK_ACT, L"Switch primary monitor input: DisplayPort-1", L"VCP 0x60 -> 0x0F", L"moninp", L"15");
+            PushRow(RK_ACT, L"Switch primary monitor input: USB-C", L"VCP 0x60 -> 0x1B", L"moninp", L"27");
+        }
+    }
+    else if (n == L"expand") {
+        ExpandLoad();
+        std::wstring a = Trim(arg);
+        if (Lower(a).rfind(L"add ", 0) == 0 && a.size() > 4) {
+            std::wstring rest = Trim(a.substr(4));
+            size_t sp = rest.find(L' ');
+            if (sp != std::wstring::npos) {
+                std::wstring trig = rest.substr(0, sp), val = Trim(rest.substr(sp + 1));
+                PushRow(RK_ACT, L"Add abbreviation \"" + trig + L"\" -> \"" + val + L"\"", L"Enter saves & enables Text Expander", L"expadd", trig + L"\t" + val);
+            }
+        }
+        PushRow(RK_ACT, std::wstring(L"Text Expander: ") + (g_expandOn ? L"ON (active)" : L"OFF") + L"  —  Enter toggles",
+                L"Type triggers like ;date, ;time, ;shrug anywhere (supports %date%, %time%, %clip%)", L"exptoggle", g_expandOn ? L"0" : L"1");
+        for (const auto& kv : g_expandRules)
+            PushRow(RK_ACT, kv.first + L"  ->  " + kv.second, L"Enter removes this abbreviation  |  Add with :expand add ;sig Best regards", L"expdel", kv.first);
+    }
+    else if (n == L"timer") {
+        std::wstring a = Trim(arg);
+        if (!a.empty()) {
+            size_t sp = a.find(L' ');
+            std::wstring dur = sp == std::wstring::npos ? a : a.substr(0, sp);
+            std::wstring lbl = sp == std::wstring::npos ? L"Timer" : Trim(a.substr(sp + 1));
+            int secs = TimerParseSeconds(dur);
+            if (secs > 0) PushRow(RK_ACT, L"Start timer \"" + lbl + L"\" for " + ScreenTimeFmt((DWORD)secs), L"Enter starts countdown with alert when done", L"timeradd", std::to_wstring(secs) + L"|" + lbl);
+        } else {
+            PushRow(RK_ACT, L"Quick 5 minute timer", L"Type :timer 15m pasta for custom duration & label", L"timeradd", L"300|5m Timer");
+            PushRow(RK_ACT, L"Quick 15 minute timer", L"Starts a 15-minute countdown", L"timeradd", L"900|15m Timer");
+        }
+        ULONGLONG now = GetTickCount64();
+        for (const auto& t : g_timers) {
+            DWORD rem = t.endTick > now ? (DWORD)((t.endTick - now + 999) / 1000) : 0;
+            PushRow(RK_ACT, L"Active: " + t.label + L"  (" + ScreenTimeFmt(rem) + L" left)", L"Enter cancels this timer", L"timerdel", std::to_wstring(t.id));
+        }
+    }
+    else if (n == L"tz") {
+        std::wstring fl = Lower(Trim(arg));
+        int shown = 0;
+        for (const auto& c : g_tzCities) {
+            if (!fl.empty() && Lower(c.city).find(fl) == std::wstring::npos && Lower(c.aliases).find(fl) == std::wstring::npos) continue;
+            std::wstring tm = TzFormatCityTime(c);
+            PushRow(RK_CALC, std::wstring(c.city) + L"  —  " + tm, L"World clock   |  Enter copies", std::wstring(c.city) + L": " + tm);
+            if (++shown >= 18) break;
+        }
+        if (!shown) PushRow(RK_INFO, L"No city matches \"" + arg + L"\"", L"Try :tz tokyo, :tz london, :tz nyc, :tz jerusalem");
+    }
+    else if (n == L"disk") {
+        std::wstring dir = Trim(arg);
+        if (dir.size() >= 2 && dir.front() == L'"' && dir.back() == L'"') dir = dir.substr(1, dir.size() - 2);
+        if (dir.empty()) dir = HomeDirW();
+        while (dir.size() > 3 && dir.back() == L'\\') dir.pop_back();
+        std::vector<DiskItem> topFiles; ULONGLONG totBytes = 0; int scanned = 0;
+        DiskCollectTop(dir, topFiles, totBytes, 0, GetTickCount64(), scanned);
+        std::sort(topFiles.begin(), topFiles.end(), [](const DiskItem& a, const DiskItem& b) { return a.bytes > b.bytes; });
+        PushRow(RK_INFO, L"Scanned " + dir + L" — " + CleanFmtSize(totBytes), std::to_wstring(scanned) + L" items scanned (showing files >= 5 MB)");
+        int shown = 0;
+        for (const auto& f : topFiles) {
+            PushRow(RK_ACT, CleanFmtSize(f.bytes) + L"  —  " + FileNameOf(f.path), f.path + L"   |  Enter reveals in folder", L"openloc", f.path);
+            if (++shown >= 16) break;
+        }
+    }
+    else if (n == L"dupes") {
+        std::wstring dir = Trim(arg);
+        if (dir.size() >= 2 && dir.front() == L'"' && dir.back() == L'"') dir = dir.substr(1, dir.size() - 2);
+        if (dir.empty()) dir = HomeDirW() + L"\\Downloads";
+        auto groups = DupesScanFolder(dir);
+        if (groups.empty()) {
+            PushRow(RK_INFO, L"No duplicate files found in " + dir, L"Grouped by exact size + SHA-256 (pass any folder: :dupes C:\\Folder)");
+        } else {
+            ULONGLONG wasted = 0;
+            for (const auto& g : groups) wasted += g.size * (g.paths.size() - 1);
+            PushRow(RK_INFO, std::to_wstring(groups.size()) + L" duplicate group(s) in " + dir + L" — " + CleanFmtSize(wasted) + L" reclaimable", L"Enter reveals duplicate file in folder");
+            int shown = 0;
+            for (const auto& g : groups) {
+                PushRow(RK_ACT, std::to_wstring(g.paths.size()) + L"x  " + FileNameOf(g.paths[0]) + L"  (" + CleanFmtSize(g.size) + L" each)",
+                        g.paths[1] + L"   |  SHA-256: " + g.sha.substr(0, 12) + L"...", L"openloc", g.paths[1]);
+                if (++shown >= 15) break;
+            }
+        }
+    }
+    else if (n == L"whoislocking") {
+        std::wstring fp = Trim(arg);
+        if (fp.size() >= 2 && fp.front() == L'"' && fp.back() == L'"') fp = fp.substr(1, fp.size() - 2);
+        if (fp.empty()) {
+            PushRow(RK_INFO, L"Usage: :whoislocking <full file path>", L"Also available in right-click menu on any launcher file result");
+        } else {
+            auto holders = FileLockFindHolders(fp);
+            if (holders.empty()) {
+                PushRow(RK_INFO, L"No active process lock detected on " + FileNameOf(fp), fp);
+            } else {
+                for (const auto& h : holders) {
+                    PushRow(RK_ACT, L"Locked by: " + h.procName + L"  (PID " + std::to_wstring(h.pid) + L")",
+                            h.appName + L"   |  Enter ends process to unlock file", L"portkill", std::to_wstring(h.pid) + L"|" + h.procName);
+                }
+            }
+        }
+    }
+    else if (n == L"lan") {
+        auto devs = LanReadArpTable();
+        if (devs.empty()) PushRow(RK_INFO, L"No LAN devices in ARP cache", L"Try pinging a local subnet address first");
+        else {
+            int shown = 0;
+            for (const auto& d : devs) {
+                PushRow(RK_ACT, d.ip + L"  —  " + d.mac + L"  [" + d.type + L"]", L"Enter sends Wake-on-LAN magic packet to this MAC", L"wol", d.mac);
+                if (++shown >= 18) break;
+            }
+        }
+    }
+    else if (n == L"ping") {
+        std::wstring h = Trim(arg).empty() ? L"1.1.1.1" : Trim(arg);
+        bool busy = InterlockedCompareExchange(&g_pingBusy, 0, 0) != 0;
+        PushRow(RK_ACT, busy ? L"Ping running..." : (L"Ping " + h + L" now (4 ICMP echoes)"),
+                L"Measures min / avg / max / jitter ms and packet loss", L"pingexec", h);
+        if (g_hasLastPing) {
+            PushRow(RK_CALC, g_lastPing.summary, L"Last ping result   |  Enter copies", g_lastPing.summary);
+        }
+    }
+    else if (n == L"hw") {
+        auto lines = HardwareReportLines();
+        std::wstring all;
+        for (const auto& l : lines) { PushRow(RK_CALC, l.first + L": " + l.second, L"Enter copies", l.first + L": " + l.second); all += l.first + L": " + l.second + L"\r\n"; }
+        PushRow(RK_ACT, L"Copy full hardware & battery report", L"Copies all lines above to clipboard", L"diagcopy", all);
+    }
+    else if (n == L"wifipass") {
+        std::wstring ssid, pass, err;
+        if (!WifiRevealConnected(ssid, pass, err)) {
+            PushRow(RK_INFO, L"Wi-Fi password unavailable", err);
+        } else {
+            PushRow(RK_CALC, ssid + L"  —  " + (pass.empty() ? L"(Open network / no password)" : pass), L"Enter copies Wi-Fi password", pass.empty() ? ssid : pass);
+            PushRow(RK_ACT, L"Show scannable Wi-Fi QR Code for \"" + ssid + L"\"", L"Phones can scan to join this Wi-Fi network immediately", L"wifiqr", ssid + L"\t" + pass);
         }
     }
     else if (n == L"usb") {
@@ -9523,6 +11228,166 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         else TipShow(L"Image conversion failed", L"Could not convert " + src + L" to " + fmt, 0, false, nullptr, 0, nullptr);
         return;
     }
+    if (n == L"qr") {
+        std::wstring txt = Trim(a);
+        if (txt.empty()) txt = ReadClipboardTextW();
+        if (txt.empty()) {
+            TipShow(L"QR Code Generator", L"Type :qr <text or URL> or copy text to clipboard first.", 0, false, nullptr, 0, nullptr);
+            return;
+        }
+        ShowQrCard(L"QR Code", txt.size() > 42 ? (txt.substr(0, 42) + L"...") : txt, txt);
+        return;
+    }
+    if (n == L"wifiqr") {
+        size_t tab = a.find(L'\t');
+        std::wstring ssid = tab == std::wstring::npos ? a : a.substr(0, tab);
+        std::wstring pass = tab == std::wstring::npos ? L"" : a.substr(tab + 1);
+        ShowQrCard(L"Wi-Fi QR: " + ssid, L"Scan with phone camera to join", WifiBuildQrPayload(ssid, pass));
+        return;
+    }
+    if (n == L"envcleanpath") {
+        int rm = EnvCleanBrokenUserPath();
+        TipShow(L"PATH cleanup", rm > 0 ? (L"Removed " + std::to_wstring(rm) + L" missing folder(s) from User PATH.") : L"All folders in User PATH exist.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"svctoggle") {
+        if (a.size() > 2 && a[1] == L'|') ServiceToggle(a.substr(2), a[0] == L'1');
+        return;
+    }
+    if (n == L"trimmem") {
+        ULONGLONG freed = 0; int cnt = TrimAllUserProcesses(freed);
+        TipShow(L"Memory trimmed", L"Trimmed " + std::to_wstring(cnt) + L" processes — reclaimed ~" + CleanFmtSize(freed) + L" working set.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"trimone") {
+        size_t sep = a.find(L'|');
+        DWORD pid = (DWORD)_wtoi((sep == std::wstring::npos ? a : a.substr(0, sep)).c_str());
+        std::wstring nm = sep == std::wstring::npos ? std::to_wstring(pid) : a.substr(sep + 1);
+        bool ok = TrimSingleProcess(pid);
+        TipShow(L"Working-set trim", ok ? (L"Trimmed working set of " + nm + L".") : (L"Access denied trimming " + nm + L"."), 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"monbri") {
+        int pct = _wtoi(a.c_str());
+        bool ok = MonDdcApply(-1, pct, 0);
+        TipShow(L"External monitor brightness", ok ? (L"Set DDC/CI monitors to " + std::to_wstring(pct) + L"%.") : L"No DDC/CI monitor responded.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"moninp") {
+        DWORD code = (DWORD)_wtoi(a.c_str());
+        bool ok = MonDdcApply(0, -1, code);
+        TipShow(L"Monitor input switch", ok ? L"Sent DDC/CI VCP 0x60 input switch command." : L"Monitor did not accept DDC/CI input switch.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"mon") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"lock") MonSetCursorLock(true);
+        else if (v == L"unlock") MonSetCursorLock(false);
+        else if (!MonTeleportNext()) TipShow(L"Multi-monitor", L"Only one display is active.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"dim") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"off" || v == L"0") { g_spotDimPct = 0; g_spotFocusMode = false; }
+        else if (v.empty()) { g_spotDimPct = g_spotDimPct > 0 ? 0 : 40; }
+        else g_spotDimPct = imax(0, imin(80, _wtoi(v.c_str())));
+        SpotUpdate();
+        TipShow(L"Screen Dimmer", g_spotDimPct > 0 ? (L"Screen dimmed to " + std::to_wstring(g_spotDimPct) + L"% (:dim 0 to turn off).") : L"Screen dimmer turned off.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"spotlight") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_spotFocusMode = true;
+        else if (v == L"off" || v == L"0") { g_spotFocusMode = false; g_spotDimPct = 0; }
+        else g_spotFocusMode = !g_spotFocusMode;
+        if (g_spotFocusMode && g_spotDimPct == 0) g_spotDimPct = 45;
+        if (!g_spotFocusMode) g_spotDimPct = 0;
+        SpotUpdate();
+        TipShow(L"Focus Spotlight", g_spotFocusMode ? L"Dimming everything behind the active foreground window." : L"Focus Spotlight turned off.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"eyebreak") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_eyeBreakOn = true;
+        else if (v == L"off" || v == L"0") g_eyeBreakOn = false;
+        else if (v == L"reset") g_eyeActiveSecs = 0;
+        else g_eyeBreakOn = !g_eyeBreakOn;
+        RegSetDword(L"EyeBreak", g_eyeBreakOn ? 1 : 0);
+        TipShow(L"20-20-20 Eye Break", g_eyeBreakOn ? L"Eye-break reminders ON (every 20 active minutes)." : L"Eye-break reminders OFF.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"plain") { PastePlainTextNow(true); return; }
+    if (n == L"exptoggle") {
+        g_expandOn = a == L"1";
+        RegSetDword(L"TextExpander", g_expandOn ? 1 : 0);
+        if (g_expandOn) ExpandLoad();
+        TipShow(L"Text Expander", g_expandOn ? L"Text Expander ON (;date, ;time, ;shrug active globally)." : L"Text Expander OFF.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"expadd") {
+        size_t tab = a.find(L'\t');
+        if (tab != std::wstring::npos && tab > 0) {
+            ExpandLoad();
+            std::wstring tr = a.substr(0, tab), vl = a.substr(tab + 1);
+            bool upd = false;
+            for (auto& kv : g_expandRules) if (kv.first == tr) { kv.second = vl; upd = true; break; }
+            if (!upd) g_expandRules.push_back({ tr, vl });
+            g_expandOn = true; RegSetDword(L"TextExpander", 1); ExpandSave();
+            TipShow(L"Abbreviation saved", tr + L" -> " + vl, 0, false, nullptr, 0, nullptr);
+        }
+        return;
+    }
+    if (n == L"expdel") {
+        ExpandLoad();
+        for (auto it = g_expandRules.begin(); it != g_expandRules.end(); ++it) {
+            if (it->first == a) { g_expandRules.erase(it); ExpandSave(); TipShow(L"Abbreviation removed", a, 0, false, nullptr, 0, nullptr); break; }
+        }
+        return;
+    }
+    if (n == L"timeradd") {
+        size_t sep = a.find(L'|');
+        int secs = _wtoi((sep == std::wstring::npos ? a : a.substr(0, sep)).c_str());
+        std::wstring lbl = sep == std::wstring::npos ? L"Timer" : a.substr(sep + 1);
+        TimerAdd(secs, lbl);
+        TipShow(L"Timer started", lbl + L" — " + ScreenTimeFmt((DWORD)secs), 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"timerdel") {
+        int id = _wtoi(a.c_str());
+        for (auto it = g_timers.begin(); it != g_timers.end(); ++it) {
+            if (it->id == id) { g_timers.erase(it); TipShow(L"Timer cancelled", L"Removed active countdown timer.", 0, false, nullptr, 0, nullptr); break; }
+        }
+        return;
+    }
+    if (n == L"automute") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_autoMuteLock = true;
+        else if (v == L"off" || v == L"0") g_autoMuteLock = false;
+        else g_autoMuteLock = !g_autoMuteLock;
+        RegSetDword(L"AutoMuteLock", g_autoMuteLock ? 1 : 0);
+        if (g_autoMuteLock) AutoMuteRegisterWts(g_taskbar);
+        TipShow(L"Auto-Mute on Lock", g_autoMuteLock ? L"Audio will automatically mute when PC locks and restore on unlock." : L"Auto-Mute on Lock OFF.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"openloc" && !a.empty()) {
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + a + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (n == L"organize") {
+        bool undo = Lower(Trim(a)) == L"undo";
+        int moved = DesktopOrganizeIntoFences(undo);
+        TipShow(L"Desktop Auto-Organizer",
+                undo ? (moved >= 0 ? L"Restored previous Desktop Fence layout." : L"Nothing to undo.")
+                     : (L"Organized " + std::to_wstring(moved) + L" desktop file(s) into category Fences (:organize undo to revert)."),
+                0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"wol") {
+        bool ok = WolSendMagicPacket(a);
+        TipShow(L"Wake-on-LAN", ok ? (L"Sent magic UDP packet to " + a + L".") : L"Invalid MAC address (use AA:BB:CC:DD:EE:FF).", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"pingexec") { PingStart(a); return; }
     if (n == L"usbeject" && !a.empty()) {
         std::wstring err;
         if (UsbEjectDrive(a[0], err)) TipShow(L"Safe to remove hardware", L"Drive " + std::wstring(1, (wchar_t)towupper(a[0])) + L": has been safely ejected.", 0, false, nullptr, 0, nullptr);
@@ -10990,6 +12855,10 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                                  (shift ? 1 : 0) | (ctrl ? 2 : 0) | (alt ? 4 : 0));
                     return 1;
                 }
+            } else if (down && g_expandOn && !(k->flags & LLKHF_INJECTED)) {
+                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+                bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                ExpandFeedHookKey(k->vkCode, shift, ctrl, altDown);
             }
         }
     }
@@ -14914,6 +16783,8 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
     if (k == L"power")    { out = PowerActivePlanName(); return true; }
     if (k == L"gamemode") { out = g_gameModeLive ? L"Active" : (g_gameModeAuto ? L"Auto" : L"Off"); return true; }
     if (k == L"location") { out = LocationStatusText(); return true; }
+    if (k == L"timer")    { out = TimerStatusText(); return true; }
+    if (k == L"ping")     { out = g_hasLastPing ? (std::to_wstring(g_lastPing.avgMs) + L" ms") : L"-- ms"; return true; }
     if (k == L"name")   { out = w.name; return true; }
     if (k == L"data")   { out = w.data; return true; }
     if (k == L"user" || k == L"host") {
@@ -15566,6 +17437,54 @@ static void SaveFences() {
     std::vector<std::wstring> it;
     for (auto& f : g_fences) for (auto& n : f.items) it.push_back(f.name + L"|" + n);
     RegSetMulti(L"FenceItems", it);
+}
+static std::vector<Fence> g_orgUndoFences;
+static bool g_orgHasUndo = false;
+static void LayoutIcons();
+static int DesktopOrganizeIntoFences(bool undo) {
+    if (undo) {
+        if (!g_orgHasUndo) return -1;
+        g_fences = g_orgUndoFences;
+        g_orgHasUndo = false;
+        SaveFences(); LayoutIcons();
+        if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+        return (int)g_fences.size();
+    }
+    g_orgUndoFences = g_fences;
+    g_orgHasUndo = true;
+    auto catOf = [](const std::wstring& ext, bool isDir) -> const wchar_t* {
+        if (isDir) return L"Folders";
+        std::wstring e = Lower(ext);
+        if (!e.empty() && e[0] == L'.') e.erase(0, 1);
+        if (e == L"png" || e == L"jpg" || e == L"jpeg" || e == L"gif" || e == L"bmp" || e == L"webp" || e == L"svg" || e == L"ico") return L"Images";
+        if (e == L"pdf" || e == L"doc" || e == L"docx" || e == L"xls" || e == L"xlsx" || e == L"ppt" || e == L"pptx" || e == L"txt" || e == L"md" || e == L"csv") return L"Documents";
+        if (e == L"zip" || e == L"7z" || e == L"rar" || e == L"tar" || e == L"gz" || e == L"iso") return L"Archives";
+        if (e == L"exe" || e == L"msi" || e == L"msix" || e == L"bat" || e == L"cmd" || e == L"ps1") return L"Installers & Tools";
+        if (e == L"cpp" || e == L"h" || e == L"c" || e == L"py" || e == L"js" || e == L"ts" || e == L"json" || e == L"html" || e == L"css") return L"Code";
+        if (e == L"lnk" || e == L"url") return L"Shortcuts";
+        return L"Files";
+    };
+    std::map<std::wstring, std::vector<std::wstring>> buckets;
+    for (const auto& ic : g_icons) {
+        if (!ic.fs) continue;   // leave This PC / Recycle Bin free
+        buckets[catOf(ic.ext, ic.dir)].push_back(Lower(ic.name));
+    }
+    int moved = 0, col = 0;
+    for (const auto& kv : buckets) {
+        Fence* target = nullptr;
+        for (auto& f : g_fences) if (f.name == kv.first && f.page == g_deskPage) { target = &f; break; }
+        if (!target) {
+            int fx = 28 + (col % 3) * 320, fy = 28 + (col / 3) * 240;
+            Fence nf = {}; nf.name = kv.first; nf.rc = { fx, fy, fx + 300, fy + 220 }; nf.rolled = false; nf.page = g_deskPage;
+            g_fences.push_back(nf);
+            target = &g_fences.back();
+            ++col;
+        }
+        for (const auto& item : kv.second) { target->items.insert(item); ++moved; }
+    }
+    SaveFences(); LayoutIcons();
+    if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+    return moved;
 }
 static void LoadFences() {
     g_fences.clear();
@@ -20466,6 +22385,8 @@ static void NetworkMenu(HWND h) {
     }
     bool pxEn = false; std::wstring pxSrv; ProxyGetInfo(pxEn, pxSrv);
     AppendMenuW(m, MF_STRING | (pxEn ? MF_CHECKED : 0), 8, L"Windows system proxy");
+    AppendMenuW(m, MF_STRING, 9, L"Wi-Fi password & share QR");
+    AppendMenuW(m, MF_STRING, 10, L"Quick ICMP ping (1.1.1.1)");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING | (g_autoAllowLocation ? MF_CHECKED : 0), 4, L"Auto-allow all location");
     AppendMenuW(m, MF_STRING, 5, L"Allow all location permissions now");
@@ -20490,6 +22411,12 @@ static void NetworkMenu(HWND h) {
     else if (c == 6) ShellExecuteW(nullptr, L"open", L"ms-settings:network-status", nullptr, nullptr, SW_SHOWNORMAL);
     else if (c == 7) ShellExecuteW(nullptr, L"open", L"ncpa.cpl", nullptr, nullptr, SW_SHOWNORMAL);
     else if (c == 8) { ProxySetEnabled(!pxEn); TipShow(L"System Proxy", !pxEn ? L"Enabled." : L"Disabled.", 0, false, nullptr, 0, nullptr); }
+    else if (c == 9) {
+        std::wstring ssid, pass, err;
+        if (WifiRevealConnected(ssid, pass, err)) ShowQrCard(L"Wi-Fi QR: " + ssid, pass.empty() ? L"Open network" : (L"Password: " + pass), WifiBuildQrPayload(ssid, pass));
+        else TipShow(L"Wi-Fi password", err, 0, false, nullptr, 0, nullptr);
+    }
+    else if (c == 10) PingStart(L"1.1.1.1");
     else if (c >= 20 && c < 25) DnsApplyPreset(g_dnsPresets[c - 20].id);
 }
 
@@ -22570,7 +24497,12 @@ static DWORD WINAPI BrightWriteThread(LPVOID) {      // applies the latest reque
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     for (;;) {
         LONG t = InterlockedExchange(&g_brTarget, -1);
-        if (t >= 0) { __try { WmiSetBrightness((int)t); } __except (EXCEPTION_EXECUTE_HANDLER) {} continue; }
+        if (t >= 0) {
+            bool wmiOk = false;
+            __try { wmiOk = WmiSetBrightness((int)t); } __except (EXCEPTION_EXECUTE_HANDLER) { wmiOk = false; }
+            if (!wmiOk) MonDdcApply(-1, (int)t, 0);
+            continue;
+        }
         InterlockedExchange(&g_brBusy, 0);
         if (g_brTarget >= 0 && InterlockedCompareExchange(&g_brBusy, 1, 0) == 0) continue;
         break;
@@ -22589,11 +24521,21 @@ static void BrightApply(int pct) {
     }
     if (g_islandOn) IslandShowHud(2, pct);
 }
+static int WmiGetBrightnessSafe() {
+    int v = -1;
+    __try { v = WmiGetBrightness(); } __except (EXCEPTION_EXECUTE_HANDLER) { v = -1; }
+    return v;
+}
 static DWORD WINAPI BrightReadThread(LPVOID p) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     LPARAM revision = reinterpret_cast<LPARAM>(p);
-    int v = -1;
-    __try { v = WmiGetBrightness(); } __except (EXCEPTION_EXECUTE_HANDLER) { v = -1; }
+    int v = WmiGetBrightnessSafe();
+    if (v < 0) {
+        auto ddc = MonDdcEnum();
+        for (const auto& m : ddc) {
+            if (m.ddcOk && m.maxB > m.minB) { v = (int)((m.curB - m.minB) * 100 / (m.maxB - m.minB)); break; }
+        }
+    }
     if (!PostMessageW(g_qsWnd, WM_APP_BRIGHT, (WPARAM)(v < 0 ? 0 : v + 1), revision))
         InterlockedExchange(&g_brReading, 0);
     CoUninitialize();
@@ -31333,7 +33275,8 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 6) { KillTimer(h, 6); SendPasteKeys(); return 0; }
         if (w == 8) { KillTimer(h, 8); RefreshTasks(); InvalidateRect(h, nullptr, FALSE); SecInvalidateAll(); return 0; }
         if (g_restartSoon && !g_restart) { g_restartSoon = false; RequestRestart(); return 0; }       // a third-party DLL faulted: restart in safe mode
-        RefreshTasks(); TrayPurge(); AbPurge(); PollIndicators(false); ScreenTimeTick(); AwakeTick(); GameModeTick();
+        RefreshTasks(); TrayPurge(); AbPurge(); PollIndicators(false); ScreenTimeTick(); AwakeTick(); GameModeTick(); TimerTick(); EyeBreakTick();
+        if (g_spotFocusMode) SpotUpdate();
         { static int privTick = 0; if (++privTick % 5 == 0) PrivacyPollLiveDot(); }
         InvalidateRect(h, nullptr, FALSE);
         for (auto it = g_winMon.begin(); it != g_winMon.end();) { if (!IsWindow(it->first)) it = g_winMon.erase(it); else ++it; }
@@ -31397,6 +33340,21 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             delete txt;
         }
         return 0; }
+    case WM_APP_PING_DONE: {                                                   // 4.66.0: ICMP ping completed
+        PingReport* rep = (PingReport*)l;
+        if (rep) {
+            g_lastPing = *rep; g_hasLastPing = true;
+            TipShow(L"ICMP Ping", rep->summary, 0, false, nullptr, 0, nullptr);
+            delete rep;
+        }
+        return 0; }
+    case WM_APP_EXPAND: {                                                      // 4.66.0: async text expander
+        std::wstring* tmpl = (std::wstring*)l;
+        if (tmpl) { ExpandExecuteAsync((size_t)w, *tmpl); delete tmpl; }
+        return 0; }
+    case 0x02B1:                                                               // WM_WTSSESSION_CHANGE (4.66.0: auto-mute on lock)
+        AutoMuteOnSessionChange(w);
+        return 0;
     case WM_APP_SECREBUILD: SecRebuild(); return 0;
     case WM_CLIPBOARDUPDATE: ReadClipboardHistory(h); if (g_islandOn) IslandShowHud(5, 0); return 0;
     case WM_DPICHANGED: {
@@ -31773,6 +33731,7 @@ static void ResultContextMenu(HWND h, int idx) {
     AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 3, L"Open file location");
     AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 4, L"Copy full path");
     AppendMenuW(pm, MF_STRING | (real && r.kind != RK_FOLDER ? 0 : MF_GRAYED), 8, L"Compute SHA-256 hash");
+    AppendMenuW(pm, MF_STRING | (real && r.kind != RK_FOLDER ? 0 : MF_GRAYED), 14, L"Who is locking this file?");
     AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 9, L"Compress to .zip");
     AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 10, L"Open Terminal here");
     if (real && r.kind != RK_FOLDER && IsConvertibleImageExt(r.path)) {
@@ -31804,6 +33763,15 @@ static void ResultContextMenu(HWND h, int idx) {
         std::wstring hex;
         if (Sha256File(path, hex)) { CopyText(h, hex); TipShow(L"SHA-256 copied", hex, 0, false, nullptr, 0, nullptr); }
         else TipShow(L"SHA-256 failed", L"Could not read " + path, 0, false, nullptr, 0, nullptr);
+    }
+    else if (c == 14) {
+        auto holders = FileLockFindHolders(path);
+        if (holders.empty()) TipShow(L"File Lock Inspector", L"No process currently locking " + FileNameOf(path), 0, false, nullptr, 0, nullptr);
+        else {
+            std::wstring list;
+            for (const auto& lh : holders) { if (!list.empty()) list += L", "; list += lh.procName + L" (PID " + std::to_wstring(lh.pid) + L")"; }
+            TipShow(L"File locked by", list, 0, false, nullptr, 0, nullptr);
+        }
     }
     else if (c == 9) ZipPathAction(path);
     else if (c == 10) {
@@ -36908,6 +38876,50 @@ static int RunSelfTest() {
                     L"4.65.0 Power plans, Privacy audit, TCP port inspector, and widget tokens work live",
                     std::to_wstring(plans.size()) + L" power plan(s), " + std::to_wstring(ports.size()) + L" TCP port(s)");
         }
+
+        // ---- 4.66.0: Dev Transformers, Offline QR, Env/Services/Top, DDC/CI, Expander/Timers/TZ,
+        //              Dupes/Lock/Organize, LAN/WoL/Ping/HW/WiFiQR
+        {
+            std::string b64e = B64Encode("StarDesktop 4.66"), b64d;
+            bool b64Ok = b64e == "U3RhckRlc2t0b3AgNC42Ng==" && B64Decode(b64e, b64d) && b64d == "StarDesktop 4.66";
+            bool urlOk = UrlDecode(UrlEncode("a b&c=1")) == "a b&c=1";
+            bool jsonOk = JsonTransform(L"{ \"a\" : [1, 2] }", false) == L"{\"a\":[1,2]}";
+            bool caseOk = CaseToCamel(L"hello_world test") == L"helloWorldTest" &&
+                          CaseJoin(L"helloWorld", L'_') == L"hello_world" &&
+                          CaseToTitle(L"star desktop") == L"Star Desktop";
+            STCheck(b64Ok && urlOk && jsonOk && caseOk,
+                    L"4.66.0 Dev transformers (Base64, URL, JSON, case transforms) round-trip cleanly", L"");
+        }
+        {
+            QrMatrix q1, q2;
+            bool ok1 = QrEncodeUtf8("https://gitlab.com/ibay770/stardesktop", q1) && q1.size == 29 && q1.mod[0] == 1 && q1.mod[6] == 1;
+            std::wstring wp = WifiBuildQrPayload(L"MyNet;1", L"Pass:123");
+            bool ok2 = wp == L"WIFI:T:WPA;S:MyNet\\;1;P:Pass\\:123;;" && QrEncodeUtf8(StToUtf8(wp), q2) && q2.size >= 25;
+            STCheck(ok1 && ok2, L"4.66.0 Pure C++ ISO/IEC 18004 offline QR encoder and Wi-Fi QR escaping work",
+                    std::to_wstring(q1.size) + L"x" + std::to_wstring(q1.size) + L" matrix");
+        }
+        {
+            uint8_t mac[6] = {};
+            bool wolOk = WolParseMac(L"AA:BB:CC:DD:EE:FF", mac) && mac[0] == 0xAA && mac[5] == 0xFF && !WolParseMac(L"invalid", mac);
+            bool tmOk = TimerParseSeconds(L"15m") == 900 && TimerParseSeconds(L"90s") == 90 && TimerParseSeconds(L"2h") == 7200;
+            bool tzOk = !TzFormatCityTime(g_tzCities[0]).empty();
+            bool expOk = ExpandResolvePlaceholders(L"Today %date%").find(L"20") != std::wstring::npos;
+            bool alias66 = LcAlias(L"base64") == L"b64" && LcAlias(L"qrcode") == L"qr" && LcAlias(L"svc") == L"services" &&
+                           LcAlias(L"worldclock") == L"tz" && LcAlias(L"duplicates") == L"dupes" && LcAlias(L"hardware") == L"hw";
+            STCheck(wolOk && tmOk && tzOk && expOk && alias66,
+                    L"4.66.0 WoL MAC parser, timers, world clock, text expander placeholders, and aliases work", L"");
+        }
+        {
+            auto svcs = ServicesEnum(L"");
+            auto envs = EnvEnumAll(L"");
+            auto tops = TopListByRam(L"");
+            auto hw = HardwareReportLines();
+            std::wstring tmV, pgV;
+            bool tok66 = CwValue(L"timer", dummyW, tmV) && !tmV.empty() && CwValue(L"ping", dummyW, pgV) && !pgV.empty();
+            STCheck(!svcs.empty() && !envs.empty() && !tops.empty() && hw.size() >= 4 && tok66,
+                    L"4.66.0 Services, Env vars, RAM Top, Hardware report, and %timer%/%ping% tokens work live",
+                    std::to_wstring(svcs.size()) + L" services, " + std::to_wstring(tops.size()) + L" procs");
+        }
     }
 
     // ---- hotkeys
@@ -37308,6 +39320,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_autoAllowLocation = RegGetDword(L"AutoAllowLocation", 1) != 0;       // 4.64.0: auto-allow all Windows location permissions
     if (g_autoAllowLocation) LocationAllowAll(true);
     g_gameModeAuto = RegGetDword(L"GameMode", 0) != 0;                     // 4.65.0: auto Game / Performance Mode
+    g_eyeBreakOn = RegGetDword(L"EyeBreak", 0) != 0;                       // 4.66.0: 20-20-20 eye-break reminder
+    g_expandOn = RegGetDword(L"TextExpander", 0) != 0;                     // 4.66.0: global text expander
+    if (g_expandOn) ExpandLoad();
+    g_autoMuteLock = RegGetDword(L"AutoMuteLock", 0) != 0;                 // 4.66.0: auto-mute on lock
     LoadPins(); SeedDefaultPins();
     LoadBarMenus();                        // taskbar menus (buttons that open a list) and folder menus
     BuildMenuEntries();
@@ -37440,6 +39456,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_msHook = SetWindowsHookExW(WH_MOUSE_LL, LLMouseProc, GetModuleHandleW(nullptr), 0);      // 4.20.0: Win+wheel opacity
     g_snapHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr, SnapWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
+    if (g_autoMuteLock) AutoMuteRegisterWts(g_taskbar);
     UpdateCheckStart();                     // opt-in: does nothing unless the setting is on and a source is set
 
     if (g_searchOnLaunch && RegGetDword(L"TourDone", 0) != 0) {
@@ -37468,6 +39485,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_nightLight) ApplyNightLight(false);
     if (g_awakeOn) AwakeSet(false, 0, false);
     if (g_gameModeLive) GameModeApply(false);
+    if (g_cursorLocked) ClipCursor(nullptr);
+    if (g_spotWnd) { DestroyWindow(g_spotWnd); g_spotWnd = nullptr; }
     RevokeTaskbarListCOM();
     GdiplusShutdown(g_gdipToken);
     OleUninitialize();
