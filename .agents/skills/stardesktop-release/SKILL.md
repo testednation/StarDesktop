@@ -20,11 +20,12 @@ description: >-
 - **Vendored C++/WinRT headers** live in `winrt/` (`Windows.Media.Control` only). Do **not** `#include` additional SDK `cppwinrt/` headers (causes `CPPWINRT_VERSION` mismatch `error C2338`); use native Win32 APIs, lazy `LoadLibraryW`/`GetProcAddress`, or hidden PowerShell WinRT invocation instead.
 - **WinPE (`STAR_PE`) compatibility**: `wlanapi.dll` and `comctl32.dll` have lazy shims at the top of `main.cpp` under `#ifdef STAR_PE`. If adding a new `Wlan*` API call, add its matching `STAR_PE` shim too.
 - **SEH (`__try`) rule**: never mix `__try` with C++ objects that require unwinding (`std::vector`, `std::wstring`) in the same function (`error C2712`); wrap `__try` in a tiny POD-only helper.
+- **Floating widgets (`CLS_SKIN`) use `WS_EX_LAYERED` + `UpdateLayeredWindow(ULW_ALPHA)`**: `InvalidateRect()` will NOT repaint them; always call `CwRenderFloating(idx)` / `CwRenderAllFloating()` (which calls `SkinRender(hw)`). Live SMTC and Weather feeds check `CwHasMedia()` / `CwHasWeather()` so standalone floating widgets update even when the docked Widget Panel and Dynamic Island are off.
 
 ## 1. Bump Version & Changelog
 1. Update `version.h` (`MS_VER_MAJOR`, `MS_VER_MINOR`, `MS_VER_PATCH`, `MS_VER_STR`, `MS_VER_WSTR`).
 2. Prepend the new `## <ver>` section to `CHANGELOG.md`.
-3. Add non-destructive checks in `RunSelfTest()` inside `main.cpp` (never mutate real user registry/settings during `--self-test` — use a temporary scratch key like `HKCU\Software\StarDesktop\_SelfTest*` and delete it afterward).
+3. Add non-destructive checks in `RunSelfTest()` inside `main.cpp` (never mutate real user registry/settings during `--self-test` — use a temporary scratch key like `HKCU\Software\StarDesktop\_SelfTest*` and restore any in-memory globals afterward).
 
 ## 2. Build x64 & x86 and Run `--self-test`
 ```powershell
@@ -83,12 +84,12 @@ git -c safe.directory=C:/Users/Administrator/Documents/StarDesktop push gitlab "
 ```
 
 ## 5. Publish GitLab Release via BrowserOS neo
-Use the `browseros-neo` MCP server (`name_session`, then `run`):
-1. Open `https://gitlab.com/ibay770/stardesktop/-/releases/new`.
-2. Select tag `v<ver>` and fill **Release title** (`StarDesktop <ver>`).
-3. Click `"Attach a file or image"` -> `page.upload(null, ['C:\\Users\\Administrator\\Documents\\StarDesktop\\dist\\StarDesktop-Setup-<ver>.exe'])`, and poll `textarea#release-notes` `.value` (do **not** use `waitForText`, which misses textarea values!) until `StarDesktop-Setup-<ver>.exe` appears with its `/uploads/<hash>/...` path. Repeat for `StarDesktop-Portable-<ver>.zip`.
-4. Fill **Release notes** with the changelog + Downloads table (with relative `/uploads/<hash>/<file>` links and SHA-256 checksums).
-5. Add both full URLs (`https://gitlab.com/ibay770/stardesktop/uploads/<hash>/<file>`) under **Release assets -> Links** with `Type = Package`:
+Use the `browseros-neo` MCP server (`mark_skill_run` -> `name_session` -> `run`, passing the returned `session` ID on every call):
+1. Call `mark_skill_run` with `name: "neo-stardesktop-gitlab-release"` (or `"neo-gitlab-release-upload"`), then `name_session` using the returned `session`.
+2. In `run`: `browser.open('https://gitlab.com/ibay770/stardesktop/-/releases/new')`, click the Tag selector button, snapshot with `depth: 10`, click `v<ver>`, and fill `Release title` (`StarDesktop <ver>`).
+3. Click `"Attach a file or image"` -> `page.upload(null, ['C:\\Users\\Administrator\\Documents\\StarDesktop\\dist\\StarDesktop-Setup-<ver>.exe'])`, and poll `document.querySelector('#release-notes').value` via `page.evaluateInPage` (do **not** use `waitForText`, which misses textarea values!) until `(/uploads/<hash>/StarDesktop-Setup-<ver>.exe)` appears. Repeat for `StarDesktop-Portable-<ver>.zip`.
+4. Fill **Release notes** with the changelog + Downloads table (using relative `/uploads/<hash>/<file>` links and lowercase SHA-256 checksums).
+5. Click `"Add another link"`, fill both full URLs (`https://gitlab.com/ibay770/stardesktop/uploads/<hash>/<file>`), Link titles, and `page.selectOption(typeRef, 'Package')`:
    - `StarDesktop-Setup-<ver>.exe (Windows Installer x64/x86)`
    - `StarDesktop-Portable-<ver>.zip (Portable x64 + x86)`
-6. Click **Create release**, verify `https://gitlab.com/ibay770/stardesktop/-/releases/v<ver>` renders both Package links and checksums, and close the task's browser tabs.
+6. Click **Create release**, wait for the setup filename on the published page, verify `page.info()` and `page.read()` contain both files and SHA-256 checksums, and call `page.close()`.
