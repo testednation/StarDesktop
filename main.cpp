@@ -1452,7 +1452,8 @@ static void ApplyPalette() {
     }
     if (g_accentFollow) C_ACCENT = WindowsAccent();
 }
-static void RefreshTheme() { ApplyPalette(); OnPaletteChanged(); RepaintAll(); }
+static void CwRenderAllFloating();
+static void RefreshTheme() { ApplyPalette(); OnPaletteChanged(); RepaintAll(); CwRenderAllFloating(); }
 static void SetAccent(COLORREF c) {
     g_accentFollow = false; RegSetDword(L"AccentFollow", 0);
     C_ACCENT = c; RegSetDword(L"Accent", (DWORD)c); RepaintAll();
@@ -15008,8 +15009,10 @@ static DWORD WINAPI SmtcThread(LPVOID) {
     }
 }
 
+static bool CwHasMedia();
+static bool CwHasWeather();
 static void EnsureSmtc() {
-    LONG need = (g_islandOn || (g_widgetsOn && g_wOn[WA_MEDIA]) || (g_qsWnd && IsWindowVisible(g_qsWnd))) ? 1 : 0;
+    LONG need = (g_islandOn || (g_widgetsOn && g_wOn[WA_MEDIA]) || (g_qsWnd && IsWindowVisible(g_qsWnd)) || CwHasMedia()) ? 1 : 0;
     if (InterlockedExchange(&g_smtcNeeded, need) == need && g_smtcStarted) return;
     if (need && !g_smtcStarted) {
         if (!g_smtcWakeEvent) g_smtcWakeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
@@ -15410,6 +15413,8 @@ static void IslandRender(HWND h) {
     DeleteDC(mdc);
     ReleaseDC(nullptr, sdc);
 }
+static void CwRenderFloating(int idx);
+static void CwRenderAllFloating();
 
 static bool STRenderIsland(HWND h, bool expanded) {
     if (!h) return false;
@@ -15682,6 +15687,7 @@ struct CwWidget {
     int  style = 1;                          // 4.59.0: 0 standard, 1 Liquid Glass, 2 Candy Glass, 3 solid
     bool on = true;
     bool floatOn = false;                    // 4.24.0: "float=1" - the card is its own window, free on any screen
+    bool topmost = true;                     // 4.67.0: "topmost=0|1" - keep floating widget above other windows
     int  width = 0;                          // float only: card width (0 = the panel width)
     int  x = INT_MIN, y = INT_MIN;           // float only: where it sits (INT_MIN = not placed yet)
     HWND wnd = nullptr;                      // float only: the card's window
@@ -15819,8 +15825,10 @@ static void CwEdit(const std::wstring& path);
 static void CwOpenFolder(HWND h);
 static void CwToggle(int idx);
 static void CwRefresh(int idx);
+static void CwRenderFloating(int idx);
 static void CwBuildWindows();                                    // 4.24.0: one window per floating skin
 static void CwRebuildWindows();
+static void ShowCalendar();
 static bool PromptText(HWND owner, const std::wstring& title, const std::wstring& hint, std::wstring& io);   // defined with the dialogs
 static int  CwHeight() { int h = 0, n = 0; for (auto& c : g_cws) if (CwOnPanel(c)) { h += Sc(c.height); ++n; } if (n > 1) h += (n - 1) * Sc(10); return h; }
 static int WidgetPanelHeight() {
@@ -15848,7 +15856,7 @@ static void LoadWidgets() {
     if (g_wOn[WA_MEDIA]) SampleMedia();                      // 4.34.0: what is playing, right away
 }
 static void LayoutIcons();         // defined later; needed by ApplyWidgets
-static void ApplyWidgets() { LayoutIcons(); if (g_desktop) { EnsureSmtc(); InvalidateRect(g_desktop, nullptr, FALSE); } }
+static void ApplyWidgets() { LayoutIcons(); CwRenderAllFloating(); if (g_desktop) { EnsureSmtc(); InvalidateRect(g_desktop, nullptr, FALSE); } }
 static void ToggleWidgetPanel() {
     g_widgetsOn = g_widgetsOn ? 0 : 1;
     RegSetDword(L"Widgets", g_widgetsOn);
@@ -15902,8 +15910,12 @@ static void WidgetCard(Graphics& g, RECT& r, int h, int applet, int action, int 
         g.FillPath(&spec, &p);
         Pen rim(Color(180, (BYTE)GetRValue(acc), (BYTE)GetGValue(acc), (BYTE)GetBValue(acc)), 1.2f);
         g.DrawPath(&rim, &p);
-    } else {
+    } else if (style == 3) { // Solid theme-aware card
         SolidBrush b(ToColor(C_CONTROL)); g.FillPath(&b, &p);
+        Pen rim(ToColor(C_BORDER), 1.f); g.DrawPath(&rim, &p);
+    } else { // style == 0: Standard Dark Glass
+        SolidBrush b(Color(218, 24, 28, 36)); g.FillPath(&b, &p);
+        Pen rim(Color(65, 255, 255, 255), 1.f); g.DrawPath(&rim, &p);
     }
     if (applet < 0) return;                                  // a floating skin paints itself, it has no panel hit
     WidgetHit hit; hit.applet = applet; hit.action = action; hit.rc = r;
@@ -16148,7 +16160,7 @@ static void DrawWidgets(Graphics& g) {
     }
     CwDraw(g, x, y, w, shown > 0);                             // 4.23.0: the user's own skins, under the applet cards
 }
-static void WidgetClockToggle() { g_widget24 = g_widget24 ? 0 : 1; RegSetDword(L"Widget24", g_widget24); if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE); }
+static void WidgetClockToggle() { g_widget24 = g_widget24 ? 0 : 1; RegSetDword(L"Widget24", g_widget24); CwRenderAllFloating(); if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE); }
 static void SetWidgetOn(int a, bool on) {
     if (a < 0 || a >= WA_COUNT) return;
     g_wOn[a] = on;
@@ -16427,12 +16439,15 @@ static void CwParseLine(const std::wstring& line, CwWidget& w) {
     else if (k == L"action") {
         std::wstring a = CwLower(v);
         w.action = a == L"run" ? 1 : ((a == L"url" || a == L"open") ? 2 : (a == L"copy" ? 3 :
-                   (a == L"media" ? 4 : (a == L"focus" ? 5 : (a == L"weather" ? 6 : 0)))));
+                   (a == L"media" ? 4 : (a == L"focus" ? 5 : (a == L"weather" ? 6 :
+                   (a == L"clock" ? 7 : (a == L"tasks" ? 8 : (a == L"calendar" ? 9 :
+                   (a == L"mic" ? 10 : (a == L"repair" ? 11 : 0))))))))));
     }
     else if (k == L"actionarg" || k == L"arg" || k == L"target") w.actionArg = v;
     else if (k == L"text" || k == L"body" || k == L"line") { if (!w.text.empty()) w.text += L'\n'; w.text += v; }
     else if (k == L"on" || k == L"enabled") w.on = _wtoi(v.c_str()) != 0;
     else if (k == L"float" || k == L"floating" || k == L"desktop") w.floatOn = _wtoi(v.c_str()) != 0;
+    else if (k == L"topmost" || k == L"ontop" || k == L"pin") w.topmost = _wtoi(v.c_str()) != 0;
     else if (k == L"style" || k == L"theme" || k == L"surface") {
         std::wstring s = CwLower(v);
         if (s == L"liquid" || s == L"liquidglass" || s == L"glass") w.style = 1;
@@ -16656,13 +16671,14 @@ static std::wstring FmtRate(double bps) {
 }
 static int CwGalleryInstall() {                              // writes the gallery skins that are not there yet; returns how many it added
     std::wstring dir = CwDir(); if (dir.empty()) return 0;
+    SampleCpu(); g_memPct = CurMemPct(); if (g_ipAddr.empty()) SampleIp(true); if (g_drives.empty()) SampleDrives(true);
     struct G { const wchar_t* file; const wchar_t* ini; };
     static const G gal[] = {
-        { L"network.ini", L"# StarDesktop gallery: live network speed\nname=Network\nfloat=1\nwidth=230\nheight=92\nx=60\ny=230\nsize=15\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=%net%\ntext=%ip%\naction=none\n" },
-        { L"battery.ini", L"# StarDesktop gallery: battery\nname=Battery\nfloat=1\nwidth=230\nheight=84\nx=60\ny=340\nsize=15\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%battery%\naction=none\n" },
-        { L"calendar.ini", L"# StarDesktop gallery: date, week and year progress\nname=Calendar\nfloat=1\nwidth=260\nheight=128\nx=60\ny=440\nsize=13\ncolor=text\nalign=center\nstyle=liquid\nsource=none\ntext=%weekday%, %day% %month% %year%\ntext=Week %week%  \u00B7  day %doy%\ntext=%daysleft% days left this year\naction=none\n" },
-        { L"screentime.ini", L"# StarDesktop gallery: daily screen time tracker\nname=Screen Time\nfloat=1\nwidth=240\nheight=96\nx=310\ny=230\nsize=14\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=Today: %screentime%\ntext=Top: %topapp%\naction=none\n" },
-        { L"usb.ini", L"# StarDesktop gallery: removable USB drives & microphone status\nname=Devices\nfloat=1\nwidth=240\nheight=96\nx=310\ny=340\nsize=13\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%usb%\ntext=%mic%\naction=none\n" },
+        { L"network.ini", L"# StarDesktop gallery: live network speed\nname=Network\nfloat=1\nwidth=230\nheight=92\nx=60\ny=230\nsize=15\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=%net%\ntext=%ip%\naction=copy\n" },
+        { L"battery.ini", L"# StarDesktop gallery: battery & power plan\nname=Battery\nfloat=1\nwidth=230\nheight=92\nx=60\ny=340\nsize=14\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%battery%\ntext=%power%\naction=open\nactionarg=ms-settings:powersleep\n" },
+        { L"calendar.ini", L"# StarDesktop gallery: date, week and year progress\nname=Calendar\nfloat=1\nwidth=260\nheight=128\nx=60\ny=440\nsize=13\ncolor=text\nalign=center\nstyle=liquid\nsource=none\ntext=%weekday%, %day% %month% %year%\ntext=Week %week%  \u00B7  day %doy%\ntext=%daysleft% days left this year\naction=calendar\n" },
+        { L"screentime.ini", L"# StarDesktop gallery: daily screen time tracker\nname=Screen Time\nfloat=1\nwidth=240\nheight=96\nx=310\ny=230\nsize=14\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=Today: %screentime%\ntext=Top: %topapp%\naction=copy\n" },
+        { L"usb.ini", L"# StarDesktop gallery: removable USB drives & microphone status\nname=Devices\nfloat=1\nwidth=240\nheight=96\nx=310\ny=340\nsize=13\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%usb%\ntext=%mic% (click to toggle)\naction=mic\n" },
     };
     int added = 0;
     for (auto& g : gal) {
@@ -16697,7 +16713,7 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
     if (k == L"cpu")    { out = std::to_wstring(g_cpuPct); return true; }
     if (k == L"ram" || k == L"mem") { out = std::to_wstring(g_memPct); return true; }
     if (k == L"up" || k == L"uptime") { out = UptimeText(); return true; }
-    if (k == L"ip")     { out = g_ipAddr; return true; }
+    if (k == L"ip")     { if (g_ipAddr.empty()) SampleIp(true); out = g_ipAddr.empty() ? L"No IP" : g_ipAddr; return true; }
     if (k == L"notes")  { out = std::to_wstring(g_notes.size()); return true; }
     if (k == L"media" || k == L"track") {
         EnsureSmtc();
@@ -16718,7 +16734,7 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
         if (g_wx.temp != INT_MIN) {
             out = std::to_wstring(g_wx.temp) + L"\u00B0C";
             if (!g_wx.desc.empty()) out += L" \u00B7 " + g_wx.desc;
-        } else out = L"Loading weather...";
+        } else out = g_wxFailTick ? L"Offline \u00B7 click to retry" : L"Loading weather...";
         return true;
     }
     if (k == L"temp") {
@@ -16916,7 +16932,24 @@ static void CwRefresh(int idx) {
     c.nextAt = 0;
     if (c.source == 1) CwFetch(c);
     else if (c.source == 2 && !c.busy) CwSpawn(idx);
+    CwRenderFloating(idx);
     if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+}
+static bool CwHasMedia() {
+    for (const auto& c : g_cws) {
+        if (!CwVisible(c) || !c.floatOn) continue;
+        std::wstring lo = CwLower(c.text);
+        if (c.action == 4 || lo.find(L"%media") != std::wstring::npos || lo.find(L"%track%") != std::wstring::npos || lo.find(L"%artist%") != std::wstring::npos) return true;
+    }
+    return false;
+}
+static bool CwHasWeather() {
+    for (const auto& c : g_cws) {
+        if (!CwVisible(c) || !c.floatOn) continue;
+        std::wstring lo = CwLower(c.text);
+        if (c.action == 6 || lo.find(L"%weather%") != std::wstring::npos || lo.find(L"%temp%") != std::wstring::npos || lo.find(L"%city%") != std::wstring::npos) return true;
+    }
+    return false;
 }
 static void CwTick(HWND h) {                                    // the widget timer calls this: re-scan, then refresh sources
     ULONGLONG now = GetTickCount64();
@@ -16935,16 +16968,56 @@ static void CwDrawCard(Graphics& g, const CwWidget& c, int x, int y, int w, int 
     RECT card = { x, y, x + w, y };
     WidgetCard(g, card, ch, applet, 0, c.style);           // applet < 0: paint only, this card is its own window
     StringAlignment al = c.align == 1 ? StringAlignmentCenter : (c.align == 2 ? StringAlignmentFar : StringAlignmentNear);
-    int ty = card.top + Sc(10);
-    if (!c.name.empty()) {
-        DrawTextC(g, c.name, C_MUTED, RectF((REAL)(x + Sc(12)), (REAL)ty, (REAL)(w - Sc(24)), (REAL)Sc(16)), 10, false, al);
-        ty += Sc(19);
+    bool darkGlass = (c.style != 3);                       // Dark / Liquid / Candy glass always paint a dark surface
+    COLORREF titleCol = darkGlass ? RGB(178, 192, 210) : C_MUTED;
+    COLORREF defText  = darkGlass ? RGB(242, 246, 252) : C_TEXT;
+    int ty = card.top + Sc(8);
+    if (!c.name.empty() && ch >= Sc(46)) {
+        DrawTextC(g, c.name, titleCol, RectF((REAL)(x + Sc(12)), (REAL)ty, (REAL)(w - Sc(24)), (REAL)Sc(16)), 9.5f, true, al);
+        ty += Sc(18);
     }
-    COLORREF col = c.colKind == 1 ? C_MUTED : (c.colKind == 2 ? C_ACCENT : (c.colKind == 3 ? c.colLit : C_TEXT));
+    COLORREF col = c.colKind == 1 ? titleCol : (c.colKind == 2 ? C_ACCENT : (c.colKind == 3 ? c.colLit : defText));
     std::wstring body = CwExpand(c.text, c);
     if (Trim(body).empty()) body = L" ";
-    DrawTextC(g, body, col, RectF((REAL)(x + Sc(12)), (REAL)ty, (REAL)(w - Sc(24)), (REAL)imax(Sc(14), (int)(card.bottom - ty - Sc(8)))),
-              (float)c.size, false, al, true);
+    // Split body into lines and auto-fit font sizes so dragged widgets of any height stay crisp & readable
+    std::vector<std::wstring> lines;
+    size_t pos = 0;
+    while (pos <= body.size()) {
+        size_t nl = body.find(L'\n', pos);
+        if (nl == std::wstring::npos) { lines.push_back(body.substr(pos)); break; }
+        lines.push_back(body.substr(pos, nl - pos));
+        pos = nl + 1;
+    }
+    int availH = imax(Sc(16), (int)(card.bottom - ty - Sc(6)));
+    if (lines.size() <= 1) {
+        float pt = (float)c.size;
+        float maxPt = (float)availH * 0.56f;
+        if (pt > maxPt && maxPt >= 8.f) pt = maxPt;
+        DrawTextC(g, body, col, RectF((REAL)(x + Sc(12)), (REAL)ty, (REAL)(w - Sc(24)), (REAL)availH),
+                  pt, pt >= 13.f, al, true);
+    } else {
+        // Line 1 is primary headline; remaining lines render cleanly underneath at complementary size
+        float pt1 = (float)c.size;
+        float ptSub = imax(8.5f, imin(pt1 * 0.72f, 11.5f));
+        float needH = pt1 * 1.55f + (float)(lines.size() - 1) * (ptSub * 1.48f);
+        if (needH > (float)availH && needH > 1.f) {
+            float scale = (float)availH / needH;
+            pt1 = imax(8.5f, pt1 * scale);
+            ptSub = imax(7.5f, ptSub * scale);
+        }
+        int h1 = imax(Sc(16), (int)(pt1 * 1.55f));
+        DrawTextC(g, lines[0], col, RectF((REAL)(x + Sc(12)), (REAL)ty, (REAL)(w - Sc(24)), (REAL)h1),
+                  pt1, pt1 >= 12.f, al, false);
+        int cy = ty + h1;
+        int remH = imax(Sc(12), (int)(card.bottom - cy - Sc(4)));
+        int subRowH = imax(Sc(13), remH / imax(1, (int)lines.size() - 1));
+        for (size_t li = 1; li < lines.size(); ++li) {
+            COLORREF lcol = (li == lines.size() - 1 && lines.size() >= 3) ? titleCol : (c.colKind == 2 ? defText : titleCol);
+            DrawTextC(g, lines[li], lcol, RectF((REAL)(x + Sc(12)), (REAL)cy, (REAL)(w - Sc(24)), (REAL)subRowH),
+                      ptSub, false, al, false);
+            cy += subRowH;
+        }
+    }
 }
 static void CwDraw(Graphics& g, int x, int y, int w, bool gapFirst) {
     bool first = true;
@@ -17004,8 +17077,34 @@ static void CwSetStyle(int idx, int newStyle) {
         CwWrite(path, out);
     }
     g_cws[idx].style = newStyle;
-    if (g_cws[idx].wnd) InvalidateRect(g_cws[idx].wnd, nullptr, FALSE);
+    CwRenderFloating(idx);
     if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+}
+static void CwSetTopmost(int idx, bool onTop) {
+    if (idx < 0 || idx >= (int)g_cws.size()) return;
+    std::wstring path = CwDir() + L"\\" + g_cws[idx].file;
+    std::wstring raw;
+    if (CwRead(path, raw)) {
+        std::wstring out, line; bool replaced = false;
+        for (size_t i = 0; i <= raw.size(); ++i) {
+            wchar_t ch = i < raw.size() ? raw[i] : L'\n';
+            if (ch == L'\r') continue;
+            if (ch == L'\n') {
+                std::wstring tr = Trim(line); size_t eq = tr.find(L'=');
+                std::wstring k = eq != std::wstring::npos ? CwLower(Trim(tr.substr(0, eq))) : L"";
+                if (k == L"topmost" || k == L"ontop" || k == L"pin") { out += onTop ? L"topmost=1\n" : L"topmost=0\n"; replaced = true; }
+                else if (i < raw.size() || !line.empty()) out += line + L"\n";
+                line.clear();
+            } else line.push_back(ch);
+        }
+        if (!replaced) out += onTop ? L"topmost=1\n" : L"topmost=0\n";
+        CwWrite(path, out);
+    }
+    g_cws[idx].topmost = onTop;
+    if (g_cws[idx].wnd) {
+        SetWindowPos(g_cws[idx].wnd, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        if (!onTop) SetWindowPos(g_cws[idx].wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
 }
 static void CwDelete(int idx) {
     if (idx < 0 || idx >= (int)g_cws.size()) return;
@@ -17049,27 +17148,61 @@ static void CwClick(HWND h, int idx) {
     if (idx < 0 || idx >= (int)g_cws.size()) return;
     CwWidget& c = g_cws[idx];
     POINT cp; GetCursorPos(&cp);
+    // Relative horizontal click position on floating card (0..1) for multi-zone widgets (Media Prev/Play/Next, Focus Start/Reset)
+    double relX = 0.5;
+    if (c.wnd && h == c.wnd) {
+        RECT wr; if (GetWindowRect(h, &wr) && wr.right > wr.left) relX = (double)(cp.x - wr.left) / (double)(wr.right - wr.left);
+    }
     if (c.action == 0) { CwMenu(h, cp, idx); return; }             // no action set: a click opens the card's own menu
     if (c.action == 3) {
         CopyText(h, CwExpand(c.text, c));
         TipShow(L"Copied", c.name, cp.x, false, nullptr, 0, nullptr);
         return;
     }
-    if (c.action == 4) {                                            // live media play/pause
-        SmtcMediaCommand(2);
-        if (c.wnd) InvalidateRect(c.wnd, nullptr, FALSE);
+    if (c.action == 4) {                                            // live media: left 22% Prev, center Play/Pause, right 22% Next
+        int cmd = (relX < 0.22) ? 1 : (relX > 0.78 ? 3 : 2);
+        SmtcMediaCommand(cmd);
+        CwRenderFloating(idx);
         return;
     }
-    if (c.action == 5) {                                            // live focus timer start/pause
-        g_focusRunning = !g_focusRunning;
-        if (g_focusRunning && !g_focusBreak) g_dnd = true;
-        if (c.wnd) InvalidateRect(c.wnd, nullptr, FALSE);
+    if (c.action == 5) {                                            // live focus timer: right 25% Reset, else Start/Pause
+        if (relX > 0.75) {
+            g_focusRunning = false;
+            g_focusSecsLeft = (g_focusBreak ? 5 : 25) * 60;
+            g_dnd = false;
+        } else {
+            g_focusRunning = !g_focusRunning;
+            g_dnd = g_focusRunning && !g_focusBreak;
+        }
+        CwRenderFloating(idx);
         if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
         return;
     }
     if (c.action == 6) {                                            // live weather refresh
         g_wxOkTick = 0; g_wxFailTick = 0; EnsureWeather(true);
-        if (c.wnd) InvalidateRect(c.wnd, nullptr, FALSE);
+        CwRenderFloating(idx);
+        return;
+    }
+    if (c.action == 7) {                                            // clock: toggle 12h / 24h format
+        WidgetClockToggle();
+        return;
+    }
+    if (c.action == 8) {                                            // system monitor: open Task Manager
+        ShellExecuteW(nullptr, L"open", L"taskmgr.exe", nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
+    if (c.action == 9) {                                            // calendar: open StarDesktop Calendar flyout
+        ShowCalendar();
+        return;
+    }
+    if (c.action == 10) {                                           // devices widget: toggle default microphone mute
+        int m = MicToggleMute();
+        TipShow(L"Microphone", m < 0 ? L"No default microphone detected." : (m ? L"Microphone muted." : L"Microphone unmuted (live)."), 0, false, nullptr, 0, nullptr);
+        CwRenderFloating(idx);
+        return;
+    }
+    if (c.action == 11) {                                           // internet repair
+        NetRepairStart(false);
         return;
     }
     std::wstring arg = CwExpand(c.actionArg, c);
@@ -17088,6 +17221,7 @@ static void CwMenu(HWND h, POINT pt, int idx) {
     AppendMenuW(sm, MF_STRING | (g_cws[idx].style == 2 ? MF_CHECKED : 0), 22, L"Candy Glass (Accent Tint)");
     AppendMenuW(sm, MF_STRING | (g_cws[idx].style == 3 ? MF_CHECKED : 0), 23, L"Solid");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sm, L"Surface style");
+    if (g_cws[idx].floatOn) AppendMenuW(m, MF_STRING | (g_cws[idx].topmost ? MF_CHECKED : 0), 24, L"Keep on top of other windows");
     AppendMenuW(m, MF_STRING, 1, L"Edit this widget (.ini)...");
     AppendMenuW(m, MF_STRING, 2, L"Refresh now");
     AppendMenuW(m, MF_STRING, 7, L"Duplicate widget");
@@ -17111,6 +17245,7 @@ static void CwMenu(HWND h, POINT pt, int idx) {
     else if (id == 7) CwDuplicate(idx);
     else if (id == 8) CwDelete(idx);
     else if (id == 9) ShowWidgetPicker(g_desktop);
+    else if (id == 24) CwSetTopmost(idx, !g_cws[idx].topmost);
     else if (id >= 20 && id <= 23) CwSetStyle(idx, id - 20);
 }
 static void CwNew(HWND h) {
@@ -17144,7 +17279,7 @@ static void CwNew(HWND h) {
 static const wchar_t* CLS_SKIN = L"StarDesktopSkin";
 static bool g_skinMove = false, g_skinMoved = false;
 static bool g_skinResize = false;                              // 4.25.0: the corner grip is being dragged
-static POINT g_skinOff = { 0, 0 };
+static POINT g_skinOff = { 0, 0 }, g_skinDownPt = { 0, 0 };    // 4.67.0: 4px threshold so clicks never swallow as drags
 
 static void SkinRender(HWND h) {
     int idx = (int)(INT_PTR)GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -17190,6 +17325,13 @@ static void SkinRender(HWND h) {
     DeleteDC(mdc);
     ReleaseDC(nullptr, sdc);
 }
+static void CwRenderFloating(int idx) {
+    if (idx >= 0 && idx < (int)g_cws.size() && g_cws[(size_t)idx].wnd && IsWindow(g_cws[(size_t)idx].wnd))
+        SkinRender(g_cws[(size_t)idx].wnd);
+}
+static void CwRenderAllFloating() {
+    for (auto& c : g_cws) if (c.wnd && IsWindow(c.wnd)) SkinRender(c.wnd);
+}
 static void SkinSavePos(HWND h, int idx) {
     if (idx < 0 || idx >= (int)g_cws.size()) return;
     RECT wr; GetWindowRect(h, &wr);
@@ -17219,12 +17361,13 @@ static HWND SkinMakeWindow(int i) {
     RECT mr = MonRect(MonAt(pt));                                // a saved spot on a screen that is gone comes home
     x = imax(mr.left, imin(x, imax(mr.left, mr.right - w)));
     y = imax(mr.top,  imin(y, imax(mr.top,  mr.bottom - hh)));
-    HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_SKIN, L"", WS_POPUP,
+    HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | (c.topmost ? WS_EX_TOPMOST : 0), CLS_SKIN, L"", WS_POPUP,
                               x, y, w, hh, nullptr, nullptr, g_inst, nullptr);
     if (!hw) return nullptr;
     SetWindowLongPtrW(hw, GWLP_USERDATA, (LONG_PTR)i);
     SetTimer(hw, 1, 1000, nullptr);                              // the clock and the sources keep moving on their own
     ShowWindow(hw, SW_SHOWNOACTIVATE);
+    if (!c.topmost) SetWindowPos(hw, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
     SkinRender(hw);
     return hw;
 }
@@ -17279,6 +17422,7 @@ static LRESULT CALLBACK SkinProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         g_skinMove = true; g_skinMoved = false;
+        g_skinDownPt = cp;
         g_skinOff.x = cp.x - wr.left; g_skinOff.y = cp.y - wr.top;
         SetCapture(h);
         return 0; }
@@ -17288,14 +17432,17 @@ static LRESULT CALLBACK SkinProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             int nw = cr.right, nh = cr.bottom;
             GripDragTick(nw, nh, Sc(100), Sc(34), Sc(800), Sc(400));   // the same range the .ini keys accept
             if (nw != cr.right || nh != cr.bottom) {
-                SetWindowPos(h, HWND_TOPMOST, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE);
+                HWND zOrder = (idx >= 0 && idx < (int)g_cws.size() && g_cws[(size_t)idx].topmost) ? HWND_TOPMOST : HWND_NOTOPMOST;
+                SetWindowPos(h, zOrder, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE);
                 SkinRender(h);
             }
             return 0;
         }
         if (g_skinMove) {
             POINT cp; GetCursorPos(&cp);
-            SetWindowPos(h, HWND_TOPMOST, cp.x - g_skinOff.x, cp.y - g_skinOff.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            if (!g_skinMoved && abs(cp.x - g_skinDownPt.x) <= 4 && abs(cp.y - g_skinDownPt.y) <= 4) return 0;
+            HWND zOrder = (idx >= 0 && idx < (int)g_cws.size() && g_cws[(size_t)idx].topmost) ? HWND_TOPMOST : HWND_NOTOPMOST;
+            SetWindowPos(h, zOrder, cp.x - g_skinOff.x, cp.y - g_skinOff.y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
             g_skinMoved = true;
         }
         return 0;
@@ -18028,7 +18175,7 @@ static void ItemContextMenu(HWND h, int idx, POINT pt) {
 }
 
 // ---- drag to rearrange, rename (F2), delete
-static bool g_band = false, g_clickCollapse = false; static POINT g_bandA = { 0, 0 }, g_bandB = { 0, 0 };
+static bool g_band = false, g_bandAlt = false, g_clickCollapse = false; static POINT g_bandA = { 0, 0 }, g_bandB = { 0, 0 };
 static int g_dragIdx = -1; static bool g_dragging = false; static POINT g_dragStart = { 0, 0 }, g_dragOff = { 0, 0 };
 static int g_fenceDrag = -1; static bool g_fenceMoving = false, g_fenceResize = false; static POINT g_fenceOff = { 0, 0 }, g_fenceStart = { 0, 0 };   // 4.33.0: move / resize a fence
 static HWND g_renameEdit = nullptr; static int g_renameIdx = -1; static WNDPROC g_renameOrig = nullptr; static HFONT g_renameFont = nullptr; static bool g_renameBusy = false;
@@ -19168,6 +19315,7 @@ static int  g_wpickBx = 0, g_wpickBy = 0, g_wpickBw = 0, g_wpickBh = 0;
 static int  g_wpickSel = 0, g_wpickHot = -1;
 static int  g_wpickStyle = 1; // 0 = Dark Glass, 1 = Liquid Glass, 2 = Candy Glass
 static int  g_wpickCascade = 0;
+static ULONGLONG g_wpickOpenedAt = 0;   // 4.67.0: prevents immediate WA_INACTIVE bounce right after desktop drag mouse-up
 
 static void DeskCreateWidgetOfKind(HWND owner, int kind, int style, bool hasRect, int sx, int sy, int sw, int sh) {
     HWND desk = g_desktop ? g_desktop : owner;
@@ -19263,47 +19411,51 @@ static void DeskCreateWidgetOfKind(HWND owner, int kind, int style, bool hasRect
     std::wstring dir = CwDir();
     if (dir.empty()) return;
 
-    std::wstring baseName, titleName, ini;
-    int clockPt = imax(11, imin(28, lh / 5));
+    // Pre-sample live stats so System/Network/Media/Weather widgets show live values on frame 1
+    SampleCpu(); g_memPct = CurMemPct();
+    if (g_ipAddr.empty()) SampleIp(true);
+    if (g_drives.empty()) SampleDrives(true);
 
-    if (idx == 0) { // Clock & Date
+    std::wstring baseName, titleName, ini;
+    int clockPt = imax(12, imin(24, lh / 5));
+
+    if (idx == 0) { // Clock & Date (click toggles 12h/24h)
         baseName = L"clock"; titleName = L"Clock & Date";
         ini = L"# OpenPixel Widget\nname=Clock\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
               L"\nsize=" + std::to_wstring(clockPt) +
               L"\ncolor=accent\nalign=center\nstyle=" + stName + L"\nsource=none\n"
-              L"text=%time%\ntext=%weekday%, %day% %month%\naction=none\n";
-    } else if (idx == 1) { // System Monitor
+              L"text=%time%\ntext=%weekday%, %day% %month%\naction=clock\n";
+    } else if (idx == 1) { // System Monitor (click opens Task Manager)
         baseName = L"system"; titleName = L"System Monitor";
         ini = L"# OpenPixel Widget\nname=System Monitor\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
               L"\nsize=12\ncolor=text\nalign=left\nstyle=" + stName + L"\nsource=none\n"
-              L"text=CPU: %cpu%%   RAM: %ram%%\ntext=Uptime: %up%\ntext=IP: %ip%\naction=none\n";
-    } else if (idx == 2) { // Media Player (live SMTC track + click to play/pause)
+              L"text=CPU: %cpu%%   RAM: %ram%%\ntext=Uptime: %up%\ntext=IP: %ip%\naction=tasks\n";
+    } else if (idx == 2) { // Media Player (live SMTC track + Prev / Play-Pause / Next zones)
         baseName = L"media"; titleName = L"Media Player";
-        EnsureSmtc();
         ini = L"# OpenPixel Widget\nname=Now Playing\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
               L"\nsize=12\ncolor=text\nalign=center\nstyle=" + stName + L"\nsource=none\n"
-              L"text=%media%\ntext=%media_status%\naction=media\n";
+              L"text=%media%\ntext=%media_status%\ntext=\u23EE Prev  \u00B7  Play/Pause  \u00B7  Next \u23ED\naction=media\n";
     } else if (idx == 4) { // Weather Card (live wttr.in + click to refresh)
         baseName = L"weather"; titleName = L"Weather Card";
         EnsureWeather(true);
         ini = L"# OpenPixel Widget\nname=Weather\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=13\ncolor=text\nalign=center\nstyle=" + stName + L"\nsource=none\n"
+              L"\nsize=14\ncolor=text\nalign=center\nstyle=" + stName + L"\nsource=none\n"
               L"text=%weather%\ntext=%city%\naction=weather\n";
-    } else { // Focus Timer (idx == 5, live ticking Pomodoro + click to Start/Pause)
+    } else { // Focus Timer (idx == 5, live ticking Pomodoro + Start/Pause & right-side Reset)
         baseName = L"focus"; titleName = L"Focus Timer";
         ini = L"# OpenPixel Widget\nname=Focus Assist\nfloat=1\nwidth=" + std::to_wstring(lw) +
               L"\nheight=" + std::to_wstring(lh) +
               L"\nx=" + std::to_wstring(bx) + L"\ny=" + std::to_wstring(by) +
-              L"\nsize=14\ncolor=accent\nalign=center\nstyle=" + stName + L"\nsource=none\n"
-              L"text=%focus%\ntext=Click to Start / Pause\naction=focus\n";
+              L"\nsize=15\ncolor=accent\nalign=center\nstyle=" + stName + L"\nsource=none\n"
+              L"text=%focus%\ntext=Click: Start/Pause  \u00B7  Right: Reset\naction=focus\n";
     }
 
     std::wstring file = baseName + L".ini";
@@ -19365,8 +19517,9 @@ static LRESULT CALLBACK WPickProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     static const wchar_t* kStyles[3] = { L"Dark Glass", L"Liquid Glass", L"Candy Glass" };
     switch (m) {
     case WM_ERASEBKGND: return 1;
+    case WM_MOUSEACTIVATE: return MA_ACTIVATE;
     case WM_ACTIVATE:
-        if (LOWORD(w) == WA_INACTIVE) { HideWidgetPicker(); return 0; }
+        if (LOWORD(w) == WA_INACTIVE && GetTickCount64() - g_wpickOpenedAt >= 250) { HideWidgetPicker(); return 0; }
         break;
     case WM_MOUSEMOVE: {
         POINT pt = { (short)LOWORD(l), (short)HIWORD(l) };
@@ -19518,8 +19671,10 @@ static void ShowWidgetPicker(HWND owner, bool hasRect, int bx, int by, int bw, i
         if (g_wpickWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_wpickWnd, 33, &pref, sizeof(pref)); }
     }
     if (g_wpickWnd) {
+        g_wpickOpenedAt = GetTickCount64();
         SetWindowPos(g_wpickWnd, HWND_TOPMOST, x, y, W, H, SWP_SHOWWINDOW);
         ForceForeground(g_wpickWnd);
+        SetFocus(g_wpickWnd);
         InvalidateRect(g_wpickWnd, nullptr, FALSE);
     }
     (void)owner;
@@ -19616,9 +19771,9 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             if (g_band) {      // rubber-band selection rectangle
                 int bx = imin(g_bandA.x, g_bandB.x), by = imin(g_bandA.y, g_bandB.y), bw = abs(g_bandA.x - g_bandB.x), bh = abs(g_bandA.y - g_bandB.y);
-                bool alt = (GetKeyState(VK_MENU) < 0);
+                bool alt = g_bandAlt || (GetKeyState(VK_MENU) < 0);
                 bool blank = (SelCount() == 0);
-                if (bw >= Sc(70) && bh >= Sc(45) && (blank || alt)) {
+                if (bw >= Sc(56) && bh >= Sc(36) && (blank || alt)) {
                     // 4.59.0: OpenPixel drag-to-create widget marquee with live dimensions & cancel hint
                     GraphicsPath mp; RoundRectPath(mp, (REAL)bx, (REAL)by, (REAL)bw, (REAL)bh, (REAL)Sc(10));
                     SolidBrush bb(Color(48, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)));
@@ -19711,8 +19866,12 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (g_band && (w & MK_LBUTTON)) {
             g_bandB = p;
+            if (GetKeyState(VK_MENU) < 0) g_bandAlt = true;
             RECT br = { imin(g_bandA.x, p.x), imin(g_bandA.y, p.y), imax(g_bandA.x, p.x), imax(g_bandA.y, p.y) };
-            for (auto& d : g_icons) { RECT hit; d.sel = IntersectRect(&hit, &d.rc, &br) != 0; }
+            for (auto& d : g_icons) {
+                if (d.hid || g_bandAlt) { d.sel = false; continue; }   // 4.67.0: hidden/other-page icons and Alt+drag never block widget creation
+                RECT hit; d.sel = IntersectRect(&hit, &d.rc, &br) != 0;
+            }
             InvalidateRect(h, nullptr, FALSE);
             return 0;
         }
@@ -19766,7 +19925,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
         }
         { int hi = HdrAt(p.x, p.y); if (hi >= 0) { ToggleStack(h, hi); return 0; } }          // a stack header or pile: collapse / expand
-        int i = IconAt(p.x, p.y);
+        bool alt = GetKeyState(VK_MENU) < 0;
+        int i = alt ? -1 : IconAt(p.x, p.y);
         bool ctrl = GetKeyState(VK_CONTROL) < 0;
         g_clickCollapse = false;
         if (i >= 0) {
@@ -19777,12 +19937,17 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_dragOff.x = p.x - g_icons[i].rc.left; g_dragOff.y = p.y - g_icons[i].rc.top;
             SetCapture(h);
         } else {
-            if (!ctrl) { ClearSel(); g_sel = -1; }
-            g_band = true; g_bandA = g_bandB = p;
+            if (!ctrl || alt) { ClearSel(); g_sel = -1; }
+            g_band = true; g_bandAlt = alt; g_bandA = g_bandB = p;
             SetCapture(h);
         }
         InvalidateRect(h, nullptr, FALSE);
         return 0; }
+    case WM_CAPTURECHANGED:
+        if (g_band) { g_band = false; g_bandAlt = false; InvalidateRect(h, nullptr, FALSE); }
+        if (g_dragIdx >= 0) { g_dragIdx = -1; g_dragging = false; InvalidateRect(h, nullptr, FALSE); }
+        if (g_fenceDrag >= 0) { g_fenceDrag = -1; g_fenceMoving = false; g_fenceResize = false; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
     case WM_LBUTTONUP:
         if (g_fenceDrag >= 0) {                                // 4.33.0: a fence drag or resize ends here
             ReleaseCapture();
@@ -19805,14 +19970,15 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (g_band) {
+            g_bandB = { (short)LOWORD(l), (short)HIWORD(l) };
             int bx = imin(g_bandA.x, g_bandB.x), by = imin(g_bandA.y, g_bandB.y);
             int bw = abs(g_bandA.x - g_bandB.x), bh = abs(g_bandA.y - g_bandB.y);
-            bool alt = (GetKeyState(VK_MENU) < 0);
+            bool alt = g_bandAlt || (GetKeyState(VK_MENU) < 0);
             bool blank = (SelCount() == 0);
-            g_band = false;
+            g_band = false; g_bandAlt = false;
             ReleaseCapture();
             InvalidateRect(h, nullptr, FALSE);
-            if (bw >= Sc(70) && bh >= Sc(45) && (blank || alt)) {
+            if (bw >= Sc(56) && bh >= Sc(36) && (blank || alt)) {
                 DeskPromptCreateWidget(h, bx, by, bw, bh);
                 return 0;
             }
@@ -19829,12 +19995,15 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_APP_CWDATA: {                        // 4.23.0: a skin's command finished - apply its text and repaint
         CwResult* cr = (CwResult*)w;
+        int cIdx = -1;
         if (cr) {
+            cIdx = cr->idx;
             if (g_cwCsReady) EnterCriticalSection(&g_cwCs);
             if (cr->idx >= 0 && cr->idx < (int)g_cws.size()) g_cws[(size_t)cr->idx].data = cr->text;
             if (g_cwCsReady) LeaveCriticalSection(&g_cwCs);
             delete cr;
         }
+        CwRenderFloating(cIdx);
         RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
         InvalidateRect(h, &r, FALSE);
         return 0; }
@@ -19848,6 +20017,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             else g_wxFailTick = GetTickCount64();
             delete p;
         }
+        CwRenderAllFloating();
         RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
         InvalidateRect(h, &r, FALSE);
         return 0; }
@@ -19879,6 +20049,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             delete p;
         }
         if (g_qsWnd && IsWindowVisible(g_qsWnd)) InvalidateRect(g_qsWnd, nullptr, FALSE);
+        CwRenderAllFloating();
         RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
         InvalidateRect(h, &r, FALSE);
         if (g_islandWnd) IslandRender(g_islandWnd);
@@ -19998,7 +20169,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (heavy) { if (g_wOn[WA_DRIVES] || floaty) SampleDrives(false); if (g_wOn[WA_IP] || floaty) SampleIp(false); }
                 if (g_wOn[WA_MEDIA] || g_islandOn || floaty) SampleMedia();       // 4.34.0: title bar scan; 4.43.0: feeds island too
                 if (g_islandWnd && IsWindowVisible(g_islandWnd)) IslandRender(g_islandWnd);
-                EnsureWeather();                                              // 4.33.0: refresh the weather card when it is stale
+                EnsureWeather(CwHasWeather());                                // 4.33.0 / 4.67.0: refresh weather for panel OR floating Weather cards
                 if (g_wOn[WA_TIMER] && g_timerEnd && GetTickCount64() >= g_timerEnd) {
                     if (!g_timerFired) {                                       // once, when it runs out
                         g_timerFired = true;
@@ -32948,10 +33119,48 @@ static LRESULT CALLBACK SecProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
+static bool g_secBand = false;
+static HWND g_secBandWnd = nullptr;
+static POINT g_secBandA = { 0, 0 }, g_secBandB = { 0, 0 };
 static LRESULT CALLBACK SecWallProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
-    case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
+    case WM_MOUSEACTIVATE: return MA_ACTIVATE;
+    case WM_LBUTTONDOWN:
+        HideMenu(); SetFocus(h);
+        g_secBand = true; g_secBandWnd = h;
+        g_secBandA = g_secBandB = { (short)LOWORD(l), (short)HIWORD(l) };
+        SetCapture(h);
+        InvalidateRect(h, nullptr, FALSE);
+        return 0;
+    case WM_MOUSEMOVE:
+        if (g_secBand && g_secBandWnd == h && (w & MK_LBUTTON)) {
+            g_secBandB = { (short)LOWORD(l), (short)HIWORD(l) };
+            InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0;
+    case WM_CAPTURECHANGED:
+        if (g_secBand && g_secBandWnd == h) { g_secBand = false; g_secBandWnd = nullptr; InvalidateRect(h, nullptr, FALSE); }
+        return 0;
+    case WM_KEYDOWN:
+        if (w == VK_ESCAPE && g_secBand && g_secBandWnd == h) { g_secBand = false; g_secBandWnd = nullptr; ReleaseCapture(); InvalidateRect(h, nullptr, FALSE); return 0; }
+        return 0;
+    case WM_LBUTTONUP:
+        if (g_secBand && g_secBandWnd == h) {
+            g_secBandB = { (short)LOWORD(l), (short)HIWORD(l) };
+            int bx = imin(g_secBandA.x, g_secBandB.x), by = imin(g_secBandA.y, g_secBandB.y);
+            int bw = abs(g_secBandA.x - g_secBandB.x), bh = abs(g_secBandA.y - g_secBandB.y);
+            g_secBand = false; g_secBandWnd = nullptr;
+            ReleaseCapture();
+            InvalidateRect(h, nullptr, FALSE);
+            if (bw >= Sc(56) && bh >= Sc(36)) DeskPromptCreateWidget(h, bx, by, bw, bh);
+            return 0;
+        }
+        return 0;
+    case WM_RBUTTONUP: {
+        POINT pt = { (short)LOWORD(l), (short)HIWORD(l) }; ClientToScreen(h, &pt);
+        DesktopMenu(g_desktop ? g_desktop : h, pt);
+        return 0; }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
         SecMon* s = (SecMon*)GetWindowLongPtrW(h, GWLP_USERDATA);
@@ -32959,7 +33168,35 @@ static LRESULT CALLBACK SecWallProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!s->wallCache || s->wallGen != g_wallGen || (int)s->wallCache->GetWidth() != r.right || (int)s->wallCache->GetHeight() != r.bottom) {
                 delete s->wallCache; s->wallCache = MakeWallBitmap(r.right, r.bottom); s->wallGen = g_wallGen;
             }
-            Graphics g(dc); g.DrawImage(s->wallCache, (INT)0, (INT)0, (INT)r.right, (INT)r.bottom);
+            HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            {
+                Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias);
+                g.DrawImage(s->wallCache, (INT)0, (INT)0, (INT)r.right, (INT)r.bottom);
+                if (g_secBand && g_secBandWnd == h) {
+                    int bx = imin(g_secBandA.x, g_secBandB.x), by = imin(g_secBandA.y, g_secBandB.y);
+                    int bw = abs(g_secBandA.x - g_secBandB.x), bh = abs(g_secBandA.y - g_secBandB.y);
+                    if (bw >= Sc(56) && bh >= Sc(36)) {
+                        GraphicsPath mp; RoundRectPath(mp, (REAL)bx, (REAL)by, (REAL)bw, (REAL)bh, (REAL)Sc(10));
+                        SolidBrush bb(Color(48, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)));
+                        g.FillPath(&bb, &mp);
+                        Pen bp(Color(220, (BYTE)GetRValue(C_ACCENT), (BYTE)GetGValue(C_ACCENT), (BYTE)GetBValue(C_ACCENT)), 1.6f);
+                        bp.SetDashStyle(DashStyleDash); g.DrawPath(&bp, &mp);
+                        int badgeW = imin(bw - Sc(8), Sc(192)), badgeH = Sc(bh >= Sc(72) ? 38 : 24);
+                        if (badgeW >= Sc(96)) {
+                            int badgeX = bx + (bw - badgeW) / 2, badgeY = by + (bh - badgeH) / 2;
+                            GraphicsPath bgp; RoundRectPath(bgp, (REAL)badgeX, (REAL)badgeY, (REAL)badgeW, (REAL)badgeH, (REAL)Sc(8));
+                            SolidBrush badgeBg(Color(228, 18, 22, 30)); g.FillPath(&badgeBg, &bgp);
+                            Pen badgePen(Color(165, 255, 255, 255), 1.0f); g.DrawPath(&badgePen, &bgp);
+                            std::wstring cap = L"+ Add Widget  (" + std::to_wstring(bw) + L"\u00D7" + std::to_wstring(bh) + L")";
+                            DrawTextC(g, cap, RGB(255, 255, 255), RectF((REAL)badgeX, (REAL)(badgeY + (bh >= Sc(72) ? Sc(3) : 0)), (REAL)badgeW, (REAL)(bh >= Sc(72) ? Sc(18) : badgeH)), 8.8f, true, StringAlignmentCenter);
+                            if (bh >= Sc(72)) DrawTextC(g, L"Release to pick  \u00B7  Esc to cancel", RGB(175, 188, 204), RectF((REAL)badgeX, (REAL)(badgeY + Sc(20)), (REAL)badgeW, (REAL)Sc(15)), 7.5f, false, StringAlignmentCenter);
+                        }
+                    }
+                }
+            }
+            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
         }
         EndPaint(h, &ps); return 0; }
     }
@@ -38919,6 +39156,50 @@ static int RunSelfTest() {
             STCheck(!svcs.empty() && !envs.empty() && !tops.empty() && hw.size() >= 4 && tok66,
                     L"4.66.0 Services, Env vars, RAM Top, Hardware report, and %timer%/%ping% tokens work live",
                     std::to_wstring(svcs.size()) + L" services, " + std::to_wstring(tops.size()) + L" procs");
+        }
+
+        // ---- 4.67.0: Drag-to-make-widget & all floating/gallery widgets fixes
+        {
+            CwWidget p;
+            CwParseLine(L"name=TestWidget", p);
+            CwParseLine(L"float=1", p);
+            CwParseLine(L"topmost=1", p);
+            CwParseLine(L"style=liquid", p);
+            CwParseLine(L"action=clock", p);
+            bool a1 = p.floatOn && p.topmost && p.style == 1 && p.action == 7;
+            CwParseLine(L"style=candy", p);   CwParseLine(L"action=tasks", p);    bool a2 = p.style == 2 && p.action == 8;
+            CwParseLine(L"style=solid", p);   CwParseLine(L"action=calendar", p); bool a3 = p.style == 3 && p.action == 9;
+            CwParseLine(L"style=dark", p);    CwParseLine(L"action=mic", p);      bool a4 = p.style == 0 && p.action == 10;
+            CwParseLine(L"topmost=0", p);     CwParseLine(L"action=repair", p);   bool a5 = !p.topmost && p.action == 11;
+            CwParseLine(L"action=media", p);  bool a6 = p.action == 4;
+            CwParseLine(L"action=focus", p);  bool a7 = p.action == 5;
+            CwParseLine(L"action=weather", p); bool a8 = p.action == 6;
+            STCheck(a1 && a2 && a3 && a4 && a5 && a6 && a7 && a8,
+                    L"4.67.0 Widget INI parser supports topmost, all 4 card styles, and all interactive click actions", L"");
+        }
+        {
+            auto savedCws = g_cws;
+            g_cws.clear();
+            bool noneInitially = !CwHasMedia() && !CwHasWeather();
+            CwWidget mw; mw.on = true; mw.floatOn = true; mw.action = 4; mw.text = L"%media%";
+            CwWidget ww; ww.on = true; ww.floatOn = true; ww.action = 6; ww.text = L"%weather%";
+            g_cws.push_back(mw);
+            bool hasMed = CwHasMedia() && !CwHasWeather();
+            g_cws.push_back(ww);
+            bool hasBoth = CwHasMedia() && CwHasWeather();
+            g_cws = std::move(savedCws);
+            STCheck(noneInitially && hasMed && hasBoth,
+                    L"4.67.0 CwHasMedia/CwHasWeather detect floating widgets so live feeds run without docked panel", L"");
+        }
+        {
+            CwWidget tw;
+            tw.text = L"%time%\n%cpu% %ram% %ip%\n%media%\n%focus%\n%net% %battery% %week%";
+            std::wstring exp = CwExpand(tw.text, tw);
+            bool expOk = !exp.empty() && exp.find(L"%time%") == std::wstring::npos &&
+                         exp.find(L"%cpu%") == std::wstring::npos && exp.find(L"%ram%") == std::wstring::npos &&
+                         exp.find(L"%ip%") == std::wstring::npos && exp.find(L"%media%") == std::wstring::npos &&
+                         exp.find(L"%focus%") == std::wstring::npos && exp.find(L"%net%") == std::wstring::npos;
+            STCheck(expOk, L"4.67.0 All built-in & gallery widget templates expand cleanly to live values", L"");
         }
     }
 

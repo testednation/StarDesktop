@@ -1,5 +1,17 @@
 # StarDesktop changelog
 
+## 4.67.0
+- **Drag-to-Make-Widget Fixes (Primary & Secondary Monitors).**
+  - Fixed rubber-band drag on blank desktop space accidentally selecting hidden/other-page icons and silently cancelling the widget picker.
+  - Added reliable `Alt+drag` widget creation anywhere on the desktop (including starting over desktop icons), tracked across mouse-up even if `Alt` is released early.
+  - Fixed the Widget Picker popup immediately auto-closing after desktop mouse-up via a 250 ms activation guard and proper `WM_MOUSEACTIVATE` / focus handling.
+  - Added `WM_CAPTURECHANGED` cleanup, lowered the drag threshold to 56×36 DIPs, and enabled full rubber-band drag-to-make-widget + right-click desktop menu on secondary monitors.
+- **All Floating & Gallery Widgets Fixed & Upgraded.**
+  - Fixed layered (`UpdateLayeredWindow`) floating widgets not visually updating on theme change, style switch, click, clock tick, weather refresh, or SMTC media change (`CwRenderFloating` / `CwRenderAllFloating`).
+  - Enabled live SMTC Media and Weather background feeds whenever any floating Media or Weather widget exists — no longer requiring the docked Widget Panel or Dynamic Island to be turned on.
+  - Upgraded dark glass (`Standard`, `Liquid Glass`, `Candy Glass`) and `Solid` widget rendering with crisp contrast in both Light and Dark modes, adaptive multi-line font scaling for any dragged size, a 4 px drag-vs-click threshold, and a `topmost=0|1` ("Keep on top of other windows") toggle in the widget context menu.
+  - Added interactive click actions across all picker and `:gallery` widgets: Clock (toggle 12h/24h), System Monitor (open Task Manager), Media Player (left Prev / center Play-Pause / right Next), Focus Timer (Start/Pause, right edge Reset), Weather (retry/refresh), Calendar (open Calendar popup), Microphone (toggle mute), and Network Repair.
+
 ## 4.66.0
 - **Developer & Power-User Toolkit (`:b64`, `:url`, `:json`, `:case`, `:qr`, `:env`, `:services`, `:top`, `:trimmem`).**
   - **Text & Data Transformers:** Instant Base64 encode/decode, URL percent-encode/decode, JSON pretty-print/minify, and `UPPER`/`lower`/`Title`/`camel`/`snake`/`kebab` case transforms from argument or clipboard.

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0"><img src="https://img.shields.io/badge/release-v4.66.0-blue?style=flat-square" alt="Release v4.66.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.67.0"><img src="https://img.shields.io/badge/release-v4.67.0-blue?style=flat-square" alt="Release v4.67.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.66.0`)
+## Download (`v4.67.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.67.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.66.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `d10f980054b45ec9a2075a91893380dd247cff0835ee1cd9f78044d6150f17ff` |
-| [`StarDesktop-Portable-4.66.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.66.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `3721fa176faa6470fd73810eeb1101dd5d5d861de9bc7ab652a60efe4b632080` |
+| [`StarDesktop-Setup-4.67.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.67.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `c867cba9d0bc139f76769b3c18f1034a653ef267331819eeb9d7bc939e360826` |
+| [`StarDesktop-Portable-4.67.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.67.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `e4ec4a1968540d696ed50bee45d481ebef5c47bfd92742f5f573d984992f4a7e` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -42,7 +42,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **7 Start Menu Layouts (`Win+Shift+U`):** Classic, Metro Live Tiles, Windows 7 (OpenShell style), Windows XP, Windows Vista, Windows 11 centered card, and Windows 10 Live Tiles — switchable in place without reopening.
 - **Customizable Multi-Monitor Taskbars & ExtraDock:** Dock to any screen edge, real Acrylic blur-behind (`SetWindowCompositionAttribute`), grouped window buttons with grid hover previews, custom nested taskbar menus & live folder menus, jump lists, per-monitor themes/accents, notification center (`Win+N`), quick settings (`Win+A`), and resizable flyouts.
 - **Desktop, Fences, Launchpad & Mission Control:** Real shell desktop icons with Quick Look (`Space`), 4-page Desktop Fences with per-page wallpapers, Launchpad app grid (`Win+Shift+B`), Mission Control (`Win+Shift+W`), custom Snap Zones (`Win+Z`), and per-app/per-window rules (`Win+Shift+R`).
-- **Dynamic Island / Taskbar Notch & Glass Desktop Widgets (`Win+W`):** Visual 2×4 Add Widget picker with Dark Glass, Liquid Glass, and Candy Glass surfaces, `:gallery` widget pack (`network.ini`, `battery.ini`, `calendar.ini`, `screentime.ini`, `usb.ini`), live tokens (`%net%`, `%battery%`, `%mic%`, `%usb%`, `%screentime%`, `%topapp%`, `%awake%`, `%power%`, `%gamemode%`, `%location%`, `%timer%`, `%ping%`, `%media%`, `%weather%`, `%focus%`, `%week%`, `%doy%`, `%daysleft%`), and custom `.ini` widget skins.
+- **Dynamic Island / Taskbar Notch & Interactive Glass Desktop Widgets (`Win+W` or Drag on Desktop):** Drag on blank desktop space (primary or secondary monitor) or `Alt+drag` anywhere to draw a widget box and pick from 8 widgets (Clock, System Monitor, Media Player, Sticky Note, Weather Card, Focus Timer, Folder Fence, Custom `.ini`) in Standard Dark Glass, Liquid Glass, Candy Glass, or Solid styles with Always-on-Top (`topmost=1`), live standalone SMTC/Weather feeds, interactive clicks (12h/24h toggle, Task Manager, Prev/Play-Pause/Next, Focus start/pause/reset, Weather retry, Calendar, Mic mute), `:gallery` pack (`network.ini`, `battery.ini`, `calendar.ini`, `screentime.ini`, `usb.ini`), and live tokens (`%net%`, `%battery%`, `%mic%`, `%usb%`, `%screentime%`, `%topapp%`, `%awake%`, `%power%`, `%gamemode%`, `%location%`, `%timer%`, `%ping%`, `%media%`, `%weather%`, `%focus%`, `%week%`, `%doy%`, `%daysleft%`).
 - **System, Developer, Privacy, Network & Display Suite (`4.63–4.66`):**
   - **Developer & Power-User Toolkit (`:b64`, `:url`, `:json`, `:case`, `:qr`, `:env`, `:services`, `:top`, `:trimmem`):** Base64/URL/JSON/case transformers, pure C++ offline ISO/IEC 18004 QR code card generator, User/System env var & broken `PATH` cleaner, Windows Services start/stop manager, and live RAM top & working-set trimmer.
   - **Display & Ergonomics (`:monitor`, `:mon`, `:dim`, `:spotlight`, `:eyebreak`):** External desktop monitor DDC/CI hardware brightness & VCP input switcher (wired into Quick Settings brightness slider fallback), multi-monitor cursor teleport/lock, click-through screen dimmer & Focus Spotlight behind the active window, and 20-20-20 eye-break reminders.
