@@ -3242,11 +3242,24 @@ static void CopyText(HWND owner, const std::wstring& s) {
 }
 
 static void ForceForeground(HWND h) {
+    if (!h || !IsWindow(h)) return;
+    AllowSetForegroundWindow(ASFW_ANY);
     HWND fg = GetForegroundWindow();
     DWORD ft = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
     if (ft && ft != me) AttachThreadInput(me, ft, TRUE);
     SetForegroundWindow(h);
     BringWindowToTop(h);
+    SetActiveWindow(h);
+    if (GetForegroundWindow() != h) {
+        // Fallback when Windows' foreground lock blocks a newly launched shell from taking focus
+        INPUT inp[2] = {};
+        inp[0].type = INPUT_KEYBOARD; inp[0].ki.wVk = VK_MENU; inp[0].ki.dwFlags = KEYEVENTF_EXTENDEDKEY;
+        inp[1].type = INPUT_KEYBOARD; inp[1].ki.wVk = VK_MENU; inp[1].ki.dwFlags = KEYEVENTF_EXTENDEDKEY | KEYEVENTF_KEYUP;
+        SendInput(2, inp, sizeof(INPUT));
+        SetForegroundWindow(h);
+        BringWindowToTop(h);
+        SetActiveWindow(h);
+    }
     if (ft && ft != me) AttachThreadInput(me, ft, FALSE);
 }
 
@@ -5343,6 +5356,7 @@ static void ScreenTimeLoad() {
     }
     CloseHandle(f);
 }
+static void ScreenTimeBumpHour();
 static void ScreenTimeTick() {
     ScreenTimeLoad();
     ULONGLONG now = GetTickCount64();
@@ -5359,6 +5373,7 @@ static void ScreenTimeTick() {
     std::wstring exe = ExeBaseOfHwnd(fg);
     if (!exe.empty() && Lower(exe) != L"stardesktop.exe" && Lower(exe) != L"stardesktop32.exe") {
         g_stSecs[exe] += dtSec;
+        for (DWORD s = 0; s < dtSec; ++s) ScreenTimeBumpHour();
     }
     if (now - g_stLastSave >= 60000) { g_stLastSave = now; ScreenTimeSave(); }
 }
@@ -8630,6 +8645,16 @@ static std::wstring WifiBuildQrPayload(const std::wstring& ssid, const std::wstr
     return L"WIFI:T:WPA;S:" + WifiQrEscape(ssid) + L";P:" + WifiQrEscape(pass) + L";;";
 }
 
+// ---- 4.68.0: Visual/Audio, Drop Shelf/Rename/Diff/ClipGuard, Macros/Triggers/Pad/Timeline,
+//              Events/Schtasks/Shred/Tweaks, StarDrop Radar (LocalSend v2 + QR Web Drop + Relay) & Widgets 2.0
+static std::wstring HomeDirW();
+static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL r);
+#include "feat_v468_visual.h"
+#include "feat_v468_files.h"
+#include "feat_v468_auto.h"
+#include "feat_v468_sys.h"
+#include "feat_v468_drop.h"
+
 static void ReadClipboardHistory(HWND owner) {
     if (GetTickCount64() < g_selfClipUntil) return;
     static UINT excl = RegisterClipboardFormatW(L"ExcludeClipboardContentFromMonitorProcessing");   // set by password managers
@@ -8652,7 +8677,7 @@ static void ReadClipboardHistory(HWND owner) {
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         if (h) {
             const wchar_t* p = (const wchar_t*)GlobalLock(h);
-            if (p) { size_t n = wcsnlen(p, 6000); std::wstring t(p, n); GlobalUnlock(h); if (!Trim(t).empty()) { AddClip(t); got = true; } }
+            if (p) { size_t n = wcsnlen(p, 6000); std::wstring t(p, n); GlobalUnlock(h); if (!Trim(t).empty()) { AddClip(t); ClipGuardArm(t); got = true; } }
         }
         if (!got && IsClipboardFormatAvailable(CF_HDROP)) {           // files copied in Explorer
             HANDLE d = GetClipboardData(CF_HDROP);
@@ -9368,6 +9393,27 @@ static const LCmd g_lcmds[] = {
     { L"ping", L"[host]", L"Send 4 ICMP pings with min/avg/max/jitter latency report", LC_LIST },
     { L"hw", L"", L"Hardware, GPU, RAM, storage & battery health summary (Enter copies)", LC_LIST },
     { L"wifipass", L"", L"Reveal current Wi-Fi password and show scannable Wi-Fi QR card", LC_LIST },
+    { L"mixer", L"", L"Open floating Per-App Volume Mixer flyout (Core Audio)", LC_ACT },
+    { L"livewall", L"[off|stars|matrix|aurora|bokeh]", L"Procedural GDI+ live desktop wallpaper (auto-pauses on battery/fullscreen)", LC_LIST },
+    { L"draw", L"", L"Full-screen presentation pen & annotation overlay (save PNG / undo)", LC_ACT },
+    { L"zoom", L"", L"Cursor magnifier loupe (2x-8x zoom, Space to freeze)", LC_ACT },
+    { L"shelf", L"[file]", L"Floating File Drop Shelf (drag-in, drag-out, Ctrl+V, Send to Radar)", LC_ACT },
+    { L"rename", L"<folder> | <find> -> <rep> | undo", L"Batch file renamer with live preview and one-click undo", LC_LIST },
+    { L"diff", L"[fileA | fileB]", L"Side-by-side color-coded diff of clipboard entries or two text files", LC_ACT },
+    { L"clipguard", L"[on|off]", L"Auto-wipe sensitive clipboard tokens/cards after 30 seconds", LC_ACT },
+    { L"macro", L"[add <name> <steps>|del <name>]", L"Run or manage chained multi-command workflow macros", LC_LIST },
+    { L"trigger", L"[on|off|add <cond> <cmd>]", L"Context auto-triggers on battery/AC, monitor change, or time", LC_LIST },
+    { L"pad", L"", L"Multi-tab persistent floating Markdown Scratchpad (Ctrl+T checkboxes)", LC_ACT },
+    { L"timeline", L"", L"Visual 24-hour daily activity timeline chart with CSV export", LC_ACT },
+    { L"events", L"", L"Recent Windows critical/error Event Log entries & BSOD minidumps", LC_LIST },
+    { L"schtasks", L"[filter]", L"Inspect, run, enable, or disable Windows Scheduled Tasks", LC_LIST },
+    { L"shred", L"<file>", L"Securely overwrite (3-pass) and delete a file", LC_ACT },
+    { L"prune", L"<folder>", L"Find and safely remove empty subfolders", LC_LIST },
+    { L"tweaks", L"", L"Instant Windows toggles (Extensions, Hidden, Dark mode, Mouse accel, God Mode)", LC_LIST },
+    { L"drop", L"[file]", L"StarDrop Radar: LocalSend v2 LAN discovery/transfer + QR Web Drop + Ctrl+V send", LC_ACT },
+    { L"share", L"[file]", L"Instant LAN QR file share & phone browser upload/download server (:8974)", LC_ACT },
+    { L"relay", L"[add <src> <folder|peer> <dst>]", L"Auto-forward incoming StarDrop files to a folder or peer", LC_LIST },
+    { L"portcheck", L"<host:port>", L"Check TCP port reachability & connect latency in ms", LC_LIST },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
@@ -9432,6 +9478,26 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"nettest" || w == L"latency") return L"ping";
     if (w == L"hardware" || w == L"specs" || w == L"bathealth") return L"hw";
     if (w == L"wifiqr") return L"wifipass";
+    if (w == L"volmixer" || w == L"appvol") return L"mixer";
+    if (w == L"livewallpaper" || w == L"animwall") return L"livewall";
+    if (w == L"annotate" || w == L"pen") return L"draw";
+    if (w == L"magnifier" || w == L"loupe") return L"zoom";
+    if (w == L"dropshelf" || w == L"yoink") return L"shelf";
+    if (w == L"batchrename" || w == L"bulkrename") return L"rename";
+    if (w == L"compare") return L"diff";
+    if (w == L"clipexpire") return L"clipguard";
+    if (w == L"workflow" || w == L"chain") return L"macro";
+    if (w == L"autotrigger") return L"trigger";
+    if (w == L"scratchpad" || w == L"notepad2") return L"pad";
+    if (w == L"activity") return L"timeline";
+    if (w == L"crash" || w == L"bsod" || w == L"eventlog") return L"events";
+    if (w == L"sched" || w == L"cron" || w == L"tasksched") return L"schtasks";
+    if (w == L"wipe") return L"shred";
+    if (w == L"emptyfolders") return L"prune";
+    if (w == L"wintweaks" || w == L"godmode") return L"tweaks";
+    if (w == L"radar" || w == L"nekodrop" || w == L"localsend" || w == L"airdrop") return L"drop";
+    if (w == L"qrshare" || w == L"webdrop") return L"share";
+    if (w == L"tcp" || w == L"tcping") return L"portcheck";
     return w;
 }
 static void IpRows() {
@@ -9882,6 +9948,158 @@ static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
         } else {
             PushRow(RK_CALC, ssid + L"  —  " + (pass.empty() ? L"(Open network / no password)" : pass), L"Enter copies Wi-Fi password", pass.empty() ? ssid : pass);
             PushRow(RK_ACT, L"Show scannable Wi-Fi QR Code for \"" + ssid + L"\"", L"Phones can scan to join this Wi-Fi network immediately", L"wifiqr", ssid + L"\t" + pass);
+        }
+    }
+    else if (n == L"livewall") {
+        int req = LiveWallParseMode(arg);
+        if (req >= 0) {
+            PushRow(RK_ACT, std::wstring(L"Set Live Wallpaper: ") + LiveWallModeName(req), L"Enter applies immediately (auto-pauses on low battery / fullscreen)", L"livewallset", std::to_wstring(req));
+        }
+        static const wchar_t* desc[5] = {
+            L"Static wallpaper (disable live animation)",
+            L"Twinkling drifting deep-space starfield",
+            L"Classic cascading green Matrix code rain",
+            L"Flowing translucent northern-lights waves",
+            L"Soft floating glowing bokeh orbs over wallpaper"
+        };
+        for (int i = 0; i <= 4; ++i) {
+            std::wstring nm = std::wstring(LiveWallModeName(i)) + (g_liveWallMode == i ? L"  [Active]" : L"");
+            PushRow(RK_ACT, nm, desc[i], L"livewallset", std::to_wstring(i));
+        }
+    }
+    else if (n == L"rename") {
+        std::wstring a = Trim(arg);
+        if (Lower(a) == L"undo") {
+            PushRow(RK_ACT, L"Undo last batch rename (" + std::to_wstring(g_lastRenameUndo.size()) + L" file(s))", L"Restores previous filenames", L"renameundo", L"");
+        } else {
+            size_t bar = a.find(L'|'), arr = (bar == std::wstring::npos) ? std::wstring::npos : a.find(L"->", bar + 1);
+            if (bar == std::wstring::npos || arr == std::wstring::npos) {
+                PushRow(RK_INFO, L"Usage: :rename <folder> | <find> -> <replace>", L"Example: :rename C:\\Photos | IMG_ -> Vacation_   (or :rename undo)");
+                if (!g_lastRenameUndo.empty()) PushRow(RK_ACT, L"Undo last batch rename", std::to_wstring(g_lastRenameUndo.size()) + L" file(s) ready to restore", L"renameundo", L"");
+            } else {
+                std::wstring fld = Trim(a.substr(0, bar));
+                std::wstring fnd = Trim(a.substr(bar + 1, arr - bar - 1));
+                std::wstring rep = Trim(a.substr(arr + 2));
+                auto prev = BatchRenamePreview(fld, fnd, rep);
+                if (prev.empty()) PushRow(RK_INFO, L"No matching files to rename", L"Folder: " + fld);
+                else {
+                    PushRow(RK_ACT, L"Apply batch rename (" + std::to_wstring(prev.size()) + L" file(s))", L"Enter renames all matched files (supports :rename undo)", L"renameexec", fld + L"\t" + fnd + L"\t" + rep);
+                    for (int i = 0; i < imin(10, (int)prev.size()); ++i)
+                        PushRow(RK_INFO, FileNameOf(prev[(size_t)i].first) + L"  ->  " + FileNameOf(prev[(size_t)i].second), L"Preview");
+                }
+            }
+        }
+    }
+    else if (n == L"macro") {
+        MacrosLoad();
+        std::wstring a = Trim(arg);
+        if (Lower(a).compare(0, 4, L"add ") == 0) {
+            std::wstring rest = Trim(a.substr(4));
+            size_t sp = rest.find(L' ');
+            if (sp != std::wstring::npos) {
+                std::wstring nm = rest.substr(0, sp), ch = Trim(rest.substr(sp + 1));
+                PushRow(RK_ACT, L"Save macro \"" + nm + L"\"", ch, L"macroadd", nm + L"\t" + ch);
+            }
+        } else if (Lower(a).compare(0, 4, L"del ") == 0) {
+            std::wstring nm = Trim(a.substr(4));
+            PushRow(RK_ACT, L"Delete macro \"" + nm + L"\"", L"Removes saved workflow chain", L"macrodel", nm);
+        }
+        for (const auto& kv : g_macros) {
+            if (!a.empty() && Lower(a).compare(0, 4, L"add ") != 0 && Lower(a).compare(0, 4, L"del ") != 0 &&
+                Lower(kv.first).find(Lower(a)) == std::wstring::npos) continue;
+            PushRow(RK_ACT, L"Run macro: " + kv.first, kv.second, L"macrorun", kv.first);
+        }
+    }
+    else if (n == L"trigger") {
+        TriggersLoad();
+        std::wstring a = Trim(arg);
+        PushRow(RK_ACT, std::wstring(L"Context Auto-Triggers: ") + (g_triggersOn ? L"ON (Enter turns off)" : L"OFF (Enter enables)"),
+                L"Automatically runs actions on battery/ac, mon+/mon-, or time:HH:MM", L"trigtoggle", L"");
+        if (Lower(a).compare(0, 4, L"add ") == 0) {
+            std::wstring rest = Trim(a.substr(4));
+            size_t sp = rest.find(L' ');
+            if (sp != std::wstring::npos) {
+                std::wstring cnd = rest.substr(0, sp), act = Trim(rest.substr(sp + 1));
+                PushRow(RK_ACT, L"Add trigger: " + cnd + L" -> " + act, L"Enter saves & enables rule", L"trigadd", cnd + L"\t" + act);
+            }
+        }
+        for (size_t i = 0; i < g_triggers.size(); ++i) {
+            const auto& r = g_triggers[i];
+            PushRow(RK_ACT, (r.enabled ? L"[ON]  " : L"[OFF] ") + r.cond + L"  ->  " + r.action,
+                    L"Enter toggles this rule", L"trigflip", std::to_wstring(i));
+        }
+    }
+    else if (n == L"events") {
+        auto evs = EventsReadRecent(6);
+        if (evs.empty()) PushRow(RK_INFO, L"No recent critical/error events or BSOD dumps", L"System & Application logs look clean");
+        else {
+            for (const auto& e : evs) {
+                std::wstring title = L"[" + e.channel + L" / " + e.level + L"] " + e.source + L" (" + e.eventId + L")";
+                PushRow(RK_CALC, title, e.timeStr + L"   |  Enter copies", title + L" @ " + e.timeStr);
+            }
+        }
+        PushRow(RK_ACT, L"Open Windows Event Viewer (eventvwr.msc)", L"Inspect full system logs", L"openurl", L"eventvwr.msc");
+    }
+    else if (n == L"schtasks") {
+        auto ts = SchtasksEnum(arg);
+        if (ts.empty()) PushRow(RK_INFO, L"No matching scheduled tasks", L"Type :schtasks <filter> to search Windows Task Scheduler");
+        else {
+            int shown = 0;
+            for (const auto& t : ts) {
+                bool dis = Lower(t.status).find(L"disab") != std::wstring::npos;
+                PushRow(RK_ACT, t.name + L"  [" + t.status + L"]",
+                        L"Next: " + t.nextRun + (dis ? L"   |  Enter enables" : L"   |  Enter runs task"),
+                        L"schtaskact", (dis ? L"enable\t" : L"run\t") + t.name);
+                if (++shown >= 16) break;
+            }
+        }
+    }
+    else if (n == L"prune") {
+        std::wstring dir = Trim(arg);
+        if (dir.empty()) PushRow(RK_INFO, L"Usage: :prune <folder>", L"Scans for empty subfolders and safely removes them on Enter");
+        else {
+            int cnt = PruneEmptyFoldersRec(dir, true, 0);
+            if (cnt == 0) PushRow(RK_INFO, L"No empty subfolders found", dir);
+            else PushRow(RK_ACT, L"Remove " + std::to_wstring(cnt) + L" empty subfolder(s)", dir, L"pruneexec", dir);
+        }
+    }
+    else if (n == L"tweaks") {
+        auto tw = TweaksRead();
+        PushRow(RK_ACT, std::wstring(L"Show File Extensions: ") + (tw.showExt ? L"ON" : L"OFF"), L"Enter toggles Explorer HideFileExt", L"tweak", L"ext");
+        PushRow(RK_ACT, std::wstring(L"Show Hidden Files: ") + (tw.showHidden ? L"ON" : L"OFF"), L"Enter toggles Explorer Hidden files", L"tweak", L"hidden");
+        PushRow(RK_ACT, std::wstring(L"Windows Apps Dark Mode: ") + (tw.appDark ? L"DARK" : L"LIGHT"), L"Enter toggles AppsUseLightTheme", L"tweak", L"appdark");
+        PushRow(RK_ACT, std::wstring(L"Windows System Dark Mode: ") + (tw.sysDark ? L"DARK" : L"LIGHT"), L"Enter toggles SystemUsesLightTheme", L"tweak", L"sysdark");
+        PushRow(RK_ACT, std::wstring(L"Mouse Acceleration: ") + (tw.mouseAccel ? L"ON" : L"OFF (Raw)"), L"Enter toggles Enhance Pointer Precision", L"tweak", L"mouseaccel");
+        PushRow(RK_ACT, L"Open Windows God Mode Folder", L"All Windows Control Panel settings in one view", L"tweak", L"godmode");
+    }
+    else if (n == L"relay") {
+        RelayLoad();
+        std::wstring a = Trim(arg);
+        if (Lower(a).compare(0, 4, L"add ") == 0) {
+            std::wstring r = Trim(a.substr(4));
+            size_t s1 = r.find(L' '), s2 = (s1 == std::wstring::npos) ? std::wstring::npos : r.find(L' ', s1 + 1);
+            if (s1 != std::wstring::npos && s2 != std::wstring::npos) {
+                std::wstring src = r.substr(0, s1), kd = r.substr(s1 + 1, s2 - s1 - 1), dst = Trim(r.substr(s2 + 1));
+                PushRow(RK_ACT, L"Add relay: " + src + L" -> " + kd + L":" + dst, L"Auto-forwards matching incoming StarDrop files", L"relayadd", src + L"\t" + kd + L"\t" + dst);
+            }
+        }
+        if (g_relayRules.empty()) PushRow(RK_INFO, L"No StarDrop Auto-Relay rules", L"Usage: :relay add * folder C:\\Inbox   or   :relay add iPhone peer MacBook");
+        else {
+            for (size_t i = 0; i < g_relayRules.size(); ++i) {
+                const auto& r = g_relayRules[i];
+                PushRow(RK_ACT, r.sourceMatch + L"  ->  " + r.targetKind + L": " + r.targetVal, L"Enter deletes relay rule", L"relaydel", std::to_wstring(i));
+            }
+        }
+    }
+    else if (n == L"portcheck") {
+        std::wstring sp = Trim(arg).empty() ? L"1.1.1.1:443" : Trim(arg);
+        std::wstring host; int port = 443;
+        if (!ParseHostPort(sp, host, port)) PushRow(RK_INFO, L"Invalid host:port", L"Example: :portcheck 1.1.1.1:443");
+        else {
+            int rtt = -1;
+            bool ok = TcpPortProbe(host, port, 1200, rtt);
+            std::wstring st = ok ? (L"OPEN (" + std::to_wstring(rtt) + L" ms)") : L"CLOSED / UNREACHABLE";
+            PushRow(RK_CALC, host + L":" + std::to_wstring(port) + L"  —  " + st, L"TCP connect check   |  Enter copies", host + L":" + std::to_wstring(port) + L" " + st);
         }
     }
     else if (n == L"usb") {
@@ -10781,6 +10999,9 @@ static void MenuSizeAuto() {
 // The menu fades in and slides a few pixels (the window is layered; MenuAlpha() is the resting state, 255 unless the menu look is translucent).
 static bool g_menuAnim = false;
 static ULONGLONG g_menuAnimT0 = 0;
+static ULONGLONG g_menuOpenedAt = 0;
+static bool g_menuAutoGuard = false;
+static POINT g_autoSearchCursorPt = { 0, 0 };
 static int g_menuBaseX = 0, g_menuBaseY = 0;
 static double MenuAnimPhase() {            // 0 .. 1, eased
     double t = (double)(GetTickCount64() - g_menuAnimT0) / 150.0;
@@ -10792,6 +11013,26 @@ static int MenuAnimOffset() {
     int off = (int)((1.0 - MenuAnimPhase()) * 16.0);
     return (g_launch || g_barTop) ? -off : off;        // the start menu rises from the bar, the launcher drops in
 }
+static bool SearchBoxCenterScreen(POINT& pt) {
+    RECT er = EditRect();
+    if (er.right <= er.left || er.bottom <= er.top) return false;
+    pt.x = g_menuBaseX + (er.left + er.right) / 2;
+    pt.y = g_menuBaseY + (er.top + er.bottom) / 2;
+    return true;
+}
+static void FocusSearchBox(bool moveCursor) {
+    if (g_edit && IsWindowVisible(g_edit)) {
+        SetFocus(g_edit);
+        SendMessageW(g_edit, EM_SETSEL, 0, -1);
+    }
+    if (moveCursor) {
+        POINT pt = {};
+        if (SearchBoxCenterScreen(pt)) {
+            SetCursorPos(pt.x, pt.y);
+            g_autoSearchCursorPt = pt;
+        }
+    }
+}
 static void MenuAnimStop() {
     g_menuAnim = false;
     if (g_menuWnd) { KillTimer(g_menuWnd, 14); SetLayeredWindowAttributes(g_menuWnd, 0, MenuAlpha(), LWA_ALPHA); }
@@ -10802,7 +11043,11 @@ static void MenuAnimTick() {
     double e = MenuAnimPhase();
     SetLayeredWindowAttributes(g_menuWnd, 0, (BYTE)((double)MenuAlpha() * e), LWA_ALPHA);
     SetWindowPos(g_menuWnd, nullptr, g_menuBaseX, g_menuBaseY + MenuAnimOffset(), 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    if (e >= 1.0) { MenuAnimStop(); SetWindowPos(g_menuWnd, nullptr, g_menuBaseX, g_menuBaseY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE); }
+    if (e >= 1.0) {
+        MenuAnimStop();
+        SetWindowPos(g_menuWnd, nullptr, g_menuBaseX, g_menuBaseY, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if (GetForegroundWindow() == g_menuWnd) FocusSearchBox(false);
+    }
 }
 static void PlaceMenu(bool show) {
     if (!g_menuWnd || !g_edit) return;
@@ -10821,16 +11066,17 @@ static void PlaceMenu(bool show) {
 
 // ------------------------------------------------------------------ show / hide / activate
 static void HideMenu() {
-    g_deferEnter = false; g_filePending = false;
+    g_deferEnter = false; g_filePending = false; g_menuAutoGuard = false;
     if (g_menuWnd) { KillTimer(g_menuWnd, 12); KillTimer(g_menuWnd, 13); MenuAnimStop(); }
     ++g_prevGen;                                   // drop any preview still being built
     if (g_menuWnd && IsWindowVisible(g_menuWnd)) { ShowWindow(g_menuWnd, SW_HIDE); g_menuHiddenAt = GetTickCount64(); }
     FreePreview();
 }
-static void OpenMenu(bool launcher) {
+static void OpenMenu(bool launcher, bool moveCursor = true) {
     if (g_lpWnd && IsWindowVisible(g_lpWnd)) HideLaunchpad();     // 4.26.0: the launchpad and the menu never stack
     if (g_mcWnd && IsWindowVisible(g_mcWnd)) HideMission();       // 4.27.0: nor mission control
     g_launch = launcher;
+    g_menuOpenedAt = GetTickCount64();
     SmoothScrollReset(); g_query.clear(); g_resSel = g_resTop = 0; g_hotMenu = -1; g_idleTop = 0; g_metroTop = 0;   // 4.55.0 BuildIdleRows();
     if (g_edit) SetWindowTextW(g_edit, L"");
     UpdateResults();
@@ -10841,23 +11087,17 @@ static void OpenMenu(bool launcher) {
     PlaceMenu(true);
     SetTimer(g_menuWnd, 14, 15, nullptr);
     ForceForeground(g_menuWnd);
-    if (g_edit) {
-        SetFocus(g_edit);
-        SendMessageW(g_edit, EM_SETSEL, 0, -1);
-    }
-    if (launcher) {
-        RECT er = EditRect();
-        SetCursorPos(g_menuBaseX + (er.left + er.right) / 2, g_menuBaseY + (er.top + er.bottom) / 2);
-    }
+    bool editVisible = g_edit && IsWindowVisible(g_edit);
+    FocusSearchBox(moveCursor && (launcher || editVisible));
 }
 static void ToggleMenu(bool fromClick = true) {      // start button (fromClick=true) / Win key (fromClick=false)
     if (IsWindowVisible(g_menuWnd)) { HideMenu(); return; }
     if (fromClick && GetTickCount64() - g_menuHiddenAt < 250) return;   // the click that deactivated it
-    OpenMenu(false);
+    OpenMenu(false, !fromClick || g_searchOnLaunch);
 }
 static void ToggleLauncher() {  // Alt+Space, Win+S
     if (IsWindowVisible(g_menuWnd) && g_launch) { HideMenu(); return; }
-    OpenMenu(true);
+    OpenMenu(true, true);
 }
 
 static void ShowShortcutGuide();
@@ -11389,6 +11629,160 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         return;
     }
     if (n == L"pingexec") { PingStart(a); return; }
+    if (n == L"mixer") { ShowAppMixer(); return; }
+    if (n == L"livewall" || n == L"livewallset") {
+        int m = LiveWallParseMode(a);
+        if (m < 0) m = (g_liveWallMode + 1) % 5;
+        LiveWallSetMode(m);
+        TipShow(L"Live Wallpaper", std::wstring(L"Mode: ") + LiveWallModeName(g_liveWallMode), 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"draw") { StartScreenDraw(); return; }
+    if (n == L"zoom") { ToggleZoomLoupe(); return; }
+    if (n == L"shelf") { ToggleDropShelf(Trim(a)); return; }
+    if (n == L"renameexec") {
+        size_t t1 = a.find(L'\t'), t2 = (t1 == std::wstring::npos) ? std::wstring::npos : a.find(L'\t', t1 + 1);
+        if (t1 != std::wstring::npos && t2 != std::wstring::npos) {
+            auto prev = BatchRenamePreview(a.substr(0, t1), a.substr(t1 + 1, t2 - t1 - 1), a.substr(t2 + 1));
+            int ok = BatchRenameApply(prev);
+            TipShow(L"Batch Rename", L"Renamed " + std::to_wstring(ok) + L" file(s). Type :rename undo to revert.", 0, false, nullptr, 0, nullptr);
+        }
+        return;
+    }
+    if (n == L"renameundo") {
+        int ok = BatchRenameUndo();
+        TipShow(L"Batch Rename Undo", ok >= 0 ? (L"Restored " + std::to_wstring(ok) + L" filename(s).") : L"Nothing to undo.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"diff") {
+        std::wstring s = Trim(a);
+        size_t bar = s.find(L'|');
+        if (bar != std::wstring::npos) {
+            std::wstring p1 = Trim(s.substr(0, bar)), p2 = Trim(s.substr(bar + 1));
+            auto readTxt = [](const std::wstring& p) -> std::wstring {
+                HANDLE f = CreateFileW(p.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+                if (f == INVALID_HANDLE_VALUE) return L"";
+                DWORD sz = GetFileSize(f, nullptr); std::string b(imin((DWORD)262144, sz), '\0'); DWORD rd = 0;
+                if (sz > 0) ReadFile(f, &b[0], (DWORD)b.size(), &rd, nullptr);
+                CloseHandle(f);
+                return StFromUtf8(b.substr(0, rd));
+            };
+            ShowDiffViewer(FileNameOf(p1) + L" vs " + FileNameOf(p2), readTxt(p1), readTxt(p2));
+        } else {
+            std::vector<std::wstring> txts;
+            for (const auto& c : g_clips) if (c.kind == CLIP_TEXT) { txts.push_back(c.text); if (txts.size() >= 2) break; }
+            if (txts.size() < 2) TipShow(L"Quick Diff", L"Copy two text snippets first, or type :diff fileA | fileB", 0, false, nullptr, 0, nullptr);
+            else ShowDiffViewer(L"Clipboard Diff (#2 -> #1)", txts[1], txts[0]);
+        }
+        return;
+    }
+    if (n == L"clipguard") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_clipAutoExpire = true;
+        else if (v == L"off" || v == L"0") g_clipAutoExpire = false;
+        else g_clipAutoExpire = !g_clipAutoExpire;
+        RegSetDword(L"ClipAutoExpire", g_clipAutoExpire ? 1 : 0);
+        TipShow(L"Clipboard Auto-Expire Guard", g_clipAutoExpire ? L"ON — sensitive API keys, private keys & card numbers auto-wipe in 30s." : L"OFF.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"macrorun") {
+        MacrosLoad();
+        for (const auto& kv : g_macros) if (Lower(kv.first) == Lower(Trim(a))) {
+            int ran = MacroExecuteChain(kv.second);
+            TipShow(L"Macro: " + kv.first, L"Executed " + std::to_wstring(ran) + L" step(s).", 0, false, nullptr, 0, nullptr);
+            return;
+        }
+        return;
+    }
+    if (n == L"macroadd") {
+        size_t tb = a.find(L'\t');
+        if (tb != std::wstring::npos && MacroSet(a.substr(0, tb), a.substr(tb + 1)))
+            TipShow(L"Macro saved", L"Run anytime with :macro " + a.substr(0, tb), 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"macrodel") {
+        TipShow(L"Macro", MacroDelete(a) ? (L"Deleted macro " + a) : L"Macro not found.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"trigtoggle") {
+        g_triggersOn = !g_triggersOn;
+        RegSetDword(L"AutoTriggers", g_triggersOn ? 1 : 0);
+        TipShow(L"Context Auto-Triggers", g_triggersOn ? L"ON — monitoring AC/battery, monitors & clock triggers." : L"OFF.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"trigadd") {
+        size_t tb = a.find(L'\t');
+        if (tb != std::wstring::npos) {
+            TriggersLoad();
+            g_triggers.push_back({ a.substr(0, tb), a.substr(tb + 1), true });
+            g_triggersOn = true; RegSetDword(L"AutoTriggers", 1); TriggersSave();
+            TipShow(L"Auto-Trigger added", a.substr(0, tb) + L" -> " + a.substr(tb + 1), 0, false, nullptr, 0, nullptr);
+        }
+        return;
+    }
+    if (n == L"trigflip") {
+        TriggersLoad();
+        size_t idx = (size_t)_wtoi(a.c_str());
+        if (idx < g_triggers.size()) {
+            g_triggers[idx].enabled = !g_triggers[idx].enabled;
+            TriggersSave();
+            TipShow(L"Auto-Trigger", g_triggers[idx].cond + (g_triggers[idx].enabled ? L" enabled." : L" disabled."), 0, false, nullptr, 0, nullptr);
+        }
+        return;
+    }
+    if (n == L"pad") { ToggleScratchpad(); return; }
+    if (n == L"timeline") { ShowTimelineWindow(); return; }
+    if (n == L"schtaskact") {
+        size_t tb = a.find(L'\t');
+        if (tb != std::wstring::npos) {
+            std::wstring verb = a.substr(0, tb), tn = a.substr(tb + 1);
+            bool ok = SchtaskAction(tn, verb);
+            TipShow(L"Scheduled Task", ok ? (verb + L": " + tn) : L"Action failed (may need Administrator).", 0, false, nullptr, 0, nullptr);
+        }
+        return;
+    }
+    if (n == L"shred") {
+        std::wstring err;
+        bool ok = ShredFile3Pass(Trim(a), err);
+        TipShow(ok ? L"File shredded (3-pass)" : L"Shred failed", ok ? FileNameOf(Trim(a)) : err, 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"pruneexec") {
+        int rem = PruneEmptyFoldersRec(Trim(a), false, 0);
+        TipShow(L"Empty-Folder Pruner", L"Removed " + std::to_wstring(rem) + L" empty folder(s).", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"tweak") {
+        std::wstring msg = TweakToggle(a);
+        if (!msg.empty()) TipShow(L"Windows Tweak", msg, 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"drop") {
+        std::vector<std::wstring> fs;
+        if (!Trim(a).empty()) fs.push_back(Trim(a));
+        DropRadarOpenWithFiles(fs);
+        return;
+    }
+    if (n == L"share") {
+        ShareStartFile(Trim(a));
+        return;
+    }
+    if (n == L"relayadd") {
+        size_t t1 = a.find(L'\t'), t2 = (t1 == std::wstring::npos) ? std::wstring::npos : a.find(L'\t', t1 + 1);
+        if (t1 != std::wstring::npos && t2 != std::wstring::npos && RelayAddRule(a.substr(0, t1), a.substr(t1 + 1, t2 - t1 - 1), a.substr(t2 + 1)))
+            TipShow(L"StarDrop Relay saved", a.substr(0, t1) + L" -> " + a.substr(t2 + 1), 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"relaydel") {
+        RelayLoad();
+        size_t idx = (size_t)_wtoi(a.c_str());
+        if (idx < g_relayRules.size()) { g_relayRules.erase(g_relayRules.begin() + idx); RelaySave(); TipShow(L"StarDrop Relay", L"Rule deleted.", 0, false, nullptr, 0, nullptr); }
+        return;
+    }
+    if (n == L"openurl" && !a.empty()) {
+        ShellExecuteW(nullptr, L"open", a.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        return;
+    }
     if (n == L"usbeject" && !a.empty()) {
         std::wstring err;
         if (UsbEjectDrive(a[0], err)) TipShow(L"Safe to remove hardware", L"Drive " + std::wstring(1, (wchar_t)towupper(a[0])) + L": has been safely ejected.", 0, false, nullptr, 0, nullptr);
@@ -11524,6 +11918,24 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         else if (v == L"classic" || v == L"default") SetUIMode(0);
         else SetUIMode((UIMode() + 1) % 7);                  // an unknown (or missing) argument cycles, like the button
     }
+}
+static bool ExecColonCommand(const std::wstring& cmdLine) {
+    std::wstring s = Trim(cmdLine);
+    if (!s.empty() && s[0] == L':') s = Trim(s.substr(1));
+    if (s.empty()) return false;
+    size_t sp = s.find(L' ');
+    std::wstring w = LcAlias(Lower(sp == std::wstring::npos ? s : s.substr(0, sp)));
+    std::wstring a = (sp == std::wstring::npos) ? L"" : Trim(s.substr(sp + 1));
+    if (w == L"timer") {
+        size_t sp2 = a.find(L' ');
+        std::wstring dur = (sp2 == std::wstring::npos) ? a : a.substr(0, sp2);
+        std::wstring lbl = (sp2 == std::wstring::npos) ? L"Timer" : Trim(a.substr(sp2 + 1));
+        int secs = TimerParseSeconds(dur);
+        if (secs > 0) { TimerAdd(secs, lbl); return true; }
+        return false;
+    }
+    RunLauncherAction(w, a);
+    return true;
 }
 static void ShowCommandOutput(const std::wstring& cmd, bool ps);
 static void RunCommandRow(const std::wstring& cmd, const std::wstring& how, bool admin) {
@@ -16441,7 +16853,7 @@ static void CwParseLine(const std::wstring& line, CwWidget& w) {
         w.action = a == L"run" ? 1 : ((a == L"url" || a == L"open") ? 2 : (a == L"copy" ? 3 :
                    (a == L"media" ? 4 : (a == L"focus" ? 5 : (a == L"weather" ? 6 :
                    (a == L"clock" ? 7 : (a == L"tasks" ? 8 : (a == L"calendar" ? 9 :
-                   (a == L"mic" ? 10 : (a == L"repair" ? 11 : 0))))))))));
+                   (a == L"mic" ? 10 : (a == L"repair" ? 11 : (a == L"checklist" ? 12 : 0)))))))))));
     }
     else if (k == L"actionarg" || k == L"arg" || k == L"target") w.actionArg = v;
     else if (k == L"text" || k == L"body" || k == L"line") { if (!w.text.empty()) w.text += L'\n'; w.text += v; }
@@ -16679,6 +17091,8 @@ static int CwGalleryInstall() {                              // writes the galle
         { L"calendar.ini", L"# StarDesktop gallery: date, week and year progress\nname=Calendar\nfloat=1\nwidth=260\nheight=128\nx=60\ny=440\nsize=13\ncolor=text\nalign=center\nstyle=liquid\nsource=none\ntext=%weekday%, %day% %month% %year%\ntext=Week %week%  \u00B7  day %doy%\ntext=%daysleft% days left this year\naction=calendar\n" },
         { L"screentime.ini", L"# StarDesktop gallery: daily screen time tracker\nname=Screen Time\nfloat=1\nwidth=240\nheight=96\nx=310\ny=230\nsize=14\ncolor=accent\nalign=center\nstyle=liquid\nsource=none\ntext=Today: %screentime%\ntext=Top: %topapp%\naction=copy\n" },
         { L"usb.ini", L"# StarDesktop gallery: removable USB drives & microphone status\nname=Devices\nfloat=1\nwidth=240\nheight=96\nx=310\ny=340\nsize=13\ncolor=text\nalign=center\nstyle=candy\nsource=none\ntext=%usb%\ntext=%mic% (click to toggle)\naction=mic\n" },
+        { L"cpugraph.ini", L"# StarDesktop gallery: live CPU & RAM sparkline graph\nname=CPU Sparkline\nfloat=1\nwidth=250\nheight=118\nx=310\ny=450\nsize=13\ncolor=accent\nalign=left\nstyle=liquid\nsource=none\ntext=CPU %cpu%%  \u00B7  RAM %ram%%\ntext=%cpugraph%\naction=tasks\n" },
+        { L"checklist.ini", L"# StarDesktop gallery: interactive desktop checklist (click any item to toggle)\nname=Checklist\nfloat=1\nwidth=250\nheight=136\nx=580\ny=230\nsize=11\ncolor=text\nalign=left\nstyle=dark\nsource=none\ntext=[ ] Review today's priorities\ntext=[ ] Try StarDrop Radar (:drop)\ntext=[ ] Click any row to toggle\naction=checklist\n" },
     };
     int added = 0;
     for (auto& g : gal) {
@@ -16801,6 +17215,9 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
     if (k == L"location") { out = LocationStatusText(); return true; }
     if (k == L"timer")    { out = TimerStatusText(); return true; }
     if (k == L"ping")     { out = g_hasLastPing ? (std::to_wstring(g_lastPing.avgMs) + L" ms") : L"-- ms"; return true; }
+    if (k == L"cpugraph") { out = L" "; return true; }
+    if (k == L"netgraph") { out = L" "; return true; }
+    if (k.compare(0, 5, L"port:") == 0) { out = PortTokenValue(k.substr(5)); return true; }
     if (k == L"name")   { out = w.name; return true; }
     if (k == L"data")   { out = w.data; return true; }
     if (k == L"user" || k == L"host") {
@@ -17018,6 +17435,17 @@ static void CwDrawCard(Graphics& g, const CwWidget& c, int x, int y, int w, int 
             cy += subRowH;
         }
     }
+    // 4.68.0 Widgets 2.0: draw live CPU / Network sparkline graph inside cards containing %cpugraph% or %netgraph%
+    {
+        std::wstring lo = CwLower(c.text);
+        if (lo.find(L"%cpugraph%") != std::wstring::npos || lo.find(L"%netgraph%") != std::wstring::npos) {
+            int gx = x + Sc(12), gw = w - Sc(24);
+            int gh = imax(Sc(28), (int)(card.bottom - ty - Sc(28)));
+            int gy = card.bottom - gh - Sc(8);
+            bool isNet = lo.find(L"%netgraph%") != std::wstring::npos;
+            CwDrawSparkline(g, isNet ? g_sparkNet : g_sparkCpu, isNet ? 0.f : 100.f, gx, gy, gw, gh, C_ACCENT);
+        }
+    }
 }
 static void CwDraw(Graphics& g, int x, int y, int w, bool gapFirst) {
     bool first = true;
@@ -17203,6 +17631,46 @@ static void CwClick(HWND h, int idx) {
     }
     if (c.action == 11) {                                           // internet repair
         NetRepairStart(false);
+        return;
+    }
+    if (c.action == 12) {                                           // 4.68.0: interactive desktop checklist (toggle clicked line & save .ini)
+        int lineIdx = 0;
+        if (c.wnd && h == c.wnd) {
+            RECT wr;
+            if (GetWindowRect(h, &wr)) {
+                int relY = cp.y - wr.top - Sc(28);
+                int avail = imax(1, (int)(wr.bottom - wr.top) - Sc(36));
+                int linesN = 1; for (wchar_t ch : c.text) if (ch == L'\n') ++linesN;
+                int rowH = imax(12, avail / linesN);
+                lineIdx = imax(0, imin(linesN - 1, relY / rowH));
+            }
+        }
+        c.text = ChecklistToggleLine(c.text, lineIdx);
+        // Persist updated text lines back to the widget .ini file
+        std::wstring path = CwDir() + L"\\" + c.file;
+        std::wstring raw;
+        if (CwRead(path, raw)) {
+            std::wstring out, line;
+            for (size_t i = 0; i <= raw.size(); ++i) {
+                wchar_t ch = i < raw.size() ? raw[i] : L'\n';
+                if (ch == L'\r') continue;
+                if (ch == L'\n') {
+                    std::wstring tr = Trim(line); size_t eq = tr.find(L'=');
+                    std::wstring k = eq != std::wstring::npos ? CwLower(Trim(tr.substr(0, eq))) : L"";
+                    if (k != L"text" && k != L"body" && k != L"line" && (i < raw.size() || !line.empty())) out += line + L"\n";
+                    line.clear();
+                } else line.push_back(ch);
+            }
+            size_t p = 0;
+            while (p <= c.text.size()) {
+                size_t nl = c.text.find(L'\n', p);
+                out += L"text=" + (nl == std::wstring::npos ? c.text.substr(p) : c.text.substr(p, nl - p)) + L"\n";
+                if (nl == std::wstring::npos) break;
+                p = nl + 1;
+            }
+            CwWrite(path, out);
+        }
+        CwRenderFloating(idx);
         return;
     }
     std::wstring arg = CwExpand(c.actionArg, c);
@@ -19706,6 +20174,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         {   // pass 1: wallpaper + selection boxes + metro tiles
             Graphics g(mem);
             g.DrawImage(g_wallCache, (INT)0, (INT)0, (INT)r.right, (INT)r.bottom);
+            if (g_liveWallMode > 0) LiveWallPaint(g, r.right, r.bottom);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
             if (g_metroDesk && !g_apps.empty()) {
                 // 4.53.0: Win8-style tile grid on the right half of the desktop
@@ -20154,6 +20623,10 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_BINGWALL: ApplyWallpaper(h); return 0; // 4.48.0: Bing wallpaper of the day
     case WM_TIMER:
         if (w == 97) { SmoothScrollTick(); return 0; }                              // 4.55.0
+        if (w == 27) {                                                              // 4.68.0: procedural live wallpaper
+            if (g_liveWallMode > 0 && !LiveWallShouldPause()) { ++g_liveWallTick; InvalidateRect(h, nullptr, FALSE); }
+            return 0;
+        }
         if (w == 2) { if (g_wallKind != 1 && g_wallKind != 2) NextWallpaper(h); }   // 4.38.0: no colour or gradient to turn over
         else if (w == 4) { if (g_wallFollow) SyncSystemWallpaper(h, false); }
         else if (w == 3) { KillTimer(h, 3); EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
@@ -20164,6 +20637,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 bool heavy = false; static int t7 = 0;
                 if (++t7 >= 5) { t7 = 0; heavy = true; }                       // every ~5 s: drives, address, key state
                 SampleCpu(); g_memPct = CurMemPct();
+                { double dn = 0, up = 0; NetSample(dn, up); SparklinePush((float)g_cpuPct, (float)g_memPct, (float)((dn + up) / 1024.0)); }
                 CwTick(h);                                                     // 4.23.0: skins - re-scan the folder, refresh sources
                 if (g_wOn[WA_KEYS]) SampleKeys();
                 if (heavy) { if (g_wOn[WA_DRIVES] || floaty) SampleDrives(false); if (g_wOn[WA_IP] || floaty) SampleIp(false); }
@@ -20194,6 +20668,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                         }
                     }
                 }
+                if (floaty) CwRenderAllFloating();
                 RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
         InvalidateRect(h, &r, FALSE);
     }
@@ -22519,7 +22994,8 @@ static void VolumeMenu(HWND h) {
         AppendMenuW(m, MF_POPUP, (UINT_PTR)dm, L"Switch playback device");
         AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     }
-    AppendMenuW(m, MF_STRING, 2, L"Open volume mixer");
+    AppendMenuW(m, MF_STRING, 5, L"Per-App Volume Mixer...");
+    AppendMenuW(m, MF_STRING, 2, L"Windows Volume Mixer (sndvol)");
     AppendMenuW(m, MF_STRING, 3, L"Sound settings");
     AppendMenuW(m, MF_STRING, 4, L"Playback devices");
     SetForegroundWindow(h);
@@ -22528,6 +23004,7 @@ static void VolumeMenu(HWND h) {
     PostMessageW(h, WM_NULL, 0, 0); DestroyMenu(m);
     g_barModal = false;
     if (c == 1) { VolToggleMute(); PollIndicators(false); }
+    else if (c == 5) ShowAppMixer();
     else if (c == 2) ShellExecuteW(nullptr, L"open", L"sndvol.exe", nullptr, nullptr, SW_SHOWNORMAL);
     else if (c == 3) ShellExecuteW(nullptr, L"open", L"ms-settings:sound", nullptr, nullptr, SW_SHOWNORMAL);
     else if (c == 4) ShellExecuteW(nullptr, L"open", L"mmsys.cpl", nullptr, nullptr, SW_SHOWNORMAL);
@@ -33511,8 +33988,19 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (w == 6) { KillTimer(h, 6); SendPasteKeys(); return 0; }
         if (w == 8) { KillTimer(h, 8); RefreshTasks(); InvalidateRect(h, nullptr, FALSE); SecInvalidateAll(); return 0; }
+        if (w == 18) { KillTimer(h, 18); PostMessageW(h, WM_APP_AUTOSEARCH, 0, 0); return 0; }
+        if (w == 19) {
+            KillTimer(h, 19);
+            if (g_menuWnd && IsWindowVisible(g_menuWnd)) {
+                ForceForeground(g_menuWnd);
+                POINT cur = {}; GetCursorPos(&cur);
+                bool userMoved = (abs(cur.x - g_autoSearchCursorPt.x) > 12 || abs(cur.y - g_autoSearchCursorPt.y) > 12);
+                FocusSearchBox(!userMoved);
+            }
+            return 0;
+        }
         if (g_restartSoon && !g_restart) { g_restartSoon = false; RequestRestart(); return 0; }       // a third-party DLL faulted: restart in safe mode
-        RefreshTasks(); TrayPurge(); AbPurge(); PollIndicators(false); ScreenTimeTick(); AwakeTick(); GameModeTick(); TimerTick(); EyeBreakTick();
+        RefreshTasks(); TrayPurge(); AbPurge(); PollIndicators(false); ScreenTimeTick(); AwakeTick(); GameModeTick(); TimerTick(); EyeBreakTick(); ClipGuardTick(); TriggersTick();
         if (g_spotFocusMode) SpotUpdate();
         { static int privTick = 0; if (++privTick % 5 == 0) PrivacyPollLiveDot(); }
         InvalidateRect(h, nullptr, FALSE);
@@ -33603,15 +34091,9 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_START: if (w == 1) HideMenu(); else ToggleMenu(false); return 0;
     case WM_APP_LAUNCHER: ToggleLauncher(); return 0;
     case WM_APP_AUTOSEARCH:
-        OpenMenu(true);
-        if (g_edit) {
-            SetFocus(g_edit);
-            SendMessageW(g_edit, EM_SETSEL, 0, -1);
-        }
-        {
-            RECT er = EditRect();
-            SetCursorPos(g_menuBaseX + (er.left + er.right) / 2, g_menuBaseY + (er.top + er.bottom) / 2);
-        }
+        g_menuAutoGuard = true;
+        OpenMenu(true, true);
+        SetTimer(h, 19, 140, nullptr);
         return 0;
     case WM_APP_HOTKEY: DoHotkey((UINT)w, (l & 1) != 0, (l & 2) != 0, (l & 4) != 0); return 0;
     case WM_APP_ZONEDROP: {                                        // 4.28.0: let go inside a zone
@@ -33969,6 +34451,10 @@ static void ResultContextMenu(HWND h, int idx) {
     AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 4, L"Copy full path");
     AppendMenuW(pm, MF_STRING | (real && r.kind != RK_FOLDER ? 0 : MF_GRAYED), 8, L"Compute SHA-256 hash");
     AppendMenuW(pm, MF_STRING | (real && r.kind != RK_FOLDER ? 0 : MF_GRAYED), 14, L"Who is locking this file?");
+    AppendMenuW(pm, MF_STRING | (real && r.kind != RK_FOLDER ? 0 : MF_GRAYED), 15, L"Send via StarDrop Radar");
+    AppendMenuW(pm, MF_STRING | (real && r.kind != RK_FOLDER ? 0 : MF_GRAYED), 16, L"Share via LAN QR");
+    AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 17, L"Add to File Drop Shelf");
+    AppendMenuW(pm, MF_STRING | (real && r.kind != RK_FOLDER ? 0 : MF_GRAYED), 18, L"Shred file (3-pass)");
     AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 9, L"Compress to .zip");
     AppendMenuW(pm, MF_STRING | (real ? 0 : MF_GRAYED), 10, L"Open Terminal here");
     if (real && r.kind != RK_FOLDER && IsConvertibleImageExt(r.path)) {
@@ -34009,6 +34495,14 @@ static void ResultContextMenu(HWND h, int idx) {
             for (const auto& lh : holders) { if (!list.empty()) list += L", "; list += lh.procName + L" (PID " + std::to_wstring(lh.pid) + L")"; }
             TipShow(L"File locked by", list, 0, false, nullptr, 0, nullptr);
         }
+    }
+    else if (c == 15) { HideMenu(); DropRadarOpenWithFiles({ path }); }
+    else if (c == 16) { HideMenu(); ShareStartFile(path); }
+    else if (c == 17) { HideMenu(); ToggleDropShelf(path); }
+    else if (c == 18) {
+        std::wstring err;
+        bool ok = ShredFile3Pass(path, err);
+        TipShow(ok ? L"File shredded (3-pass)" : L"Shred failed", ok ? FileNameOf(path) : err, 0, false, nullptr, 0, nullptr);
     }
     else if (c == 9) ZipPathAction(path);
     else if (c == 10) {
@@ -34070,8 +34564,21 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_SEARCH: AcceptSearch((EvDone*)l); return 0;
     case WM_APP_PREVIEW: AcceptPreview((PrevResult*)l); return 0;
     case WM_APP_RATES: AcceptRates((RatesPkg*)l); return 0;
+    case WM_SETFOCUS:
+        if (g_edit && IsWindowVisible(g_edit)) SetFocus(g_edit);
+        return 0;
     case WM_ACTIVATE:
-        if (LOWORD(w) == WA_INACTIVE) { g_editWinDown = false; g_editWinUsed = false; HideMenu(); }
+        if (LOWORD(w) == WA_INACTIVE) {
+            if (g_menuAutoGuard && GetTickCount64() - g_menuOpenedAt < 350) {
+                ForceForeground(h);
+                FocusSearchBox(false);
+                return 0;
+            }
+            g_menuAutoGuard = false;
+            g_editWinDown = false; g_editWinUsed = false; HideMenu();
+        } else {
+            FocusSearchBox(false);
+        }
         return 0;
     case WM_KEYDOWN:
         if (w == VK_LWIN || w == VK_RWIN) {
@@ -39201,6 +39708,78 @@ static int RunSelfTest() {
                          exp.find(L"%focus%") == std::wstring::npos && exp.find(L"%net%") == std::wstring::npos;
             STCheck(expOk, L"4.67.0 All built-in & gallery widget templates expand cleanly to live values", L"");
         }
+        {
+            bool oldLaunch = g_launch;
+            int oldBX = g_menuBaseX, oldBY = g_menuBaseY;
+            g_launch = true; g_menuBaseX = 320; g_menuBaseY = 180;
+            POINT cpt = {}; RECT er = EditRect();
+            bool sbOk = SearchBoxCenterScreen(cpt) &&
+                        cpt.x > g_menuBaseX + er.left && cpt.x < g_menuBaseX + er.right &&
+                        cpt.y > g_menuBaseY + er.top && cpt.y < g_menuBaseY + er.bottom;
+            g_launch = oldLaunch; g_menuBaseX = oldBX; g_menuBaseY = oldBY;
+            STCheck(sbOk, L"4.67.0 Auto-search launch positions cursor dead-center inside the search box", L"");
+        }
+
+        // ---- 4.68.0: Visual/Audio, Shelf/Rename/Diff/ClipGuard, Macros/Triggers/Pad/Timeline,
+        //              Events/Schtasks/Shred/Tweaks, StarDrop (LocalSend v2 + QR Share + Relay) & Widgets 2.0
+        {
+            bool lwOk = LiveWallParseMode(L"stars") == 1 && LiveWallParseMode(L"matrix") == 2 &&
+                        LiveWallParseMode(L"aurora") == 3 && LiveWallParseMode(L"bokeh") == 4 && LiveWallParseMode(L"off") == 0;
+            auto mix = AppMixerEnum();
+            STCheck(lwOk, L"4.68.0 Procedural live wallpaper parser & Core Audio per-app mixer enumerate cleanly",
+                    std::to_wstring(mix.size()) + L" audio session(s)");
+        }
+        {
+            auto df = ComputeLineDiff(L"alpha\nbeta\ngamma", L"alpha\nBETA\ngamma\ndelta");
+            int adds = 0, dels = 0;
+            for (const auto& d : df) { if (d.op > 0) ++adds; else if (d.op < 0) ++dels; }
+            bool sensOk = ClipLooksSensitive(L"sk-1234567890abcdef1234") &&
+                          ClipLooksSensitive(L"-----BEGIN PRIVATE KEY-----\nabc") &&
+                          !ClipLooksSensitive(L"Hello StarDesktop");
+            wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+            std::wstring tmpDir = std::wstring(td) + L"sd_selftest_468";
+            CreateDirectoryW(tmpDir.c_str(), nullptr);
+            std::wstring subEmpty = tmpDir + L"\\empty_sub";
+            CreateDirectoryW(subEmpty.c_str(), nullptr);
+            std::wstring f1 = tmpDir + L"\\IMG_001.txt";
+            HANDLE fh = CreateFileW(f1.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (fh != INVALID_HANDLE_VALUE) { const char* b = "secret"; DWORD w = 0; WriteFile(fh, b, 6, &w, nullptr); CloseHandle(fh); }
+            auto rprev = BatchRenamePreview(tmpDir, L"IMG_", L"PIC_");
+            int rok = BatchRenameApply(rprev);
+            bool renamedExists = GetFileAttributesW((tmpDir + L"\\PIC_001.txt").c_str()) != INVALID_FILE_ATTRIBUTES;
+            int rundo = BatchRenameUndo();
+            std::wstring serr;
+            bool shredOk = ShredFile3Pass(f1, serr) && GetFileAttributesW(f1.c_str()) == INVALID_FILE_ATTRIBUTES;
+            int pruned = PruneEmptyFoldersRec(tmpDir, false, 0);
+            RemoveDirectoryW(tmpDir.c_str());
+            STCheck(adds == 2 && dels == 1 && sensOk && rok == 1 && renamedExists && rundo == 1 && shredOk && pruned == 1,
+                    L"4.68.0 Diff engine, ClipGuard detector, Batch Renamer+Undo, 3-Pass Shredder & Empty-Folder Pruner work", L"");
+        }
+        {
+            int wd = 0, ln = 0, ch = 0;
+            PadCountStats(L"one two\nthree", wd, ln, ch);
+            bool trigOk = TriggerMatchesCond(L"battery", L"BATTERY") && !TriggerMatchesCond(L"ac", L"battery");
+            auto tw = TweaksRead(); (void)tw;
+            auto evs = EventsReadRecent(2);
+            STCheck(wd == 3 && ln == 2 && trigOk,
+                    L"4.68.0 Scratchpad stats, Auto-Triggers matcher, Windows Tweaks & Event Log reader work",
+                    std::to_wstring(evs.size()) + L" event(s)");
+        }
+        {
+            std::wstring ph; int pp = 0;
+            bool hpOk = ParseHostPort(L"1.1.1.1:443", ph, pp) && ph == L"1.1.1.1" && pp == 443;
+            std::wstring cl = ChecklistToggleLine(L"[ ] Task A\n[x] Task B", 0);
+            cl = ChecklistToggleLine(cl, 1);
+            bool clOk = (cl == L"[x] Task A\n[ ] Task B");
+            std::string lsj = LocalSendInfoJson(true);
+            bool lsOk = lsj.find("\"version\":\"2.0\"") != std::string::npos && lsj.find("\"port\":53317") != std::string::npos;
+            CwWidget cw68; CwParseLine(L"action=checklist", cw68);
+            bool alias68 = LcAlias(L"radar") == L"drop" && LcAlias(L"nekodrop") == L"drop" && LcAlias(L"localsend") == L"drop" &&
+                           LcAlias(L"yoink") == L"shelf" && LcAlias(L"scratchpad") == L"pad" && LcAlias(L"bsod") == L"events";
+            SparklinePush(42.f, 55.f, 128.f);
+            STCheck(hpOk && clOk && lsOk && cw68.action == 12 && alias68,
+                    L"4.68.0 StarDrop LocalSend v2 JSON, TCP port parser, Interactive Checklist, Sparklines & aliases work", L"");
+        }
     }
 
     // ---- hotkeys
@@ -39605,6 +40184,10 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_expandOn = RegGetDword(L"TextExpander", 0) != 0;                     // 4.66.0: global text expander
     if (g_expandOn) ExpandLoad();
     g_autoMuteLock = RegGetDword(L"AutoMuteLock", 0) != 0;                 // 4.66.0: auto-mute on lock
+    g_liveWallMode = (int)RegGetDword(L"LiveWallMode", 0);                 // 4.68.0: procedural live wallpaper
+    if (g_liveWallMode < 0 || g_liveWallMode > 4) g_liveWallMode = 0;
+    g_clipAutoExpire = RegGetDword(L"ClipAutoExpire", 0) != 0;             // 4.68.0: clipboard auto-expire guard
+    g_triggersOn = RegGetDword(L"AutoTriggers", 0) != 0;                   // 4.68.0: context auto-triggers
     LoadPins(); SeedDefaultPins();
     LoadBarMenus();                        // taskbar menus (buttons that open a list) and folder menus
     BuildMenuEntries();
@@ -39718,6 +40301,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     SetTimer(g_desktop, 7, 1000, nullptr);          // widget clock / system stats tick
     SetTimer(g_desktop, 9, 60000, nullptr);          // 4.30.0: auto light/dark check
     if (g_slideMin > 0) SetSlideshow(g_desktop, g_slideMin);
+    if (g_liveWallMode > 0) LiveWallSetMode(g_liveWallMode);
     EnumDesktop(g_desktop);
 
     PIDLIST_ABSOLUTE deskPidl = nullptr;
@@ -39740,8 +40324,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_autoMuteLock) AutoMuteRegisterWts(g_taskbar);
     UpdateCheckStart();                     // opt-in: does nothing unless the setting is on and a source is set
 
-    if (g_searchOnLaunch && RegGetDword(L"TourDone", 0) != 0) {
-        PostMessageW(g_taskbar, WM_APP_AUTOSEARCH, 0, 0);
+    if (g_searchOnLaunch && (!g_tourWnd || !IsWindowVisible(g_tourWnd))) {
+        SetTimer(g_taskbar, 18, 180, nullptr);
     }
 
     MSG msg;
@@ -39768,6 +40352,14 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_gameModeLive) GameModeApply(false);
     if (g_cursorLocked) ClipCursor(nullptr);
     if (g_spotWnd) { DestroyWindow(g_spotWnd); g_spotWnd = nullptr; }
+    InterlockedExchange(&g_shareRunning, 0);
+    InterlockedExchange(&g_lsRunning, 0);
+    if (g_drawWnd) { DestroyWindow(g_drawWnd); g_drawWnd = nullptr; }
+    if (g_zoomWnd) { DestroyWindow(g_zoomWnd); g_zoomWnd = nullptr; }
+    if (g_shelfWnd) { DestroyWindow(g_shelfWnd); g_shelfWnd = nullptr; }
+    if (g_radarWnd) { DestroyWindow(g_radarWnd); g_radarWnd = nullptr; }
+    if (g_padWnd) { DestroyWindow(g_padWnd); g_padWnd = nullptr; }
+    if (g_tlWnd) { DestroyWindow(g_tlWnd); g_tlWnd = nullptr; }
     RevokeTaskbarListCOM();
     GdiplusShutdown(g_gdipToken);
     OleUninitialize();

@@ -1,5 +1,25 @@
 # StarDesktop changelog
 
+## 4.68.0
+- **Auto-Cursor & Focus to Search Box on Launch:** Upgraded `ForceForeground` (with `AllowSetForegroundWindow` + Alt-unlock fallback), added a 180 ms startup settle timer, 350 ms activation bounce guard, `WM_SETFOCUS` forwarding, and `SearchBoxCenterScreen` so both the mouse cursor and keyboard caret reliably land in the search box on launch and whenever opened.
+- **StarDrop Radar, LocalSend v2 & LAN QR Web Drop (`:drop`, `:radar`, `:share`, `:relay`):**
+  - **AirDrop / NekoDrop-Style Visual Radar (`:drop` / `:radar`):** Pulsing GDI+ concentric peer radar with drag-and-drop queueing, **`Ctrl+V` paste-to-send** (files, screenshots, and text), default target pinning, one-click queue clear, and automatic detection of installed NekoDrop companion.
+  - **Native LocalSend v2 Protocol Engine (Pure Win32 UDP Multicast `224.0.0.167:53317` + HTTP `:53317`):** Bidirectional LAN peer discovery and streaming file transfer with iPhone, iPad, Android, macOS, Windows, and Linux running LocalSend — zero drivers, zero external DLLs.
+  - **Instant LAN QR File Share & Phone Browser Drop (`:share <file>` on `:8974`):** One-time random token HTTP file download & phone upload web page paired with an offline scannable QR card so phones can send or receive files/text without installing any app.
+  - **Cross-Protocol Auto-Relay Rules (`:relay`):** Auto-forward incoming StarDrop files to a target folder or peer by sender match.
+- **Audio Mixer, Live Wallpapers & Presentation Tools (`:mixer`, `:livewall`, `:draw`, `:zoom`):**
+  - **Floating Per-App Volume Mixer (`:mixer` + Volume right-click menu):** Core Audio `IAudioSessionManager2` per-application volume sliders, scroll-wheel control, and mute toggles.
+  - **Procedural GDI+ Live Wallpapers (`:livewall`):** Starfield, Matrix Rain, Aurora Waves, and Floating Bokeh animations that auto-pause on low battery or fullscreen apps.
+  - **Screen Draw / Presentation Pen (`:draw`)** & **Cursor Magnifier Loupe (`:zoom`):** Full-screen annotation overlay (pen, highlighter, arrow, rectangle, undo, PNG save) and smooth `2×–8×` freezeable cursor zoom loupe.
+- **File Drop Shelf, Batch Renamer, Quick Diff & Clipboard Guard (`:shelf`, `:rename`, `:diff`, `:clipguard`):**
+  - **Floating File Drop Shelf (`:shelf`):** Yoink-style always-on-top edge shelf supporting drag-in, real OLE `DoDragDrop` drag-out to any app, `Ctrl+V` paste, ZIP, and 1-click send to StarDrop Radar.
+  - **Batch File Renamer (`:rename` + `:rename undo`), LCS Color-Coded Diff Viewer (`:diff`), and Clipboard Sensitive-Data Auto-Expire Guard (`:clipguard`, 30 s auto-wipe for API keys, private keys & Luhn card numbers).**
+- **Workflow Macros, Auto-Triggers, Multi-Tab Scratchpad & Activity Timeline (`:macro`, `:trigger`, `:pad`, `:timeline`):**
+  - **Macro Chains (`:macro`), Context Auto-Triggers (`:trigger` on AC/Battery, monitor attach/detach, HH:MM clock), 4-Tab Auto-Saving Markdown Scratchpad (`:pad` with `Ctrl+T` checkboxes), and 24-Hour Activity Timeline (`:timeline` with CSV export).**
+- **System Internals, Security & Widgets 2.0 (`:events`, `:schtasks`, `:shred`, `:prune`, `:tweaks`, `:portcheck`):**
+  - **Crash & Event Log Reader (`:events` via lazy `wevtapi.dll` + `Minidump` scan), Scheduled Tasks Manager (`:schtasks`), 3-Pass File Shredder (`:shred` + launcher right-click menu), Empty-Folder Pruner (`:prune`), and Instant Windows Tweaks (`:tweaks`).**
+  - **Widgets 2.0:** Real-time CPU/Net **Sparkline Graph** floating widgets (`%cpugraph%`, `%netgraph%`, `cpugraph.ini`), **Interactive Clickable Desktop Checklist** widget (`action=checklist`, `checklist.ini` persists clicks to disk), and **TCP Port / Endpoint Monitor** (`:portcheck host:port` + `%port:host:port%`).
+
 ## 4.67.0
 - **Drag-to-Make-Widget Fixes (Primary & Secondary Monitors).**
   - Fixed rubber-band drag on blank desktop space accidentally selecting hidden/other-page icons and silently cancelling the widget picker.
