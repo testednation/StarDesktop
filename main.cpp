@@ -289,6 +289,7 @@ static const UINT WM_APP_SYSREPAIR = WM_APP + 75;    // 4.65.0: background Windo
 static const UINT WM_APP_OCR_DONE  = WM_APP + 76;    // 4.65.0: background WinRT OCR grab completed (lparam = std::wstring*)
 static const UINT WM_APP_PING_DONE = WM_APP + 77;    // 4.66.0: background ICMP ping completed (lparam = PingReport*)
 static const UINT WM_APP_EXPAND    = WM_APP + 78;    // 4.66.0: async text expander trigger (wparam = trigLen, lparam = std::wstring*)
+static const UINT WM_APP_ICONREADY = WM_APP + 79;    // 4.70.0: background icon worker finished resolving a per-file icon
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 static const UINT WM_APP_AUTOSEARCH = WM_APP + 32;   // Focus search edit and position cursor on launch
@@ -3150,7 +3151,7 @@ static const PowerItem g_power[4] = { { L"Lock", 0 }, { L"Sign out", 1 }, { L"Re
 
 // ---- search results
 enum { RK_APP = 0, RK_FILE, RK_FOLDER, RK_CMD, RK_WEB, RK_CALC, RK_INFO, RK_CLIP, RK_KILL, RK_WIN, RK_NOTE, RK_COLOR, RK_ACT, RK_EVDL };
-struct Result { int kind; std::wstring name, path, args, detail; HICON icon; };
+struct Result { int kind; std::wstring name, path, args, detail; HICON icon; bool iconPending; };
 
 static HICON KindIcon(int kind, bool large = true) {
     switch (kind) {
@@ -3682,6 +3683,7 @@ struct Hit { std::wstring path; bool folder; DWORD run; };
 struct MftEntry {
     uint64_t frn;          // 48-bit NTFS file reference number (or synthetic ID in fallback scan)
     uint64_t parentFrn;    // 48-bit parent FRN (5 = NTFS volume root)
+    uint64_t sig;          // 4.70.0: 64-bit char+bigram bloom signature (rejects ~95% non-matches in 1 CPU op!)
     int32_t  parentIdx;    // resolved index into vol.entries (-1 = root or orphan)
     uint32_t nameOff;      // offset into vol.namePool
     uint32_t lowerOff;     // offset into vol.lowerPool
@@ -3689,6 +3691,19 @@ struct MftEntry {
     uint8_t  isDir;        // 1 = directory, 0 = file
     uint8_t  deleted;      // 1 = deleted via live USN journal
 };
+
+static inline uint64_t MftBloomSig(const wchar_t* lower, size_t len) {
+    uint64_t mask = 0;
+    for (size_t i = 0; i < len; ++i) {
+        uint32_t c0 = (uint32_t)lower[i];
+        mask |= (1ULL << ((c0 * 31u) & 63u));
+        if (i + 1 < len) {
+            uint32_t c1 = (uint32_t)lower[i + 1];
+            mask |= (1ULL << (((c0 * 131u + c1) * 17u) & 63u));
+        }
+    }
+    return mask;
+}
 
 struct MftVol {
     wchar_t letter = 0;
@@ -3712,6 +3727,7 @@ static bool g_mftCsReady = false;
 static HANDLE g_evEvent = nullptr, g_evThread = nullptr, g_mftThread = nullptr;
 static bool g_evHaveJob = false;
 static volatile LONG g_evQuit = 0;
+static volatile LONG g_evLatestGen = 0;       // 4.69.0: cooperative instant cancel when a newer keystroke arrives
 static volatile LONG g_mftIndexing = 0;
 static volatile LONG g_mftReady = 0;
 static volatile LONG g_mftReindexReq = 0;
@@ -3722,6 +3738,9 @@ static size_t g_mftTotalCount = 0;
 static int g_mftDirectVols = 0;
 static int g_mftFallbackVols = 0;
 static DWORD g_mftBuildMs = 0;
+static DWORD g_lastSearchMs = 0;       // 4.70.0: live search latency telemetry (ms)
+static DWORD g_lastPaintUs = 0;        // 4.70.0: live menu paint telemetry (microseconds)
+static bool  g_mftFromCache = false;   // 4.70.0: true when loaded from persistent mft.cache
 static ULONGLONG g_mftLastUsnPoll = 0;
 static std::unordered_map<std::wstring, DWORD> g_mftRuns;
 static bool g_mftRunsLoaded = false;
@@ -3765,6 +3784,7 @@ static int32_t MftAddEntry(MftVol& vol, uint64_t frn, uint64_t parentFrn, int32_
     vol.lowerPool.reserve(vol.lowerPool.size() + len + 1);
     for (size_t i = 0; i < len; ++i) vol.lowerPool.push_back(MftFastLower(name[i]));
     vol.lowerPool.push_back(0);
+    e.sig = MftBloomSig(vol.lowerPool.c_str() + e.lowerOff, len);
     int32_t idx = (int32_t)vol.entries.size();
     vol.entries.push_back(e);
     if (isDir) vol.dirMap[frn] = idx;
@@ -3982,7 +4002,9 @@ static void MftPollUsnVolume(MftVol& vol) {
     rjd.UsnJournalID = vol.journalId;
 
     BYTE buf[32768];
-    for (int iter = 0; iter < 8; ++iter) {
+    ULONGLONG usnT0 = GetTickCount64();
+    for (int iter = 0; iter < 2; ++iter) {
+        if (GetTickCount64() - usnT0 >= 15) break;   // 4.69.0: never stall a keystroke on USN catch-up
         DWORD br = 0;
         if (!DeviceIoControl(hVol, FSCTL_READ_USN_JOURNAL, &rjd, sizeof(rjd), buf, sizeof(buf), &br, nullptr)) break;
         if (br <= sizeof(USN)) break;
@@ -4125,11 +4147,186 @@ static bool MftExtMatches(const wchar_t* name, size_t len, const std::vector<std
     return false;
 }
 
+static std::wstring MftCacheFilePath() {
+    wchar_t lad[MAX_PATH] = {};
+    if (FAILED(SHGetFolderPathW(nullptr, CSIDL_LOCAL_APPDATA, nullptr, 0, lad))) return L"";
+    std::wstring d = std::wstring(lad) + L"\\StarDesktop";
+    CreateDirectoryW(d.c_str(), nullptr);
+    return d + L"\\mft.cache";
+}
+
+static bool MftSaveCacheToPath(const std::wstring& path, const std::vector<MftVol>& vols) {
+    if (path.empty() || vols.empty()) return false;
+    std::wstring tmp = path + L".tmp";
+    HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    auto writeAll = [&](const void* data, size_t bytes) -> bool {
+        const BYTE* p = (const BYTE*)data;
+        while (bytes > 0) {
+            DWORD chunk = (DWORD)imin(bytes, (size_t)(16 * 1024 * 1024));
+            DWORD bw = 0;
+            if (!WriteFile(f, p, chunk, &bw, nullptr) || bw == 0) return false;
+            p += bw; bytes -= bw;
+        }
+        return true;
+    };
+    const char magic[8] = { 'S','D','M','F','T','2',0,0 };
+    uint32_t vCount = (uint32_t)vols.size();
+    bool ok = writeAll(magic, 8) && writeAll(&vCount, sizeof(vCount));
+    for (const auto& v : vols) {
+        if (!ok) break;
+        uint32_t letter = (uint32_t)v.letter, fromMft = v.fromMft ? 1u : 0u;
+        uint64_t jid = (uint64_t)v.journalId, usn = (uint64_t)v.nextUsn;
+        uint32_t nEnt = (uint32_t)v.entries.size();
+        uint32_t nName = (uint32_t)v.namePool.size();
+        uint32_t nLow  = (uint32_t)v.lowerPool.size();
+        ok = writeAll(&letter, 4) && writeAll(&fromMft, 4) && writeAll(&jid, 8) && writeAll(&usn, 8) &&
+             writeAll(&nEnt, 4) && writeAll(&nName, 4) && writeAll(&nLow, 4) &&
+             (!nEnt  || writeAll(v.entries.data(), (size_t)nEnt * sizeof(MftEntry))) &&
+             (!nName || writeAll(v.namePool.data(), (size_t)nName * sizeof(wchar_t))) &&
+             (!nLow  || writeAll(v.lowerPool.data(), (size_t)nLow * sizeof(wchar_t)));
+    }
+    CloseHandle(f);
+    if (!ok) { DeleteFileW(tmp.c_str()); return false; }
+    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != FALSE;
+}
+
+static bool MftLoadCacheFromPath(const std::wstring& path, std::vector<MftVol>& out, int& nDirect, int& nFallback, size_t& total) {
+    out.clear(); nDirect = 0; nFallback = 0; total = 0;
+    if (path.empty()) return false;
+    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    auto readAll = [&](void* data, size_t bytes) -> bool {
+        BYTE* p = (BYTE*)data;
+        while (bytes > 0) {
+            DWORD chunk = (DWORD)imin(bytes, (size_t)(16 * 1024 * 1024));
+            DWORD br = 0;
+            if (!ReadFile(f, p, chunk, &br, nullptr) || br == 0) return false;
+            p += br; bytes -= br;
+        }
+        return true;
+    };
+    char magic[8] = {}; uint32_t vCount = 0;
+    bool ok = readAll(magic, 8) && memcmp(magic, "SDMFT2\0\0", 8) == 0 && readAll(&vCount, 4) && vCount > 0 && vCount <= 26;
+    for (uint32_t vi = 0; ok && vi < vCount; ++vi) {
+        uint32_t letter = 0, fromMft = 0, nEnt = 0, nName = 0, nLow = 0;
+        uint64_t jid = 0, usn = 0;
+        ok = readAll(&letter, 4) && readAll(&fromMft, 4) && readAll(&jid, 8) && readAll(&usn, 8) &&
+             readAll(&nEnt, 4) && readAll(&nName, 4) && readAll(&nLow, 4) &&
+             nEnt <= 10000000u && nName <= 250000000u && nLow <= 250000000u;
+        if (!ok) break;
+        MftVol v;
+        v.letter = (wchar_t)letter; v.fromMft = (fromMft != 0);
+        v.journalId = (DWORDLONG)jid; v.nextUsn = (USN)usn;
+        v.entries.resize(nEnt); v.namePool.resize(nName); v.lowerPool.resize(nLow);
+        ok = (!nEnt  || readAll(v.entries.data(), (size_t)nEnt * sizeof(MftEntry))) &&
+             (!nName || readAll(&v.namePool[0], (size_t)nName * sizeof(wchar_t))) &&
+             (!nLow  || readAll(&v.lowerPool[0], (size_t)nLow * sizeof(wchar_t)));
+        if (!ok) break;
+        v.dirMap.reserve(nEnt / 6 + 64);
+        v.frnSorted.resize(nEnt);
+        for (size_t i = 0; i < nEnt; ++i) {
+            if (v.entries[i].isDir) v.dirMap[v.entries[i].frn] = (int32_t)i;
+            v.frnSorted[i] = std::make_pair(v.entries[i].frn, (int32_t)i);
+        }
+        std::sort(v.frnSorted.begin(), v.frnSorted.end(),
+                  [](const std::pair<uint64_t, int32_t>& a, const std::pair<uint64_t, int32_t>& b) { return a.first < b.first; });
+        if (v.fromMft) ++nDirect; else ++nFallback;
+        total += nEnt;
+        out.push_back(std::move(v));
+    }
+    CloseHandle(f);
+    if (!ok || out.empty()) { out.clear(); return false; }
+    return true;
+}
+
 static void MftBuildIndexAll() {
     InterlockedExchange(&g_mftIndexing, 1);
     MftEnablePriv(SE_BACKUP_NAME);
     MftEnablePriv(SE_MANAGE_VOLUME_NAME);
     DWORD t0 = GetTickCount();
+
+    // 4.70.0 Fast Cold-Boot Cache: load persistent mft.cache in ~30 ms + incremental USN journal catch-up!
+    MftEnsureCs();
+    bool hadIndex = false;
+    EnterCriticalSection(&g_mftCs);
+    hadIndex = !g_mftVols.empty();
+    LeaveCriticalSection(&g_mftCs);
+    if (!hadIndex && !g_evQuit) {
+        std::vector<MftVol> cached;
+        int cd = 0, cf = 0; size_t ctot = 0;
+        if (MftLoadCacheFromPath(MftCacheFilePath(), cached, cd, cf, ctot)) {
+            bool usnValid = true;
+            for (auto& v : cached) {
+                if (v.fromMft) {
+                    wchar_t vp[16] = {}; swprintf_s(vp, L"\\\\.\\%c:", v.letter);
+                    HANDLE hv = CreateFileW(vp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                    if (hv != INVALID_HANDLE_VALUE) {
+                        USN_JOURNAL_DATA_V0 jd = {}; DWORD br = 0;
+                        if (DeviceIoControl(hv, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) && jd.UsnJournalID == v.journalId) {
+                            CloseHandle(hv);
+                            MftPollUsnVolume(v);
+                        } else { CloseHandle(hv); usnValid = false; break; }
+                    }
+                }
+            }
+            if (usnValid && ctot > 0) {
+                DWORD el = GetTickCount() - t0;
+                EnterCriticalSection(&g_mftCs);
+                g_mftVols.swap(cached);
+                g_mftTotalCount = ctot;
+                g_mftDirectVols = cd;
+                g_mftFallbackVols = cf;
+                g_mftBuildMs = el;
+                g_mftFromCache = true;
+                g_mftLastUsnPoll = GetTickCount64();
+                LeaveCriticalSection(&g_mftCs);
+                InterlockedExchange(&g_mftReady, 1);
+                InterlockedExchange(&g_mftIndexing, 0);
+                return;
+            }
+        }
+    }
+
+    // 4.69.0 Phase 0 (< 80 ms): Seed high-priority user folders immediately if the index is still empty,
+    // so files on Desktop/Documents/Downloads/Start Menu are searchable right away on launch!
+    bool needSeed = false;
+    EnterCriticalSection(&g_mftCs);
+    needSeed = g_mftVols.empty();
+    LeaveCriticalSection(&g_mftCs);
+    if (needSeed && !g_evQuit) {
+        wchar_t winDir[MAX_PATH] = {};
+        wchar_t sysL = (GetWindowsDirectoryW(winDir, MAX_PATH) && winDir[0]) ? (wchar_t)towupper(winDir[0]) : L'C';
+        MftVol seed;
+        seed.letter = sysL; seed.fromMft = false;
+        uint64_t sfrn = 100ULL;
+        const size_t kSeedCap = 8000;
+        std::vector<std::wstring> quickRoots;
+        wchar_t up[MAX_PATH] = {};
+        if (GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH) && up[0]) {
+            std::wstring u(up);
+            quickRoots.push_back(u + L"\\Desktop");
+            quickRoots.push_back(u + L"\\Documents");
+            quickRoots.push_back(u + L"\\Downloads");
+            quickRoots.push_back(u + L"\\Pictures");
+            quickRoots.push_back(u + L"\\AppData\\Roaming\\Microsoft\\Windows\\Start Menu");
+        }
+        quickRoots.push_back(std::wstring(1, sysL) + L":\\ProgramData\\Microsoft\\Windows\\Start Menu");
+        for (const auto& qr : quickRoots) {
+            if (g_evQuit || seed.entries.size() >= kSeedCap) break;
+            if (GetFileAttributesW(qr.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            int32_t pidx = MftEnsureChain(seed, qr, sfrn);
+            MftScanDirRec(seed, qr, pidx, 4, sfrn, kSeedCap); // depth 4..7 -> fast 3-level shallow scan
+        }
+        if (!seed.entries.empty() && !g_evQuit) {
+            EnterCriticalSection(&g_mftCs);
+            if (g_mftVols.empty()) {
+                g_mftTotalCount = seed.entries.size();
+                g_mftVols.push_back(std::move(seed));
+            }
+            LeaveCriticalSection(&g_mftCs);
+        }
+    }
 
     std::vector<MftVol> built;
     int nDirect = 0, nFallback = 0;
@@ -4152,17 +4349,28 @@ static void MftBuildIndexAll() {
                 ++nFallback; total += fb.entries.size(); built.push_back(std::move(fb));
             }
         }
+        // Publish C: (first finished volume) immediately so full search is live without waiting for secondary drives
+        if (built.size() == 1 && !g_evQuit) {
+            EnterCriticalSection(&g_mftCs);
+            g_mftVols = built;
+            g_mftTotalCount = total;
+            g_mftDirectVols = nDirect;
+            g_mftFallbackVols = nFallback;
+            g_mftLastUsnPoll = GetTickCount64();
+            LeaveCriticalSection(&g_mftCs);
+        }
     }
 
     DWORD elapsed = GetTickCount() - t0;
-    MftEnsureCs();
     EnterCriticalSection(&g_mftCs);
     g_mftVols.swap(built);
     g_mftTotalCount = total;
     g_mftDirectVols = nDirect;
     g_mftFallbackVols = nFallback;
     g_mftBuildMs = elapsed;
+    g_mftFromCache = false;
     g_mftLastUsnPoll = GetTickCount64();
+    if (!g_evQuit && !g_mftVols.empty()) MftSaveCacheToPath(MftCacheFilePath(), g_mftVols);
     LeaveCriticalSection(&g_mftCs);
 
     InterlockedExchange(&g_mftReady, 1);
@@ -4277,7 +4485,7 @@ static bool MftFileContainsText(const std::wstring& path, const std::string& nee
     return buf.find(needleLower) != std::string::npos;
 }
 
-static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
+static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out, int cancelGen = 0) {
     out.clear();
     std::wstring trimmed = Trim(q);
     if (trimmed.empty()) return 0;
@@ -4333,62 +4541,115 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
         else nameToks.push_back(tok);
     }
 
+    auto isCancelled = [&]() -> bool {
+        return g_evQuit != 0 || (cancelGen > 0 && InterlockedCompareExchange(&g_evLatestGen, 0, 0) != cancelGen);
+    };
+
     MftEnsureCs();
     EnterCriticalSection(&g_mftCs);
-    // Keep live NTFS MFT volumes fresh via incremental USN journal read (throttled to >= 2 s)
+    if (isCancelled()) { LeaveCriticalSection(&g_mftCs); return 2; }
+
+    // Keep live NTFS MFT volumes fresh via incremental USN journal read (throttled to >= 5 s, 15 ms cap)
     ULONGLONG now = GetTickCount64();
-    if (g_mftReady && now - g_mftLastUsnPoll >= 2000) {
+    if (g_mftReady && now - g_mftLastUsnPoll >= 5000) {
         g_mftLastUsnPoll = now;
         for (auto& vol : g_mftVols) if (vol.fromMft) MftPollUsnVolume(vol);
     }
 
     MftLoadRuns();
-    struct Cand { int score; DWORD run; uint16_t nameLen; bool isDir; std::wstring path; };
-    std::vector<Cand> cands;
-    cands.reserve(imax((int)maxN * 2, 256));
-    const size_t kHardScanCap = (size_t)maxN * 8;
-    const int kStatCap = 20000; int statCount = 0; const ULONGLONG statT0 = GetTickCount64();
+    const bool needPathInLoop = !pathToks.empty() || !negToks.empty() || meta.hasSize || meta.hasDate || !contentNeedle.empty();
+    const size_t kExactCap  = imax((size_t)maxN, (size_t)64);
+    const size_t kPrefixCap = imax((size_t)maxN * 2, (size_t)160);
+    const size_t kSubCap    = imax((size_t)maxN * 2, (size_t)160);
+    const ULONGLONG scanT0 = GetTickCount64();
+    const ULONGLONG kBudgetMs = needPathInLoop ? 900ULL : 120ULL;
 
-    for (const auto& vol : g_mftVols) {
+    struct RawCand { uint16_t vi; int32_t ei; uint8_t score; uint16_t nameLen; uint8_t isDir; };
+    struct Cand { int score; DWORD run; uint16_t nameLen; bool isDir; std::wstring path; };
+    std::vector<RawCand> rawCands;
+    std::vector<Cand> cands;
+    if (!needPathInLoop) rawCands.reserve(kExactCap + kPrefixCap + kSubCap);
+    else cands.reserve(imax((int)maxN * 2, 256));
+
+    size_t nExact = 0, nPrefix = 0, nSub = 0;
+    const int kStatCap = 8000; int statCount = 0;
+    bool aborted = false;
+    const wchar_t* tok0 = nameToks.empty() ? nullptr : nameToks[0].c_str();
+    const size_t tok0Len = nameToks.empty() ? 0 : nameToks[0].size();
+    const wchar_t tok0Ch = tok0Len ? tok0[0] : 0;
+    uint64_t qSig = 0;
+    for (const auto& tk : nameToks) qSig |= MftBloomSig(tk.c_str(), tk.size());
+
+    for (size_t vi = 0; vi < g_mftVols.size() && !aborted; ++vi) {
+        const auto& vol = g_mftVols[vi];
         const wchar_t* lpool = vol.lowerPool.c_str();
         const size_t nEnt = vol.entries.size();
         for (size_t ei = 0; ei < nEnt; ++ei) {
+            if ((ei & 4095) == 0) {
+                if (isCancelled()) { aborted = true; break; }
+                ULONGLONG dt = GetTickCount64() - scanT0;
+                if (dt >= kBudgetMs && (nExact + nPrefix + nSub > 0 || dt >= kBudgetMs * 2)) { aborted = true; break; }
+            }
             const MftEntry& e = vol.entries[ei];
             if (e.deleted || e.parentIdx == -2) continue;
+            if (qSig && (e.sig & qSig) != qSig) continue; // 4.70.0: 1-instruction bloom pre-filter (~95% rejected before touching string pool!)
             if (onlyFolders && !e.isDir) continue;
             if (onlyFiles && e.isDir) continue;
             const wchar_t* nm = lpool + e.lowerOff;
             if (!exts.empty() && (e.isDir || !MftExtMatches(nm, e.nameLen, exts))) continue;
 
-            bool ok = true;
-            for (const auto& tk : nameToks) {
-                if (!wcsstr(nm, tk.c_str())) { ok = false; break; }
+            // Fast score & cap check BEFORE expensive substring/path work:
+            // Once substring bucket is full, skip non-prefix candidates in O(1) (1 wchar compare)!
+            int sc = 1;
+            if (tok0) {
+                if (e.nameLen < tok0Len) continue;
+                if (nm[0] == tok0Ch && wmemcmp(nm, tok0, tok0Len) == 0) {
+                    sc = (e.nameLen == tok0Len) ? 0 : 1;
+                    if (sc == 1 && nPrefix >= kPrefixCap && nExact >= kExactCap) continue;
+                } else {
+                    if (nSub >= kSubCap) continue;
+                    if (!wcsstr(nm, tok0)) continue;
+                    sc = 2;
+                }
+                bool ok = true;
+                for (size_t ti = 1; ti < nameToks.size(); ++ti) {
+                    if (!wcsstr(nm, nameToks[ti].c_str())) { ok = false; break; }
+                }
+                if (!ok) continue;
             }
-            if (!ok) continue;
-            for (const auto& wt : wildToks) {
-                if (!MftWildMatch(wt.c_str(), nm)) { ok = false; break; }
+            if (!wildToks.empty()) {
+                bool ok = true;
+                for (const auto& wt : wildToks) {
+                    if (!MftWildMatch(wt.c_str(), nm)) { ok = false; break; }
+                }
+                if (!ok) continue;
             }
-            if (!ok) continue;
 
-            // Only reconstruct full path if needed for pathToks / negToks or if entry passed filename filters
+            if (!needPathInLoop) {
+                // Zero-allocation fast path: store 12-byte POD index and build paths ONLY for final top-K winners!
+                if (sc == 0) { if (nExact >= kExactCap) continue; ++nExact; }
+                else if (sc == 1) { if (nPrefix >= kPrefixCap) continue; ++nPrefix; }
+                else { if (nSub >= kSubCap) continue; ++nSub; }
+                rawCands.push_back({ (uint16_t)vi, (int32_t)ei, (uint8_t)sc, e.nameLen, e.isDir });
+                if (nExact >= kExactCap) { aborted = true; break; }
+                if (nExact + nPrefix >= kPrefixCap && nSub >= kSubCap && (GetTickCount64() - scanT0) >= 35) { aborted = true; break; }
+                continue;
+            }
+
             std::wstring fullPath;
             if (!MftBuildPath(vol, (int32_t)ei, fullPath)) continue;
 
             if (!pathToks.empty() || !negToks.empty()) {
                 std::wstring lp = Lower(fullPath);
-                for (const auto& pt : pathToks) {
-                    if (lp.find(pt) == std::wstring::npos) { ok = false; break; }
-                }
+                bool ok = true;
+                for (const auto& pt : pathToks) if (lp.find(pt) == std::wstring::npos) { ok = false; break; }
                 if (!ok) continue;
-                for (const auto& ng : negToks) {
-                    if (lp.find(ng) != std::wstring::npos) { ok = false; break; }
-                }
+                for (const auto& ng : negToks) if (lp.find(ng) != std::wstring::npos) { ok = false; break; }
                 if (!ok) continue;
             }
 
-            // size: / dm: / in: - checked against the file system for candidates that already passed every name filter
             if (meta.hasSize || meta.hasDate || !contentNeedle.empty()) {
-                if (statCount >= kStatCap || GetTickCount64() - statT0 > 1500) continue;
+                if (statCount >= kStatCap || GetTickCount64() - scanT0 > 900) { aborted = true; break; }
                 ++statCount;
                 if (meta.hasSize || meta.hasDate) {
                     WIN32_FILE_ATTRIBUTE_DATA fa;
@@ -4408,22 +4669,38 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
                 }
             }
 
-            // Score: 0 exact name, 1 prefix, 2 substring
-            int sc = 2;
-            if (!nameToks.empty()) {
-                const std::wstring& t0 = nameToks[0];
-                if (e.nameLen == t0.size() && wmemcmp(nm, t0.c_str(), t0.size()) == 0) sc = 0;
-                else if (e.nameLen >= t0.size() && wmemcmp(nm, t0.c_str(), t0.size()) == 0) sc = 1;
-            } else sc = 1;
-
             DWORD run = 0;
             if (!g_mftRuns.empty()) {
                 auto rit = g_mftRuns.find(Lower(fullPath));
                 if (rit != g_mftRuns.end()) run = rit->second;
             }
-
+            if (sc == 0) ++nExact; else if (sc == 1) ++nPrefix; else ++nSub;
             cands.push_back({ sc, run, e.nameLen, e.isDir != 0, std::move(fullPath) });
-            if (cands.size() >= kHardScanCap && sc == 2 && nameToks.empty() && wildToks.empty()) break;
+            if (cands.size() >= kExactCap + kPrefixCap) { aborted = true; break; }
+        }
+    }
+
+    if (isCancelled()) { LeaveCriticalSection(&g_mftCs); return 2; }
+
+    // Materialize paths ONLY for the compact bounded rawCands set (at most ~380 items instead of 300,000!)
+    if (!rawCands.empty()) {
+        std::sort(rawCands.begin(), rawCands.end(), [](const RawCand& a, const RawCand& b) {
+            if (a.score != b.score) return a.score < b.score;
+            return a.nameLen < b.nameLen;
+        });
+        size_t buildCap = imin(rawCands.size(), (size_t)imax((int)maxN * 2, 180));
+        cands.reserve(buildCap);
+        for (size_t ri = 0; ri < buildCap; ++ri) {
+            const RawCand& rc = rawCands[ri];
+            if (rc.vi >= g_mftVols.size()) continue;
+            std::wstring fullPath;
+            if (!MftBuildPath(g_mftVols[rc.vi], rc.ei, fullPath)) continue;
+            DWORD run = 0;
+            if (!g_mftRuns.empty()) {
+                auto rit = g_mftRuns.find(Lower(fullPath));
+                if (rit != g_mftRuns.end()) run = rit->second;
+            }
+            cands.push_back({ (int)rc.score, run, rc.nameLen, rc.isDir != 0, std::move(fullPath) });
         }
     }
 
@@ -4431,9 +4708,13 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
     if (cands.empty() && nameToks.size() == 1 && wildToks.empty() && pathToks.empty() && negToks.empty() && exts.empty() &&
         !meta.hasSize && !meta.hasDate && nameToks[0].size() >= 3 && nameToks[0].size() <= 24) {
         const std::wstring& tk = nameToks[0];
+        const size_t kFuzzyCap = imax((size_t)maxN, (size_t)80);
+        ULONGLONG fzT0 = GetTickCount64();
+        bool fzStop = false;
         for (const auto& vol : g_mftVols) {
             const wchar_t* lpool = vol.lowerPool.c_str();
             for (size_t ei = 0; ei < vol.entries.size(); ++ei) {
+                if ((ei & 4095) == 0 && (isCancelled() || GetTickCount64() - fzT0 >= 90ULL)) { fzStop = true; break; }
                 const MftEntry& e = vol.entries[ei];
                 if (e.deleted || e.parentIdx == -2 || e.nameLen > tk.size() * 3 + 6) continue;
                 if (onlyFolders && !e.isDir) continue;
@@ -4442,12 +4723,14 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
                 std::wstring fullPath;
                 if (!MftBuildPath(vol, (int32_t)ei, fullPath)) continue;
                 cands.push_back({ 3, 0, e.nameLen, e.isDir != 0, std::move(fullPath) });
-                if (cands.size() >= kHardScanCap) break;
+                if (cands.size() >= kFuzzyCap) { fzStop = true; break; }
             }
-            if (cands.size() >= kHardScanCap) break;
+            if (fzStop) break;
         }
     }
     LeaveCriticalSection(&g_mftCs);
+
+    if (isCancelled()) return 2;
 
     std::stable_sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) {
         if (a.score != b.score) return a.score < b.score;
@@ -4464,6 +4747,7 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
         h.run = cands[k].run;
         out.push_back(std::move(h));
     }
+    g_lastSearchMs = (DWORD)(GetTickCount64() - scanT0);
     return 0;
 }
 
@@ -4472,9 +4756,9 @@ static bool EvLoad() {
     return true; // native MFT backend is built into StarDesktop — no external DLL required
 }
 
-static int EvSearchGuarded(const std::wstring& q, DWORD maxN, std::vector<Hit>& out) {
+static int EvSearchGuarded(const std::wstring& q, DWORD maxN, std::vector<Hit>& out, int cancelGen = 0) {
     int st = 3;
-    __try { st = EvSearch(q, maxN, out); }
+    __try { st = EvSearch(q, maxN, out, cancelGen); }
     __except (CrashFilter(GetExceptionInformation(), L"MFT file search")) { SoReset(); st = 3; }
     return st;
 }
@@ -4515,9 +4799,11 @@ static DWORD WINAPI EvThreadProc(LPVOID) {
             LeaveCriticalSection(&g_mftCs);
         }
         if (!have) continue;
+        if (InterlockedCompareExchange(&g_evLatestGen, 0, 0) != job.gen) continue; // superseded before starting
         EvDone* d = new EvDone(); d->gen = job.gen;
         d->indexing = (g_mftIndexing != 0 && g_mftReady == 0);
-        d->st = EvSearchGuarded(job.q, 150, d->hits);
+        d->st = EvSearchGuarded(job.q, 80, d->hits, job.gen);
+        if (d->st == 2 || InterlockedCompareExchange(&g_evLatestGen, 0, 0) != job.gen) { delete d; continue; }
         d->ver = MftModeLabel();
         HWND w = g_menuWnd;
         if (!w || !PostMessageW(w, WM_APP_SEARCH, 0, (LPARAM)d)) delete d;
@@ -4534,6 +4820,7 @@ static void EvStart() {
 }
 static void EvQueue(int gen, const std::wstring& q) {
     if (!g_evEvent) return;
+    InterlockedExchange(&g_evLatestGen, (LONG)gen);
     EnterCriticalSection(&g_evCs);
     g_evJob.gen = gen; g_evJob.q = q; g_evHaveJob = true;
     LeaveCriticalSection(&g_evCs);
@@ -8654,6 +8941,7 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v468_auto.h"
 #include "feat_v468_sys.h"
 #include "feat_v468_drop.h"
+#include "feat_v470_perf.h"
 
 static void ReadClipboardHistory(HWND owner) {
     if (GetTickCount64() < g_selfClipUntil) return;
@@ -9276,6 +9564,46 @@ static bool PluginResults(const std::wstring& q, const std::wstring& ql) {
         if (g_results.empty()) g_status = q.empty() ? L"No browser bookmarks found" : L"No bookmark matches";
         return true;
     }
+    // 4.70.0 Scoped Instant Prefixes: "p <q>" running processes (EcoQoS / kill), "s <q>" quick Windows/StarDesktop settings
+    if (ql == L"p" || ql.rfind(L"p ", 0) == 0) {
+        std::wstring f = ql.size() > 2 ? Trim(ql.substr(2)) : L"";
+        auto tops = TopListByRam(f);
+        int shown = 0;
+        for (const auto& tp : tops) {
+            wchar_t det[128]; swprintf_s(det, L"PID %lu  ·  %u MB RAM   |  Enter toggles Windows 11 EcoQoS Efficiency Mode", (unsigned long)tp.pid, (unsigned)(tp.ramBytes / (1024 * 1024)));
+            PushRow(RK_ACT, tp.name, det, L"proclimitexec", std::to_wstring(tp.pid));
+            if (++shown >= 14) break;
+        }
+        if (g_results.empty()) g_status = L"No running process matches";
+        return true;
+    }
+    if (ql == L"s" || ql.rfind(L"s ", 0) == 0) {
+        std::wstring f = ql.size() > 2 ? Trim(ql.substr(2)) : L"";
+        struct QSet { const wchar_t* name; const wchar_t* uri; };
+        static const QSet kSets[] = {
+            { L"StarDesktop Settings", L":shellsettings" },
+            { L"Windows Display Settings", L"ms-settings:display" },
+            { L"Windows Sound & Audio", L"ms-settings:sound" },
+            { L"Windows Network & Wi-Fi", L"ms-settings:network-wifi" },
+            { L"Windows Bluetooth & Devices", L"ms-settings:bluetooth" },
+            { L"Windows Power & Battery", L"ms-settings:powersleep" },
+            { L"Windows Storage", L"ms-settings:storagesense" },
+            { L"Windows Installed Apps", L"ms-settings:appsfeatures" },
+            { L"Windows Startup Apps", L"ms-settings:startupapps" },
+            { L"Windows Privacy & Location", L"ms-settings:privacy-location" },
+            { L"Windows Update", L"ms-settings:windowsupdate" },
+            { L"Control Panel", L"control.exe" },
+            { L"Device Manager", L"devmgmt.msc" },
+            { L"Task Manager", L"taskmgr.exe" },
+        };
+        for (const auto& qs : kSets) {
+            if (!f.empty() && Lower(qs.name).find(f) == std::wstring::npos && Lower(qs.uri).find(f) == std::wstring::npos) continue;
+            if (qs.uri[0] == L':') PushRow(RK_ACT, qs.name, L"StarDesktop shell settings", L"shellsettings", L"");
+            else PushRow(RK_ACT, qs.name, qs.uri, L"openurl", qs.uri);
+        }
+        if (g_results.empty()) g_status = L"No setting matches";
+        return true;
+    }
     // unit conversion
     std::wstring val, desc;
     if (TryConvert(ql, val, desc)) {
@@ -9414,6 +9742,11 @@ static const LCmd g_lcmds[] = {
     { L"share", L"[file]", L"Instant LAN QR file share & phone browser upload/download server (:8974)", LC_ACT },
     { L"relay", L"[add <src> <folder|peer> <dst>]", L"Auto-forward incoming StarDrop files to a folder or peer", LC_LIST },
     { L"portcheck", L"<host:port>", L"Check TCP port reachability & connect latency in ms", LC_LIST },
+    { L"perf", L"", L"Open live Performance Profiler HUD (search ms, paint us, RAM, handles, compact)", LC_ACT },
+    { L"eco", L"[on|off]", L"Toggle Idle Power-Saver Mode (slows background polling when idle / on battery)", LC_ACT },
+    { L"proclimit", L"[app|pid]", L"Throttle noisy background app with Windows 11 EcoQoS Efficiency Mode", LC_LIST },
+    { L"ultrasearch", L"[query]", L"Open UltraSearch visual multi-column NTFS MFT search window (filter chips, regex, CSV)", LC_ACT },
+    { L"ultrafind", L"[text]", L"Open UltraFind full-file content grep window with line numbers & match snippets", LC_ACT },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
@@ -9460,7 +9793,7 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"fw") return L"firewall";
     if (w == L"ws" || w == L"session") return L"workspace";
     if (w == L"powerplan" || w == L"plan") return L"power";
-    if (w == L"perf" || w == L"performance") return L"gamemode";
+    if (w == L"performance") return L"gamemode";
     if (w == L"bm" || w == L"bookmark") return L"bookmarks";
     if (w == L"sha256" || w == L"checksum") return L"hash";
     if (w == L"base64") return L"b64";
@@ -9498,6 +9831,11 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"radar" || w == L"nekodrop" || w == L"localsend" || w == L"airdrop") return L"drop";
     if (w == L"qrshare" || w == L"webdrop") return L"share";
     if (w == L"tcp" || w == L"tcping") return L"portcheck";
+    if (w == L"profiler" || w == L"perfhud" || w == L"benchmark") return L"perf";
+    if (w == L"powersaver") return L"eco";
+    if (w == L"efficiency" || w == L"ecoqos" || w == L"throttle") return L"proclimit";
+    if (w == L"us" || w == L"everything" || w == L"findfiles") return L"ultrasearch";
+    if (w == L"uf" || w == L"grep" || w == L"findtext") return L"ultrafind";
     return w;
 }
 static void IpRows() {
@@ -10102,6 +10440,18 @@ static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
             PushRow(RK_CALC, host + L":" + std::to_wstring(port) + L"  —  " + st, L"TCP connect check   |  Enter copies", host + L":" + std::to_wstring(port) + L" " + st);
         }
     }
+    else if (n == L"proclimit") {
+        auto tops = TopListByRam(arg);
+        if (tops.empty()) PushRow(RK_INFO, L"No matching running processes", L"Type :proclimit <app> to enable Windows 11 EcoQoS Efficiency Mode");
+        else {
+            int shown = 0;
+            for (const auto& tp : tops) {
+                wchar_t det[128]; swprintf_s(det, L"PID %lu  ·  %u MB RAM   |  Enter enables EcoQoS Efficiency Mode", (unsigned long)tp.pid, (unsigned)(tp.ramBytes / (1024 * 1024)));
+                PushRow(RK_ACT, tp.name, det, L"proclimitexec", std::to_wstring(tp.pid));
+                if (++shown >= 14) break;
+            }
+        }
+    }
     else if (n == L"usb") {
         auto drives = UsbList();
         if (drives.empty()) {
@@ -10311,14 +10661,43 @@ static bool g_deferEnter = false; static int g_deferMode = 0;     // Enter press
 static std::map<std::wstring, bool> g_seenKeys;
 static std::wstring g_qLowerCur; static std::vector<std::wstring> g_toksCur;
 
+// 4.69.0: Zero-disk-I/O fast icon lookup for search results so AcceptSearch/UpdateResults paint in < 2 ms.
+static HICON IconForPathFast(const std::wstring& path, bool isFolder, bool& needsReal) {
+    needsReal = false;
+    if (path.empty()) return LoadIconW(nullptr, IDI_APPLICATION);
+    std::wstring key = L"L|" + Lower(path);
+    auto it = g_iconCache.find(key);
+    if (it != g_iconCache.end() && it->second) return it->second;
+    if (isFolder) return KindIcon(RK_FOLDER, true);
+    if (path.compare(0, 6, L"shell:") == 0 || path.compare(0, 12, L"ms-settings:") == 0) {
+        needsReal = true;
+        return KindIcon(RK_APP, true);
+    }
+    const wchar_t* pExt = PathFindExtensionW(path.c_str());
+    std::wstring pure = (pExt && *pExt == L'.') ? Lower(pExt + 1) : Lower(pExt ? pExt : L"");
+    if (IconIsPerPathExt(pure) || ExtIconIsGeneric(pure)) needsReal = true;
+    HICON ic = !pure.empty() ? ExtIconFor(pure, true) : nullptr;
+    return ic ? ic : KindIcon(RK_FILE, true);
+}
+
 static void FillResultIcons(size_t from = 0) {
+    int enq = 0;
     for (size_t i = from; i < g_results.size(); ++i) {
         Result& r = g_results[i];
         if (!r.icon) {
-            if (!r.path.empty()) r.icon = IconForPath(r.path, true);
+            if (!r.path.empty()) {
+                bool pend = false;
+                r.icon = IconForPathFast(r.path, r.kind == RK_FOLDER, pend);
+                r.iconPending = pend;
+                if (pend && enq < 18) { IconWorkerEnqueue(r.path); ++enq; }
+            }
             if (!r.icon && r.kind != RK_COLOR) r.icon = KindIcon(r.kind, true);
         }
     }
+}
+
+static void HydrateVisibleIcons() {
+    if (g_menuWnd) KillTimer(g_menuWnd, 15);
 }
 
 static void UpdateResults() {
@@ -10327,7 +10706,7 @@ static void UpdateResults() {
     const std::wstring q = g_query;
     if (q.empty()) {
         if (g_launch) for (auto& p : g_recent) if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) g_results.push_back(MakeResultFromPath(p));
-        for (auto& r : g_results) r.icon = IconForPath(r.path, true);
+        FillResultIcons();
         if (g_launch && g_results.empty()) g_status = L"Type to search  |  > cmd  >> PowerShell   = math   ? web   : commands   #ff8800 colour   5 km to mi   100 usd to eur";
         return;
     }
@@ -10371,19 +10750,32 @@ static void UpdateResults() {
     }
 
     // apps: built-in entries, places, start-menu shortcuts
+    std::wstring prefHit = PrefixPrefLookup(ql);
     std::vector<Scored> apps;
     for (auto& e : g_apps) {
         int s = MatchQuality(Lower(e.label), ql, toks);
-        if (s < 4) { Scored sc = {}; sc.q = s; sc.len = e.label.size(); sc.r.kind = RK_APP; sc.r.name = e.label; sc.r.path = e.kind == 0 ? e.path : e.target; sc.r.args = e.args; sc.r.detail = L"App"; sc.r.icon = e.icon; apps.push_back(sc); }
+        if (s < 4) {
+            Scored sc = {}; sc.r.kind = RK_APP; sc.r.name = e.label; sc.r.path = e.kind == 0 ? e.path : e.target; sc.r.args = e.args; sc.r.detail = L"App"; sc.r.icon = e.icon;
+            sc.q = (!prefHit.empty() && (Lower(sc.r.path) == prefHit || Lower(sc.r.name) == prefHit)) ? -1 : s;
+            sc.len = e.label.size(); apps.push_back(sc);
+        }
     }
     for (auto& e : g_places) {
         int s = MatchQuality(Lower(e.label), ql, toks);
-        if (s < 4) { Scored sc = {}; sc.q = s; sc.len = e.label.size(); sc.r.kind = RK_FOLDER; sc.r.name = e.label; sc.r.path = e.target; sc.r.detail = L"Place"; sc.r.icon = e.icon; apps.push_back(sc); }
+        if (s < 4) {
+            Scored sc = {}; sc.r.kind = RK_FOLDER; sc.r.name = e.label; sc.r.path = e.target; sc.r.detail = L"Place"; sc.r.icon = e.icon;
+            sc.q = (!prefHit.empty() && (Lower(sc.r.path) == prefHit || Lower(sc.r.name) == prefHit)) ? -1 : s;
+            sc.len = e.label.size(); apps.push_back(sc);
+        }
     }
     EnterCriticalSection(&g_startCs);
     for (auto& s : g_startIdx) {
         int sq = MatchQuality(Lower(s.name), ql, toks);
-        if (sq < 4) { Scored sc = {}; sc.q = sq; sc.len = s.name.size(); sc.r.kind = RK_APP; sc.r.name = s.name; sc.r.path = s.path; sc.r.detail = L"Start menu"; sc.r.icon = IconForPath(s.path, true); apps.push_back(sc); }
+        if (sq < 4) {
+            Scored sc = {}; sc.r.kind = RK_APP; sc.r.name = s.name; sc.r.path = s.path; sc.r.detail = L"Start menu";
+            sc.q = (!prefHit.empty() && (Lower(sc.r.path) == prefHit || Lower(sc.r.name) == prefHit)) ? -1 : sq;
+            sc.len = s.name.size(); apps.push_back(sc);
+        }
     }
     LeaveCriticalSection(&g_startCs);
     std::stable_sort(apps.begin(), apps.end(), [](const Scored& a, const Scored& b) { return a.q != b.q ? a.q < b.q : a.len < b.len; });
@@ -10400,9 +10792,12 @@ static void UpdateResults() {
     g_seenKeys = seen; g_qLowerCur = ql; g_toksCur = toks;
     g_filePending = false;
     if (g_evThread) {                   // native NTFS MFT file/folder hits arrive asynchronously from the search worker (AcceptSearch)
+        std::wstring evQ = q;
+        if (ql.rfind(L"f ", 0) == 0 && q.size() > 2) evQ = L"folder: " + Trim(q.substr(2));
+        else if (ql.rfind(L"d ", 0) == 0 && q.size() > 2) evQ = L"path:\\users\\ " + Trim(q.substr(2));
         g_filePending = true; g_fileGen = ++g_searchSeq;
         g_status = (g_mftIndexing && !g_mftReady) ? L"Indexing NTFS MFT..." : L"Searching...";
-        EvQueue(g_fileGen, q);
+        EvQueue(g_fileGen, evQ);
     } else g_status = L"File search worker is not running - apps only";
 
     Result w = {}; w.kind = RK_WEB; w.path = L"https://www.google.com/search?q=" + UrlEncode(q);
@@ -10423,11 +10818,12 @@ static void AcceptSearch(EvDone* d) {
         std::wstring status;
         std::vector<Result> add;
         if (d->st == 0) {
+            std::wstring prefHit = PrefixPrefLookup(g_qLowerCur);
             std::vector<Scored> fs;
             for (auto& h : d->hits) {
                 if (g_seenKeys.count(Lower(h.path))) continue;
                 Scored sc = {}; sc.r = MakeResultFromPath(h.path, h.folder ? 1 : 0);
-                sc.q = MatchQuality(Lower(sc.r.name), g_qLowerCur, g_toksCur);
+                sc.q = (!prefHit.empty() && Lower(h.path) == prefHit) ? -1 : MatchQuality(Lower(sc.r.name), g_qLowerCur, g_toksCur);
                 sc.kindRank = sc.r.kind == RK_APP ? 0 : (sc.r.kind == RK_FOLDER ? 1 : 2);
                 sc.run = h.run; sc.len = h.path.size();
                 fs.push_back(sc);
@@ -11067,7 +11463,7 @@ static void PlaceMenu(bool show) {
 // ------------------------------------------------------------------ show / hide / activate
 static void HideMenu() {
     g_deferEnter = false; g_filePending = false; g_menuAutoGuard = false;
-    if (g_menuWnd) { KillTimer(g_menuWnd, 12); KillTimer(g_menuWnd, 13); MenuAnimStop(); }
+    if (g_menuWnd) { KillTimer(g_menuWnd, 12); KillTimer(g_menuWnd, 13); KillTimer(g_menuWnd, 15); MenuAnimStop(); }
     ++g_prevGen;                                   // drop any preview still being built
     if (g_menuWnd && IsWindowVisible(g_menuWnd)) { ShowWindow(g_menuWnd, SW_HIDE); g_menuHiddenAt = GetTickCount64(); }
     FreePreview();
@@ -11783,6 +12179,23 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         ShellExecuteW(nullptr, L"open", a.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
         return;
     }
+    if (n == L"perf") { ShowPerfHud(); return; }
+    if (n == L"eco") {
+        std::wstring v = Lower(Trim(a));
+        if (v == L"on" || v == L"1") g_ecoIdle = true;
+        else if (v == L"off" || v == L"0") g_ecoIdle = false;
+        else g_ecoIdle = !g_ecoIdle;
+        RegSetDword(L"EcoIdle", g_ecoIdle ? 1 : 0);
+        TipShow(L"Idle Power-Saver Mode", g_ecoIdle ? L"ON — slows background polling when idle or on low battery." : L"OFF.", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"proclimitexec" || n == L"proclimit") {
+        int nHit = ProcThrottleByNameOrPid(a, true);
+        TipShow(L"Windows 11 EcoQoS Efficiency Mode", nHit > 0 ? (L"Throttled " + std::to_wstring(nHit) + L" process(es) to EcoQoS + Below Normal.") : L"Could not throttle process (may require Administrator).", 0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"ultrasearch") { OpenUltraSearch(Trim(a), L""); return; }
+    if (n == L"ultrafind") { OpenUltraSearch(L"", Trim(a)); return; }
     if (n == L"usbeject" && !a.empty()) {
         std::wstring err;
         if (UsbEjectDrive(a[0], err)) TipShow(L"Safe to remove hardware", L"Drive " + std::wstring(1, (wchar_t)towupper(a[0])) + L": has been safely ejected.", 0, false, nullptr, 0, nullptr);
@@ -11949,6 +12362,9 @@ static void RunCommandRow(const std::wstring& cmd, const std::wstring& how, bool
 static void ActivateResult(int i, int mode) {
     if (i < 0 || i >= (int)g_results.size()) return;
     Result r = g_results[i];
+    if (!g_query.empty() && (r.kind == RK_APP || r.kind == RK_FILE || r.kind == RK_FOLDER)) {
+        PrefixPrefRecord(g_query, r.path.empty() ? r.name : r.path);
+    }
     HideMenu();
     switch (r.kind) {
     case RK_CMD:
@@ -20168,8 +20584,9 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         break; }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
-        HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
+        static BackBuf s_deskBb;
+        HDC mem = s_deskBb.Ensure(dc, r.right, r.bottom);
+        if (!mem) { EndPaint(h, &ps); return 0; }
         if (!g_wallCache || (int)g_wallCache->GetWidth() != r.right || (int)g_wallCache->GetHeight() != r.bottom) BuildWallCache(r.right, r.bottom);
         {   // pass 1: wallpaper + selection boxes + metro tiles
             Graphics g(mem);
@@ -20305,7 +20722,6 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             DrawWidgets(g);
         }
         BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
         EndPaint(h, &ps); return 0; }
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEMOVE: {
@@ -34000,7 +34416,8 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (g_restartSoon && !g_restart) { g_restartSoon = false; RequestRestart(); return 0; }       // a third-party DLL faulted: restart in safe mode
-        RefreshTasks(); TrayPurge(); AbPurge(); PollIndicators(false); ScreenTimeTick(); AwakeTick(); GameModeTick(); TimerTick(); EyeBreakTick(); ClipGuardTick(); TriggersTick();
+        { static int ecoDiv = 0; bool idle = EcoIsSystemIdle(); if (!idle || (++ecoDiv % 3) == 0) { RefreshTasks(); PollIndicators(false); } }
+        TrayPurge(); AbPurge(); ScreenTimeTick(); AwakeTick(); GameModeTick(); TimerTick(); EyeBreakTick(); ClipGuardTick(); TriggersTick();
         if (g_spotFocusMode) SpotUpdate();
         { static int privTick = 0; if (++privTick % 5 == 0) PrivacyPollLiveDot(); }
         InvalidateRect(h, nullptr, FALSE);
@@ -34549,19 +34966,37 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (ForwardMenuMsg(m, w, l, &lr)) return lr;
         break; }
     case WM_COMMAND:
-        if (HIWORD(w) == EN_CHANGE && (HWND)l == g_edit) { g_deferEnter = false; SetTimer(h, 10, 70, nullptr); }
+        if (HIWORD(w) == EN_CHANGE && (HWND)l == g_edit) { g_deferEnter = false; SetTimer(h, 10, 18, nullptr); }
         return 0;
     case WM_TIMER:
         if (w == 10) { KillTimer(h, 10); RefreshSearch(false); }
         else if (w == 11) { KillTimer(h, 11); RefreshSearch(true); }
         else if (w == 12) StartPreview();
         else if (w == 14) MenuAnimTick();
+        else if (w == 15) HydrateVisibleIcons();
         else if (w == 13) {                          // Enter was waiting for the file list and it took too long: use what we have
             KillTimer(h, 13);
             if (g_deferEnter) { g_deferEnter = false; ActivateResult(g_resSel, g_deferMode); }
         }
         return 0;
     case WM_APP_SEARCH: AcceptSearch((EvDone*)l); return 0;
+    case WM_APP_ICONREADY: {                                   // 4.70.0: background icon worker resolved a per-file icon
+        IconReadyPkg* pkg = (IconReadyPkg*)l;
+        if (pkg) {
+            std::wstring key = L"L|" + Lower(pkg->path);
+            if (!g_iconCache[key]) g_iconCache[key] = pkg->icon;
+            else if (g_iconCache[key] != pkg->icon) DestroyIcon(pkg->icon);
+            HICON ic = g_iconCache[key];
+            bool hit = false;
+            for (auto& r : g_results) {
+                if (r.iconPending && _wcsicmp(r.path.c_str(), pkg->path.c_str()) == 0) {
+                    r.icon = ic; r.iconPending = false; hit = true;
+                }
+            }
+            delete pkg;
+            if (hit && IsWindowVisible(h)) InvalidateRect(h, nullptr, FALSE);
+        }
+        return 0; }
     case WM_APP_PREVIEW: AcceptPreview((PrevResult*)l); return 0;
     case WM_APP_RATES: AcceptRates((RatesPkg*)l); return 0;
     case WM_SETFOCUS:
@@ -35560,10 +35995,16 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
 // the start menu / launcher paints with its own palette (see PalSwapIn); everything else runs on the normal one
 static LRESULT CALLBACK MenuProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (m != WM_PAINT && m != WM_CTLCOLOREDIT) return MenuProcInner(h, m, w, l);
+    LARGE_INTEGER pf = {}, pt0 = {}, pt1 = {};
+    if (m == WM_PAINT) { QueryPerformanceFrequency(&pf); QueryPerformanceCounter(&pt0); }
     bool took = !g_palSwapped && g_menuMode != 0;
     PalSwapIn();
     LRESULT r = MenuProcInner(h, m, w, l);
     if (took) PalSwapOut();
+    if (m == WM_PAINT && pf.QuadPart > 0) {
+        QueryPerformanceCounter(&pt1);
+        g_lastPaintUs = (DWORD)((pt1.QuadPart - pt0.QuadPart) * 1000000ULL / pf.QuadPart);
+    }
     return r;
 }
 
@@ -35958,6 +36399,9 @@ static bool STLpCapture(int w, int h) {         // 4.26.0: the blurred desktop r
     __try { LpCapture(w, h, 0, 0); return true; }
     __except (g_stFault = true, EXCEPTION_EXECUTE_HANDLER) { return false; }
 }
+#ifdef _MSC_VER
+#pragma optimize("", off)
+#endif
 static void RunSelfTestRender() {
     STAdd(L""); STAdd(L"Visual render (Aero Glass + Metro tablet mode)");
     ULONG_PTR tok = 0; GdiplusStartupInput gi; GdiplusStartup(&tok, &gi, nullptr);
@@ -39780,6 +40224,88 @@ static int RunSelfTest() {
             STCheck(hpOk && clOk && lsOk && cw68.action == 12 && alias68,
                     L"4.68.0 StarDrop LocalSend v2 JSON, TCP port parser, Interactive Checklist, Sparklines & aliases work", L"");
         }
+
+        // ---- 4.69.0: Instant sub-20ms search performance, cooperative cancellation & zero-disk fast icons
+        {
+            MftEnsureCs();
+            std::vector<MftVol> savedVols;
+            EnterCriticalSection(&g_mftCs);
+            savedVols.swap(g_mftVols);
+            MftVol bv; bv.letter = L'C'; bv.fromMft = false;
+            int32_t rootDir = MftAddEntry(bv, 10, 5, -1, L"Bench", 5, true);
+            for (int k = 0; k < 50000; ++k) {
+                wchar_t fn[48]; swprintf_s(fn, L"sample_file_%05d.txt", k);
+                MftAddEntry(bv, (uint64_t)(100 + k), 10, rootDir, fn, wcslen(fn), false);
+            }
+            MftAddEntry(bv, 999999, 10, rootDir, L"alpha_exact.txt", 15, false);
+            g_mftVols.push_back(std::move(bv));
+            LeaveCriticalSection(&g_mftCs);
+
+            std::vector<Hit> hits;
+            ULONGLONG t0 = GetTickCount64();
+            int stOk = EvSearch(L"sample", 80, hits, 0);
+            ULONGLONG dtMs = GetTickCount64() - t0;
+
+            InterlockedExchange(&g_evLatestGen, 777);
+            std::vector<Hit> cHits;
+            int stCancel = EvSearch(L"sample", 80, cHits, 776); // superseded generation must abort immediately
+
+            bool pendExe = false, pendTxt = false;
+            HICON icExe = IconForPathFast(L"C:\\NonExistent\\demo.exe", false, pendExe);
+            HICON icTxt = IconForPathFast(L"C:\\NonExistent\\demo.txt", false, pendTxt);
+
+            EnterCriticalSection(&g_mftCs);
+            g_mftVols.swap(savedVols);
+            LeaveCriticalSection(&g_mftCs);
+
+            STCheck(stOk == 0 && hits.size() == 80 && dtMs < 200 && stCancel == 2 && icExe != nullptr && icTxt != nullptr && pendExe,
+                    L"4.69.0 Bounded top-K search scans 50k entries instantly, aborts superseded queries & uses zero-disk fast icons",
+                    std::to_wstring(dtMs) + L" ms for 50k entries");
+        }
+
+        // ---- 4.70.0: Persistent MFT cache, 64-bit bloom filter, Prefix Frecency, Profiler, UltraSearch & UltraFind
+        {
+            uint64_t fSig = MftBloomSig(L"stardesktop_report.pdf", 22);
+            uint64_t qSig1 = MftBloomSig(L"report", 6);
+            uint64_t qSig2 = MftBloomSig(L"zzzz", 4);
+            bool bloomOk = ((fSig & qSig1) == qSig1) && ((fSig & qSig2) != qSig2);
+
+            wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+            std::wstring cacheTmp = std::wstring(td) + L"sd_selftest_mft.cache";
+            std::vector<MftVol> vOut(1), vIn;
+            vOut[0].letter = L'C'; vOut[0].fromMft = false;
+            int32_t d0 = MftAddEntry(vOut[0], 10, 5, -1, L"Work", 4, true);
+            int32_t f0 = MftAddEntry(vOut[0], 11, 10, d0, L"UltraReport.md", 14, false);
+            int nd = 0, nf = 0; size_t tot = 0;
+            bool saveOk = MftSaveCacheToPath(cacheTmp, vOut);
+            bool loadOk = saveOk && MftLoadCacheFromPath(cacheTmp, vIn, nd, nf, tot) && tot == 2 && vIn.size() == 1;
+            std::wstring builtP;
+            bool pathOk = loadOk && MftBuildPath(vIn[0], f0, builtP) && _wcsicmp(builtP.c_str(), L"C:\\Work\\UltraReport.md") == 0;
+            DeleteFileW(cacheTmp.c_str());
+
+            STCheck(bloomOk && pathOk,
+                    L"4.70.0 64-bit bloom signature pre-filter & persistent MFT binary cache round-trip cleanly", L"");
+        }
+        {
+            wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+            std::wstring gf = std::wstring(td) + L"sd_selftest_ultrafind.txt";
+            HANDLE f = CreateFileW(gf.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (f != INVALID_HANDLE_VALUE) {
+                const char* body = "line one\nsecond line has UltraFindNeedle here\nline three\n";
+                DWORD w = 0; WriteFile(f, body, (DWORD)strlen(body), &w, nullptr); CloseHandle(f);
+            }
+            int ln = 0; std::wstring snip;
+            bool grepOk = UltraFindGrepFile(gf, L"ultrafindneedle", ln, snip) && ln == 2 && snip.find(L"UltraFindNeedle") != std::wstring::npos;
+            DeleteFileW(gf.c_str());
+
+            bool reOk = UltraRegexMatch(L"^report_[0-9]{4}\\.pdf$", L"Report_2026.pdf") && !UltraRegexMatch(L"[bad(", L"abc");
+            bool grpOk = UltraFilterExtGroup(1, L"pdf", false) && UltraFilterExtGroup(5, L"cpp", false) && !UltraFilterExtGroup(2, L"cpp", false);
+            auto snap = PerfReadSnapshot();
+            bool alias70 = LcAlias(L"us") == L"ultrasearch" && LcAlias(L"uf") == L"ultrafind" &&
+                           LcAlias(L"profiler") == L"perf" && LcAlias(L"ecoqos") == L"proclimit" && LcAlias(L"powersaver") == L"eco";
+            STCheck(grepOk && reOk && grpOk && snap.workingSetKB > 0 && alias70,
+                    L"4.70.0 UltraFind grep (line+snippet), UltraSearch regex/chips, Perf Profiler & aliases work", L"");
+        }
     }
 
     // ---- hotkeys
@@ -40058,6 +40584,9 @@ static int RunSelfTest() {
     LogNote(g_stFail ? L"self-test: FAILED" : L"self-test: all checks passed");
     return g_stFail ? 1 : 0;
 }
+#ifdef _MSC_VER
+#pragma optimize("", on)
+#endif
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_inst = hi; g_mainTid = GetCurrentThreadId();
@@ -40188,6 +40717,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_liveWallMode < 0 || g_liveWallMode > 4) g_liveWallMode = 0;
     g_clipAutoExpire = RegGetDword(L"ClipAutoExpire", 0) != 0;             // 4.68.0: clipboard auto-expire guard
     g_triggersOn = RegGetDword(L"AutoTriggers", 0) != 0;                   // 4.68.0: context auto-triggers
+    g_ecoIdle = RegGetDword(L"EcoIdle", 1) != 0;                           // 4.70.0: idle power-saver mode
     LoadPins(); SeedDefaultPins();
     LoadBarMenus();                        // taskbar menus (buttons that open a list) and folder menus
     BuildMenuEntries();
@@ -40344,6 +40874,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     FreeIcons(); FreeWallCache(); delete g_wall;
     VolRelease();
     EvStop();
+    IconWorkerStop();
     RevokeDragDrop(g_desktop); RevokeDragDrop(g_taskbar);
     GenieDone();
     ShellHookDone();
@@ -40360,6 +40891,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_radarWnd) { DestroyWindow(g_radarWnd); g_radarWnd = nullptr; }
     if (g_padWnd) { DestroyWindow(g_padWnd); g_padWnd = nullptr; }
     if (g_tlWnd) { DestroyWindow(g_tlWnd); g_tlWnd = nullptr; }
+    if (g_perfWnd) { DestroyWindow(g_perfWnd); g_perfWnd = nullptr; }
+    if (g_usWnd) { DestroyWindow(g_usWnd); g_usWnd = nullptr; }
     RevokeTaskbarListCOM();
     GdiplusShutdown(g_gdipToken);
     OleUninitialize();

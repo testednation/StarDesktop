@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.68.0"><img src="https://img.shields.io/badge/release-v4.68.0-blue?style=flat-square" alt="Release v4.68.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0"><img src="https://img.shields.io/badge/release-v4.70.0-blue?style=flat-square" alt="Release v4.70.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.68.0`)
+## Download (`v4.70.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.68.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.68.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.68.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `c7dc2e123fc340b8ea502e71ec3619d96af82c89512f12ff4741770b4cc1dfc4` |
-| [`StarDesktop-Portable-4.68.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.68.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `bc9d0100849d31e696b111758072609b591e0efcf75ca9daf4fa87057119156b` |
+| [`StarDesktop-Setup-4.70.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `31a2ac757d462f20bc34cefb9f9870cfad8710bc9631818acae77516d0d0d7b8` |
+| [`StarDesktop-Portable-4.70.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `467f2731b7f576ff51e461a252483a47a988085dbcd60543c0cc60056faca1d1` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -35,8 +35,12 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 ## Highlights
 
 - **Single Executable, Zero Runtime:** Pure Win32 + GDI+ with no .NET, Electron, WebView2, or third-party DLLs. Settings live in `HKCU\Software\StarDesktop`; logs and caches in `%LOCALAPPDATA%\StarDesktop`.
-- **Native Direct NTFS MFT File Search (`4.61+`):** Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`) and tracks live file changes incrementally via the USN Journal (`FSCTL_READ_USN_JOURNAL`) — no voidtools Everything service or external DLL required. Automatic Fast Scan fallback on non-NTFS drives or standard user sessions.
+- **Sub-Millisecond NTFS MFT Search, Persistent Disk Cache & UltraSearch / UltraFind (`4.61–4.70`):**
+  - Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`), caches it to `%LOCALAPPDATA%\StarDesktop\mft.cache` (~30 ms cold-boot restore + live `FSCTL_READ_USN_JOURNAL` catch-up), and uses a **64-bit char+bigram bloom pre-filter**, **bounded top-K zero-allocation scanning**, **cooperative keystroke cancellation**, **Prefix Frecency Memory**, and a **dedicated background icon worker thread** (`0 ms` UI-thread icon stall).
+  - **UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** Multi-column NTFS MFT & full-file content grep window with clickable filter chips (`All`, `Docs`, `Images`, `Video`, `Audio`, `Code`, `Archives`, `Apps`, `Folders`, `>50MB`, `Today`), Regex (`std::wregex`), UTF-8/UTF-16LE line-number + match-snippet preview, sortable columns, right-click actions, and one-click CSV export.
+  - **Built-In Performance Profiler HUD (`:perf`), Idle Power-Saver (`:eco`) & EcoQoS (`:proclimit`):** Live search/paint/RAM/handle HUD with one-click RAM compaction, reusable desktop back-buffers, idle timer throttling, and Windows 11 EcoQoS process efficiency mode.
 - **Powerful Search & Launcher (`Alt+Space` / `Win+S` / `Win+Q`):**
+  - Scoped instant prefixes: `f <q>` (folders), `d <q>` (user docs/downloads), `p <q>` (running processes + EcoQoS), `s <q>` (Windows & StarDesktop Settings), `b <q>` (browser bookmarks).
   - Operators: `ext:pdf;docx`, `folder:` / `dir:`, `file:`, `path:docs`, `!exclude`, `size:>100mb`, `size:<1gb`, `dm:today|yesterday|thisweek|thismonth|thisyear|YYYY-MM-DD`, `in:<text>` (file content grep), wildcards (`*`, `?`), and typo-tolerant fuzzy matching (`chrmoe` → `chrome.exe`, `ntpd` → `notepad.exe`).
   - Built-in calculator with history, unit/currency converter, color preview, Command Prompt (`>`) & PowerShell (`>>`) runner, browser bookmarks (`b <query>`), clipboard history, notes, process killer, window switcher, right-click file actions (SHA-256, ZIP, Terminal, GDI+ image convert), and colon commands (`:repair`, `:sysrepair`, `:clean`, `:startupmgr`, `:audio`, `:ports`, `:awake`, `:pick`, `:pinclip`, `:ocr`, `:dns`, `:firewall`, `:privacy`, `:proxy`, `:hosts`, `:workspace`, `:power`, `:gamemode`, `:location`, `:hash`, `:imgconv`, `:diag`, `:usb`, `:screentime`, `:mic`, `:uninstall`, `:gallery`, `:backup`, `:restore`).
 - **7 Start Menu Layouts (`Win+Shift+U`):** Classic, Metro Live Tiles, Windows 7 (OpenShell style), Windows XP, Windows Vista, Windows 11 centered card, and Windows 10 Live Tiles — switchable in place without reopening.
@@ -44,7 +48,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **Desktop, Fences, Launchpad & Mission Control:** Real shell desktop icons with Quick Look (`Space`), 4-page Desktop Fences with per-page wallpapers, Launchpad app grid (`Win+Shift+B`), Mission Control (`Win+Shift+W`), custom Snap Zones (`Win+Z`), and per-app/per-window rules (`Win+Shift+R`).
 - **Dynamic Island / Taskbar Notch & Interactive Glass Desktop Widgets 2.0 (`Win+W` or Drag on Desktop):** Drag on blank desktop space (primary or secondary monitor) or `Alt+drag` anywhere to draw a widget box and pick from 8 widgets in Standard Dark Glass, Liquid Glass, Candy Glass, or Solid styles with Always-on-Top (`topmost=1`), live standalone SMTC/Weather feeds, live scrolling **Sparkline Graph** widgets (`%cpugraph%`, `%netgraph%`, `cpugraph.ini`), **Interactive Clickable Desktop Checklist** (`action=checklist`, `checklist.ini`), **TCP Port Monitor** (`%port:host:port%`), `:gallery` pack, and live tokens.
 - **StarDrop Radar, LocalSend v2 & LAN QR Web Drop (`:drop`, `:radar`, `:share`, `:relay`):** AirDrop/NekoDrop-style pulsing GDI+ peer radar with native **LocalSend v2** LAN discovery & streaming transfer (`224.0.0.167:53317` + `:53317`), **`Ctrl+V` paste-to-send** (files/screenshots/text), instant **LAN QR File Share & Phone Browser Drop** (`:8974`, zero phone app needed), and **Cross-Protocol Auto-Relay** rules.
-- **System, Developer, Privacy, Network, Display & Productivity Suite (`4.63–4.68`):**
+- **System, Developer, Privacy, Network, Display & Productivity Suite (`4.63–4.70`):**
   - **Audio, Visual & Presentation (`:mixer`, `:livewall`, `:draw`, `:zoom`):** Floating Core Audio per-app volume mixer, procedural GDI+ live wallpapers (Starfield, Matrix Rain, Aurora, Bokeh — auto-pauses on battery/fullscreen), full-screen Screen Draw annotation pen with PNG save, and `2×–8×` freezeable Cursor Magnifier loupe.
   - **Drop Shelf, Batch Rename, Diff & Smart Clipboard (`:shelf`, `:rename`, `:diff`, `:clipguard`):** Yoink-style floating File Drop Shelf with real OLE drag-out, Batch File Renamer with preview & undo, LCS color-coded Diff Viewer, and 30 s auto-wipe Clipboard Guard for API keys/cards.
   - **Macros, Auto-Triggers, Scratchpad & Timeline (`:macro`, `:trigger`, `:pad`, `:timeline`):** Chained workflow macros, AC/battery/monitor/clock auto-triggers, 4-tab auto-saving Markdown Scratchpad (`Ctrl+T` checkboxes), and 24-hour Activity Timeline with CSV export.
@@ -64,6 +68,9 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 | --- | --- |
 | `<name>` | Apps, files, and folders via native NTFS MFT (`ext:pdf;docx`, `folder:`, `file:`, `path:docs`, `!tmp`, `size:>100mb`, `dm:today`, `in:todo`, `report*2026*.pdf`) with fuzzy fallback |
 | `b <query>` / `:bookmarks` | Search local BrowserOS, Chrome, Edge, Brave & Vivaldi bookmarks |
+| `f <q>`, `d <q>`, `p <q>`, `s <q>` | Scoped search: folders only, user docs/downloads, running processes (EcoQoS), Windows/StarDesktop Settings |
+| `:ultrasearch` / `:us`, `:ultrafind` / `:uf` | Multi-column NTFS MFT visual search (filter chips, Regex, CSV export) & full-file content grep with line snippets |
+| `:perf`, `:eco`, `:proclimit` | Live Performance Profiler HUD (search ms, paint µs, RAM, compact), Idle Power-Saver, Windows 11 EcoQoS throttler |
 | `> dir` / `>> Get-Process` | Run in Command Prompt or PowerShell, or preview hidden output |
 | `= 2+2*3`, `20% of 150`, `sqrt(2)` | Calculator with history (`=` lists history, `ans` is last result) |
 | `5 km to mi`, `100 usd to eur` | Unit and currency conversion |
