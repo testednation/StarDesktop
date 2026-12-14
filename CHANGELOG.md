@@ -1,5 +1,17 @@
 # StarDesktop changelog
 
+## 4.72.0
+- **macOS-Style Smooth Virtual Desktops (Spaces) Overhaul (`feat_v472_spaces.h`):**
+  - **60 FPS Horizontal Slide Transition (`CLS_VDSLIDE`):** Switching Spaces (`Win+Ctrl+Left/Right/1..9`, trackpad/horizontal wheel swipe, taskbar Space pill, or `:space`) freezes the outgoing Space frame before swapping underneath (eliminating window/wallpaper flicker), then glides the incoming Space in at 60 FPS (`240 ms` cubic ease-out) separated by a dark 24 px macOS Space gutter while keeping the taskbar rock-solid.
+  - **Floating Glass Space Indicator Pill HUD (`CLS_VDHUD`):** Translucent layered dark-glass HUD centered at the top of the screen showing Space name, open app count, and elongated accent pill dots (`1..N`) with smooth fade-in/fade-out.
+  - **Per-Desktop Wallpapers, Colours, Gradients & Live Wallpapers:** Each Space independently stores its own image + fit mode, solid colour, 2-colour gradient, and procedural Live Wallpaper (`Starfield / Matrix / Aurora / Bokeh`), updates secondary monitors automatically (`SecWallChanged`), and prevents Windows wallpaper polling (`SyncSystemWallpaper`) from stomping custom Space backgrounds. Added *"Apply this wallpaper to all desktops"* and *"Reset to global wallpaper"*.
+  - **Per-Desktop Floating Widgets, Docked Widget Panel, Sticky Notes & Desktop Icons:**
+    - Floating widgets (`CwWidget::desk` via `CwDesk` + `.ini` `desk=<n|all>`) and Sticky Notes (`StickyNote::desk` via `NoteDesks`) now isolate cleanly per Space (newly drawn widgets/notes belong to the active Space by default, with right-click *"Virtual desktop"* menus to move between Spaces or pin to *"All desktops (Sticky)"*).
+    - Added per-desktop docked Widget Panel visibility (`VdWidgetsOn<i>`), per-desktop icon visibility (`VdHideIcons<i>` for clean minimalist Spaces), and per-desktop Space-Aware ExtraDock refresh (`DockRefresh()`).
+  - **Fixed Virtual Desktop Window Tracking & Native Shortcuts:**
+    - `VdSetVisible()` now hides/restores owned popups and dialogs alongside their parent window (`g_vdOwnedHid`) so dialogs never leak across Spaces, and `VdIsCloaked()` prevents DWM-cloaked UWP hosts from hijacking per-desktop focus restoration.
+    - Fixed `LLKeyProc` so `Win+Ctrl+1..9` actually reaches StarDesktop, added **`Win+Ctrl+D`** (Add New Space & slide right into it) and **`Win+Ctrl+F4`** (Close Space & safely remap windows/widgets/notes), added 260 ms trackpad/hwheel debounce (`VdWheelSwitch`), upgraded the taskbar Space pill right-click menu (`VdCellMenu`), and added `:space` (`new`, `close`, `rename`, `icons`, `widgets`, `anim`, `hud`).
+
 ## 4.71.0
 - **Zero-Freeze Search Overhaul (Eliminated UI-Thread Disk I/O & Lock Contention):**
   - **Zero `GetFileAttributesW` on MFT Search Hits & Launcher Open:** `MakeResultFromPath()` now skips synchronous disk/network attribute probes whenever folder state is already provided by the MFT index, and empty-query recent items skip blocking UNC/disk probes.

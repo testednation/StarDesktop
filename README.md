@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0"><img src="https://img.shields.io/badge/release-v4.71.0-blue?style=flat-square" alt="Release v4.71.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.72.0"><img src="https://img.shields.io/badge/release-v4.72.0-blue?style=flat-square" alt="Release v4.72.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.71.0`)
+## Download (`v4.72.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.72.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.71.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `1da7bd43ac2a4fdb03a583d2bde611ebd4bedeca0d8ba4c724e8ce42451f40c2` |
-| [`StarDesktop-Portable-4.71.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `4d01a6576674bd4febac9301e6a4fe56aa7259c4118bd1647fca33425542ef40` |
+| [`StarDesktop-Setup-4.72.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.72.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `505d19d5d61f10f78564ba90e03e734a09f0357e50901cfd419b313c6f88096a` |
+| [`StarDesktop-Portable-4.72.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.72.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `bf07e1846e4635260f95a33096e77f53cb673baa2e35ac273a9802c4cf1af031` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -35,6 +35,9 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 ## Highlights
 
 - **Single Executable, Zero Runtime:** Pure Win32 + GDI+ with no .NET, Electron, WebView2, or third-party DLLs. Settings live in `HKCU\Software\StarDesktop`; logs and caches in `%LOCALAPPDATA%\StarDesktop`.
+- **macOS-Style Smooth Virtual Desktops / Spaces (`4.72`):**
+  - **60 FPS Horizontal Slide Transition & Floating Glass Space HUD (`Win+Ctrl+Left/Right/1..9`, `Win+Ctrl+D`, `Win+Ctrl+F4`, `:space`):** Freezes the outgoing Space before swapping underneath for zero flicker, glides smoothly with a 24 px dark gutter and cubic ease-out deceleration, displays a translucent floating glass Space Indicator Pill HUD, and supports 260 ms debounced horizontal wheel/trackpad gestures.
+  - **Full Per-Space Isolation:** Every Space keeps its own independent wallpaper (image + fit mode, solid colour, 2-colour gradient, or procedural Live Wallpaper), accent colour, floating glass widgets (`desk=<n|all>`), docked Widget Panel toggle, Sticky Notes, desktop icon visibility (clean minimalist Spaces), desktop page, owned popup/dialog tracking, and Space-Aware ExtraDock refresh.
 - **Zero-Freeze NTFS MFT Search, Persistent Disk Cache & UltraSearch / UltraFind (`4.61–4.71`):**
   - Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`), streams `mft.cache` to disk completely outside `g_mftCs` (~30 ms cold-boot restore + live `FSCTL_READ_USN_JOURNAL` catch-up + O(1) move volume publish), and uses a **64-bit char+bigram bloom pre-filter**, **bounded top-K zero-allocation scanning**, **cooperative keystroke cancellation**, **zero UI-thread disk/shell icon I/O** (`IconWorkerThread`), and **Prefix Frecency Memory**.
   - **Async UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** Non-blocking background multi-column NTFS MFT & full-file content grep window with clickable filter chips (`All`, `Docs`, `Images`, `Video`, `Audio`, `Code`, `Archives`, `Apps`, `Folders`, `>50MB`, `Today`), Regex (`std::wregex`), UTF-8/UTF-16LE line-number + match-snippet preview, sortable columns, right-click actions, and one-click CSV export.
@@ -95,6 +98,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 | `:workspace`, `:power`, `:gamemode`, `:privacy`, `:location` | Window layout workspaces, power plan switcher, auto Game Mode, privacy dashboard, auto-allow location |
 | `:hash`, `:imgconv`, `:usb`, `:screentime`, `:mic`, `:uninstall` | SHA-256 checksum, GDI+ image convert, USB safe-eject, screen time, mic mute, quick uninstaller |
 | `:gallery`, `:widget`, `:widgets`, `:notch`, `:remote` | Install gallery widgets, open widget picker, toggle panel/notch, open Wi-Fi Remote Deck (`:8973`) |
+| `:space [1-9\|new\|close\|rename\|icons\|widgets\|anim\|hud]` | Switch, add, close, rename, or customize macOS-style Virtual Desktops (Spaces) |
 | `:backup`, `:restore`, `:export`, `:import` | Full `HKCU\Software\StarDesktop` backup/restore or portable layout export/import |
 | `:hotkey`, `:lang`, `:tutorial`, `:shellsettings` | Rebind shortcuts, switch language (EN/ZH), open 5-tab interactive walkthrough, open Settings |
 
@@ -116,7 +120,7 @@ In the result list: **Enter** opens, **Ctrl+Enter** runs as administrator, **Shi
 | `Win+Shift+B` / `Win+Shift+W` | Launchpad / Mission Control |
 | `Win+Shift+U` | Cycle all 7 Start menu layouts |
 | `Win+Z`, `Win+Arrows`, `Win+Alt+1..9` | Snap layouts and custom Snap Zones |
-| `Win+Ctrl+Left/Right/1..9` | Switch virtual desktop (`+Shift` moves active window) |
+| `Win+Ctrl+Left/Right/1..9`, `Win+Ctrl+D`, `Win+Ctrl+F4` | Switch, add, or close macOS-style Virtual Desktops / Spaces (`+Shift` moves active window) |
 | `Win+Shift+I`, `Ctrl+Alt+S` | Open StarDesktop Settings |
 | `Win+?` / `F2` | Shortcut Guide overlay / 5-tab interactive tutorial |
 | `Esc` twice (≤ 350 ms) | Force-close active hung window or dialog |

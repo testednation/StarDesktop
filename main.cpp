@@ -3265,10 +3265,38 @@ static void ForceForeground(HWND h) {
     if (ft && ft != me) AttachThreadInput(me, ft, FALSE);
 }
 
-// ---- virtual desktops: assignment, switching, persistence
+// ---- virtual desktops: assignment, switching, persistence (4.72.0: macOS Spaces upgrade)
 static std::map<HWND, int> g_vdOf;              // task window -> desktop (0-based), -1 = shown on every desktop
 static std::map<HWND, ULONGLONG> g_vdHid;       // windows this shell has hidden, with the tick of the request
+static std::map<HWND, std::vector<HWND>> g_vdOwnedHid; // 4.72.0: owned popups/dialogs hidden alongside their owner window
 static HWND g_vdLastFg[VD_MAX] = {};            // the window that had the focus when you left each desktop
+
+// 4.72.0 forward declarations (implemented in feat_v472_spaces.h & widget/note sections)
+static void VdAnimBegin(int fromDesk, int toDesk, bool animate);
+static void VdAnimPlay(int fromDesk, int toDesk);
+static void VdHudShow(int desk);
+static void VdSyncSpaceSurfaces(int desk);
+static void VdRemapSurfacesOnClose(int closedDesk, int targetDesk);
+static int  VdWallKindRaw(int i);
+static COLORREF VdWallColorRaw(int i, COLORREF def);
+static COLORREF VdWallGradARaw(int i, COLORREF def);
+static COLORREF VdWallGradBRaw(int i, COLORREF def);
+static int  VdWallGradDirRaw(int i, int def);
+static int  VdLiveWallRaw(int i);
+static bool VdHasCustomWallpaper(int i);
+static void VdClearCustomWallpaper(int i);
+static void VdSetHideIcons(int i, bool hide);
+static void VdSetWidgetsOn(int i, int state);
+static void VdSetLiveWall(int i, int mode);
+static int  VdHideIconsRaw(int i);
+static int  VdWidgetsOnRaw(int i);
+static void VdWheelSwitch(int delta);
+static void DockRefresh();
+
+static bool VdIsCloaked(HWND h) {
+    DWORD cloaked = 0;
+    return SUCCEEDED(DwmGetWindowAttribute(h, DWMWA_CLOAKED, &cloaked, sizeof(cloaked))) && cloaked != 0;
+}
 
 static DWORD WinPid(HWND h) { DWORD p = 0; GetWindowThreadProcessId(h, &p); return p; }
 static int VdOf(HWND h) { auto it = g_vdOf.find(h); return it == g_vdOf.end() ? g_vdCur : it->second; }
@@ -3315,9 +3343,33 @@ static bool VdParse(const std::wstring& str, int* cur, std::vector<VdEntry>* out
     }
     return true;
 }
+static BOOL CALLBACK VdCollectOwnedProc(HWND w, LPARAM lp) {
+    auto* ctx = (std::pair<HWND, std::vector<HWND>*>*)lp;
+    if (w != ctx->first && IsWindowVisible(w) && GetWindow(w, GW_OWNER) == ctx->first) {
+        ctx->second->push_back(w);
+    }
+    return TRUE;
+}
 static void VdSetVisible(HWND h, bool show) {
-    int cmd = show ? (IsIconic(h) ? SW_SHOWMINNOACTIVE : SW_SHOWNA) : SW_HIDE;
-    if (IsHungAppWindow(h)) ShowWindowAsync(h, cmd); else ShowWindow(h, cmd);      // never block the shell on a window that does not answer
+    auto applyOne = [](HWND w, bool sh) {
+        int cmd = sh ? (IsIconic(w) ? SW_SHOWMINNOACTIVE : SW_SHOWNA) : SW_HIDE;
+        if (IsHungAppWindow(w)) ShowWindowAsync(w, cmd); else ShowWindow(w, cmd);
+    };
+    if (!show) {
+        std::vector<HWND> owned;
+        std::pair<HWND, std::vector<HWND>*> ctx = { h, &owned };
+        EnumWindows(VdCollectOwnedProc, (LPARAM)&ctx);
+        for (HWND ow : owned) applyOne(ow, false);
+        if (!owned.empty()) g_vdOwnedHid[h] = std::move(owned);
+        applyOne(h, false);
+    } else {
+        applyOne(h, true);
+        auto it = g_vdOwnedHid.find(h);
+        if (it != g_vdOwnedHid.end()) {
+            for (HWND ow : it->second) if (IsWindow(ow) && !IsWindowVisible(ow)) applyOne(ow, true);
+            g_vdOwnedHid.erase(it);
+        }
+    }
 }
 // bring the visibility of every tracked window in line with the current desktop (windows to show first, then the ones to hide)
 static void VdReconcile() {
@@ -3349,10 +3401,14 @@ static void VdNoteWindows(const std::vector<HWND>& wins) {
         }
     }
     for (auto it = g_vdOf.begin(); it != g_vdOf.end();) {
-        if (!IsWindow(it->first)) { g_vdHid.erase(it->first); it = g_vdOf.erase(it); ch = true; } else ++it;
+        if (!IsWindow(it->first)) { g_vdHid.erase(it->first); g_vdOwnedHid.erase(it->first); it = g_vdOf.erase(it); ch = true; } else ++it;
     }
     HWND fg = GetForegroundWindow();                                  // remembered per desktop, so a switch can give the focus back
-    if (fg) { fg = GetAncestor(fg, GA_ROOTOWNER); auto f = g_vdOf.find(fg); if (f != g_vdOf.end() && f->second == g_vdCur && IsWindowVisible(fg)) g_vdLastFg[g_vdCur] = fg; }
+    if (fg) {
+        fg = GetAncestor(fg, GA_ROOTOWNER);
+        auto f = g_vdOf.find(fg);
+        if (f != g_vdOf.end() && f->second == g_vdCur && IsWindowVisible(fg) && !VdIsCloaked(fg)) g_vdLastFg[g_vdCur] = fg;
+    }
     if (ch) VdSave();
 }
 // ---- 4.31.0: per-display accents. A secondary screen can wear its own accent colour; the resolution order is
@@ -3413,21 +3469,22 @@ static void ApplyDesktopAccent(int desk) {
 }
 static std::wstring VdWallpaperRaw(int i) { return RegGetStr((L"VdWallpaper" + std::to_wstring(i)).c_str()); }        // 4.30.0
 static int VdWallpaperModeRaw(int i) { return (int)RegGetDword((L"VdWallpaperMode" + std::to_wstring(i)).c_str(), -1); }   // 4.30.0
-// 4.30.0: the wallpaper globals live with the wallpaper code, but a desktop switch can change them, so they are declared here
+// 4.30.0 / 4.72.0: wallpaper globals and per-desktop fallbacks
 static std::wstring g_wallPath;
 static int g_wallMode = 0;                     // 0 fill, 1 fit, 2 stretch, 3 center, 4 tile
 static std::wstring g_wallGlobalPath;          // 4.30.0: the global wallpaper, used as the per-desktop fallback
 static int g_wallGlobalMode = 0;
+static int g_wallGlobalKind = 0;               // 4.72.0: global wallpaper kind/color/gradient/live fallback
+static COLORREF g_wallGlobalColor = RGB(0x1E, 0x1E, 0x1E);
+static COLORREF g_wallGlobalGradA = RGB(0x14, 0x1E, 0x30);
+static COLORREF g_wallGlobalGradB = RGB(0x24, 0x3B, 0x55);
+static int g_wallGlobalGradDir = 0;
+static int g_liveWallGlobalMode = 0;
 static const int DESK_PAGES = 4;               // 4.33.0: the desktop pages (defined here: the per-page wallpapers below need it first)
 static int g_deskPage = 0;                     // the page being shown, 0-based (declared here for the same reason)
+static int g_deskGroup = 0;                    // 0 none, 1 kind, 2 mod, 3 created, 4 fences (declared here for VdSwitch/VdInit)
 static void LoadWallpaper();
-static void ApplyDesktopWallpaper(int desk) {                       // 4.30.0: each virtual desktop keeps its own wallpaper
-    std::wstring p = VdWallpaperRaw(desk);
-    if (p.empty()) { g_wallPath = g_wallGlobalPath; g_wallMode = g_wallGlobalMode; }       // fall back to the global choice
-    else { g_wallPath = p; int m = VdWallpaperModeRaw(desk); g_wallMode = (m < 0 || m > 4) ? g_wallGlobalMode : m; }
-    LoadWallpaper();
-    InvalidateRect(g_desktop, nullptr, FALSE);
-}
+static void ApplyDesktopWallpaper(int desk);   // defined after g_wallKind / g_liveWallMode
 // 4.34.0: a desktop page can wear its own wallpaper; a page with none falls back to the desktop's choice
 static std::wstring PageWallpaperRaw(int i) { return RegGetStr((L"PageWallpaper" + std::to_wstring(i)).c_str()); }
 static int PageWallpaperModeRaw(int i) { return (int)RegGetDword((L"PageWallpaperMode" + std::to_wstring(i)).c_str(), -1); }
@@ -3440,28 +3497,35 @@ static void ApplyPageWallpaper(int pg) {
     LoadWallpaper();
     InvalidateRect(g_desktop, nullptr, FALSE);
 }
-static void VdSwitch(int n, bool skipScan = false) {
+static void VdSwitch(int n, bool skipScan = false, bool animate = true) {
     if (g_vdCount < 2 || n < 0 || n >= g_vdCount || n == g_vdCur) return;
+    int from = g_vdCur;
     if (!skipScan) RefreshTasks();                       // windows that appeared since the last refresh belong to the desktop you are leaving
     HWND fg = GetForegroundWindow();
     if (fg) fg = GetAncestor(fg, GA_ROOTOWNER);
     auto f = g_vdOf.find(fg);
-    if (f != g_vdOf.end() && f->second == g_vdCur) g_vdLastFg[g_vdCur] = fg;
+    if (f != g_vdOf.end() && f->second == g_vdCur && !VdIsCloaked(fg)) g_vdLastFg[g_vdCur] = fg;
+
+    VdAnimBegin(from, n, animate);                       // 4.72.0: freeze outgoing Space frame before swap (zero flicker)
     g_vdCur = n;
-    ApplyDesktopAccent(n);                                  // 4.29.0: this desktop's accent
-    ApplyDesktopWallpaper(n);                               // 4.30.0: this desktop's wallpaper
-    ApplyPageWallpaper(g_deskPage);                         // 4.34.0: the page's own wallpaper wins over the desktop's
+    ApplyDesktopAccent(n);                               // 4.29.0: this desktop's accent
+    ApplyDesktopWallpaper(n);                            // 4.30.0 / 4.72.0: this desktop's image/solid/gradient/live wallpaper + sec monitors
+    if (g_deskGroup == 4 && !PageWallpaperRaw(g_deskPage).empty())
+        ApplyPageWallpaper(g_deskPage);                  // 4.34.0: page override when in Fences mode
+    VdSyncSpaceSurfaces(n);                              // 4.72.0: per-desktop floating widgets, sticky notes, widget panel, icons, dock
     g_hidden.clear();                                    // "show desktop" starts afresh on the new desktop
     VdReconcile();
     VdSave();
     HWND lf = g_vdLastFg[n];
-    if (lf && IsWindow(lf) && IsWindowVisible(lf) && !IsIconic(lf)) ForceForeground(lf);
-    RefreshTasks(); InvalidateBar(); DockInvalidateAll();
+    if (lf && IsWindow(lf) && IsWindowVisible(lf) && !IsIconic(lf) && !VdIsCloaked(lf)) ForceForeground(lf);
+    RefreshTasks(); InvalidateBar(); DockRefresh(); DockInvalidateAll();
+    VdAnimPlay(from, n);                                 // 4.72.0: 60 FPS macOS cubic ease-out horizontal slide
+    VdHudShow(n);                                        // 4.72.0: translucent macOS Space indicator pill HUD
 }
 static void VdMoveWindow(HWND h, int n) {                // n = -1: show on every desktop
     if (g_vdCount < 2 || !h || !IsWindow(h) || n >= g_vdCount || n < -1) return;
     g_vdOf[h] = n;
-    VdReconcile(); VdSave(); RefreshTasks(); InvalidateBar();
+    VdReconcile(); VdSave(); RefreshTasks(); InvalidateBar(); DockRefresh();
 }
 static void VdMoveForeground(int to) {                   // move the active window to desktop `to` and go there
     HWND h = GetForegroundWindow();
@@ -3478,15 +3542,57 @@ static void VdSetCount(int n) {
     if (n < 2) {                                           // off: everything comes back to the one desktop
         for (auto& kv : g_vdOf) kv.second = -1;
         g_vdCur = 0; VdReconcile();
-        g_vdOf.clear(); g_vdHid.clear();
+        g_vdOf.clear(); g_vdHid.clear(); g_vdOwnedHid.clear();
         g_vdCount = 1; RegSetStr(L"VdState", L"");
+        VdSyncSpaceSurfaces(0);
     } else {
         for (auto& kv : g_vdOf) if (kv.second >= n) kv.second = n - 1;       // windows of the desktops that go away move to the last one
         if (g_vdCur >= n) g_vdCur = n - 1;
         g_vdCount = n; VdReconcile(); VdSave();
+        VdSyncSpaceSurfaces(g_vdCur);
     }
     RegSetDword(L"VdCount", (DWORD)g_vdCount);
-    RefreshTasks(); InvalidateBar(); DockInvalidateAll();
+    RefreshTasks(); InvalidateBar(); DockRefresh(); DockInvalidateAll();
+}
+static void VdAddDesktop() {                             // 4.72.0: Win+Ctrl+D — add a new Space and smoothly slide into it
+    if (g_vdCount >= VD_MAX) { VdHudShow(g_vdCur); return; }
+    int target = g_vdCount;
+    g_vdCount = target + 1;
+    RegSetDword(L"VdCount", (DWORD)g_vdCount);
+    VdSave();
+    VdSwitch(target, false, true);
+}
+static void VdCloseDesktop(int idx) {                    // 4.72.0: Win+Ctrl+F4 — close a Space and move its windows/widgets safely
+    if (g_vdCount <= 1 || idx < 0 || idx >= g_vdCount) return;
+    int target = idx > 0 ? idx - 1 : 0;
+    for (auto& kv : g_vdOf) {
+        if (kv.second == idx) kv.second = target;
+        else if (kv.second > idx) kv.second -= 1;
+    }
+    VdRemapSurfacesOnClose(idx, target);
+    int newCount = g_vdCount - 1;
+    if (g_vdCur == idx) {
+        int nextShow = idx > 0 ? idx - 1 : 0;
+        if (newCount >= 2 && nextShow != idx) VdSwitch(nextShow, true, true);
+        g_vdCur = nextShow;
+    } else if (g_vdCur > idx) {
+        --g_vdCur;
+    }
+    g_vdCount = newCount;
+    if (g_vdCount < 2) {
+        for (auto& kv : g_vdOf) kv.second = -1;
+        g_vdCur = 0; VdReconcile();
+        g_vdOf.clear(); g_vdHid.clear(); g_vdOwnedHid.clear();
+        RegSetStr(L"VdState", L"");
+    } else {
+        VdReconcile(); VdSave();
+    }
+    RegSetDword(L"VdCount", (DWORD)g_vdCount);
+    ApplyDesktopAccent(g_vdCur);
+    ApplyDesktopWallpaper(g_vdCur);
+    VdSyncSpaceSurfaces(g_vdCur);
+    RefreshTasks(); InvalidateBar(); DockRefresh(); DockInvalidateAll();
+    if (g_vdCount >= 2) VdHudShow(g_vdCur);
 }
 // show every window this shell has hidden (shell exit, desktops switched off, watchdog giving up)
 static void VdRestoreAll() {
@@ -3511,8 +3617,8 @@ static void VdInit() {                                  // after a restart: take
         } else if (IsWindowVisible(e.h)) g_vdOf[e.h] = d;
     }
     VdReconcile();
-    if (g_vdCount >= 2) { ApplyDesktopAccent(g_vdCur); ApplyDesktopWallpaper(g_vdCur); }   // 4.29.0 / 4.30.0
-    ApplyPageWallpaper(g_deskPage);                     // 4.34.0: the page we came back on may wear its own wallpaper
+    if (g_vdCount >= 2) { ApplyDesktopAccent(g_vdCur); ApplyDesktopWallpaper(g_vdCur); VdSyncSpaceSurfaces(g_vdCur); }   // 4.29.0 / 4.30.0 / 4.72.0
+    if (g_deskGroup == 4 && !PageWallpaperRaw(g_deskPage).empty()) ApplyPageWallpaper(g_deskPage);
 }
 
 // ---- file manager (custom file manager or Windows Explorer)
@@ -8983,6 +9089,7 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v468_sys.h"
 #include "feat_v468_drop.h"
 #include "feat_v470_perf.h"
+#include "feat_v472_spaces.h"
 
 static void ReadClipboardHistory(HWND owner) {
     if (GetTickCount64() < g_selfClipUntil) return;
@@ -9685,6 +9792,7 @@ static const LCmd g_lcmds[] = {
     { L"export", L"", L"Save the launchpad, the zones and the docks to a file", LC_ACT },                 // 4.28.0
     { L"import", L"", L"Load a layout file back in", LC_ACT },                                           // 4.28.0
     { L"desk", L"<1-9>", L"Switch to a virtual desktop", LC_NUM },
+    { L"space", L"<1-9|new|close|rename|icons|widgets|anim>", L"Manage macOS-style virtual desktop Spaces", LC_ACT },
     { L"desktop", L"", L"Show / restore the desktop", LC_ACT },
     { L"empty", L"", L"Empty the Recycle Bin", LC_ACT },
     { L"settings", L"", L"Windows Settings", LC_ACT },
@@ -12099,7 +12207,9 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         int m = LiveWallParseMode(a);
         if (m < 0) m = (g_liveWallMode + 1) % 5;
         LiveWallSetMode(m);
-        TipShow(L"Live Wallpaper", std::wstring(L"Mode: ") + LiveWallModeName(g_liveWallMode), 0, false, nullptr, 0, nullptr);
+        if (g_vdCount >= 2) VdSetLiveWall(g_vdCur, g_liveWallMode);
+        else g_liveWallGlobalMode = g_liveWallMode;
+        TipShow(L"Live Wallpaper", (g_vdCount >= 2 ? (VdName(g_vdCur) + L": ") : std::wstring(L"Mode: ")) + LiveWallModeName(g_liveWallMode), 0, false, nullptr, 0, nullptr);
         return;
     }
     if (n == L"draw") { StartScreenDraw(); return; }
@@ -12304,7 +12414,19 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     else if (n == L"zones" || n == L"tiling") ShowZoneEditorAlone();   // 4.27.0
     else if (n == L"export" || n == L"layout") LayoutExport(g_taskbar);   // 4.28.0
     else if (n == L"import") LayoutImport(g_taskbar);
-    else if (n == L"desk") { int d = _wtoi(a.c_str()) - 1; if (g_vdCount > 1 && d >= 0 && d < g_vdCount) VdSwitch(d); }
+    else if (n == L"desk" || n == L"space" || n == L"spaces") {
+        std::wstring arg = Trim(a), al = Lower(arg);
+        if (al == L"new" || al == L"add") VdAddDesktop();
+        else if (al == L"close" || al == L"remove" || al == L"del") VdCloseDesktop(g_vdCur);
+        else if (al == L"next") VdSwitch((g_vdCur + 1) % imax(1, g_vdCount));
+        else if (al == L"prev") VdSwitch((g_vdCur + imax(1, g_vdCount) - 1) % imax(1, g_vdCount));
+        else if (al == L"icons") { VdSetHideIcons(g_vdCur, !g_deskHideIcons); TipShow(VdName(g_vdCur), g_deskHideIcons ? L"Desktop icons hidden on this space." : L"Desktop icons shown on this space.", 0, false, nullptr, 0, nullptr); }
+        else if (al == L"widgets") { int nw = g_widgetsOn ? 0 : 1; VdSetWidgetsOn(g_vdCur, nw); VdSyncSpaceSurfaces(g_vdCur); TipShow(VdName(g_vdCur), nw ? L"Widget panel shown on this space." : L"Widget panel hidden on this space.", 0, false, nullptr, 0, nullptr); }
+        else if (al == L"anim") { g_vdSlideAnim = !g_vdSlideAnim; RegSetDword(L"VdSlideAnim", g_vdSlideAnim ? 1 : 0); TipShow(L"Space animations", g_vdSlideAnim ? L"macOS horizontal slide animation ON." : L"Space slide animation OFF.", 0, false, nullptr, 0, nullptr); }
+        else if (al == L"hud") { g_vdHudOn = !g_vdHudOn; RegSetDword(L"VdHud", g_vdHudOn ? 1 : 0); TipShow(L"Space HUD", g_vdHudOn ? L"Floating Space indicator HUD ON." : L"Space indicator HUD OFF.", 0, false, nullptr, 0, nullptr); }
+        else if (al.compare(0, 7, L"rename ") == 0) { std::wstring nm = Trim(arg.substr(7)); VdSetName(g_vdCur, nm); VdHudShow(g_vdCur); }
+        else { int d = _wtoi(arg.c_str()) - 1; if (g_vdCount > 1 && d >= 0 && d < g_vdCount) VdSwitch(d); }
+    }
     else if (n == L"desktop") ToggleDesktop();
     else if (n == L"settings") ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL);
     else if (n == L"shellsettings") ShowSettings();
@@ -13272,6 +13394,8 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false, bool alt = false) {
         if (ZnSnapForeground((int)(vk - '0'))) return;
     }
     if (vk != 'V' && vk != 'S' && vk != 'Q' && g_menuWnd && IsWindowVisible(g_menuWnd)) HideMenu();      // Win+<key> acts on something else: the start menu / launcher goes away
+    if (ctrl && !shift && vk == 'D') { VdAddDesktop(); return; }         // 4.72.0: Win+Ctrl+D creates a new Space and slides into it
+    if (ctrl && !shift && vk == VK_F4 && g_vdCount > 1) { VdCloseDesktop(g_vdCur); return; } // 4.72.0: Win+Ctrl+F4 closes current Space
     if (ctrl && g_vdCount > 1 && (vk == VK_LEFT || vk == VK_RIGHT || (vk >= '1' && vk <= '9'))) {      // Win+Ctrl+Left/Right/1-9: switch desktop, with Shift: move the active window there and follow
         int to = vk == VK_LEFT ? g_vdCur - 1 : (vk == VK_RIGHT ? g_vdCur + 1 : (int)(vk - '1'));
         to = (to % g_vdCount + g_vdCount) % g_vdCount;       // 4.30.0: wrap around the ends
@@ -13744,7 +13868,7 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
                 bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                 bool alt = altDown;
-                bool vdKey = ctrl && g_vdCount > 1 && (k->vkCode == VK_LEFT || k->vkCode == VK_RIGHT);
+                bool vdKey = ctrl && ((g_vdCount > 1 && (k->vkCode == VK_LEFT || k->vkCode == VK_RIGHT || (k->vkCode >= '1' && k->vkCode <= '9') || k->vkCode == VK_F4)) || (!shift && k->vkCode == 'D'));
                 bool numKey = !ctrl && k->vkCode >= '1' && k->vkCode <= '9';
                 bool zoneKey = alt && !ctrl && !shift && k->vkCode >= '1' && k->vkCode <= '9';   // 4.28.0
                 if (HKMatch(k->vkCode, shift, ctrl) >= 0 || vdKey || numKey || zoneKey) {
@@ -14030,9 +14154,76 @@ static bool PickColor(HWND owner, COLORREF& c) {
     c = cc.rgbResult;
     return true;
 }
+static void VdSaveCurrentWallpaper(int desk) {               // 4.72.0: persist image/solid/gradient/live wallpaper per desktop
+    std::wstring s = std::to_wstring(desk);
+    RegSetDword((L"VdWallKind" + s).c_str(), (DWORD)g_wallKind);
+    RegSetStr((L"VdWallpaper" + s).c_str(), g_wallPath);
+    RegSetDword((L"VdWallpaperMode" + s).c_str(), (DWORD)g_wallMode);
+    RegSetDword((L"VdWallColor" + s).c_str(), (DWORD)g_wallColor);
+    RegSetDword((L"VdWallGradA" + s).c_str(), (DWORD)g_wallGradA);
+    RegSetDword((L"VdWallGradB" + s).c_str(), (DWORD)g_wallGradB);
+    RegSetDword((L"VdWallGradDir" + s).c_str(), (DWORD)g_wallGradDir);
+}
+static void VdApplyWallpaperToAll(HWND desk) {               // 4.72.0: apply current wallpaper globally & clear per-space overrides
+    g_wallGlobalKind = g_wallKind;
+    g_wallGlobalPath = g_wallPath;
+    g_wallGlobalMode = g_wallMode;
+    g_wallGlobalColor = g_wallColor;
+    g_wallGlobalGradA = g_wallGradA;
+    g_wallGlobalGradB = g_wallGradB;
+    g_wallGlobalGradDir = g_wallGradDir;
+    g_liveWallGlobalMode = g_liveWallMode;
+    WallKindSave();
+    RegSetStr(L"Wallpaper", g_wallPath);
+    RegSetDword(L"WallpaperMode", (DWORD)g_wallMode);
+    RegSetDword(L"LiveWallMode", (DWORD)g_liveWallMode);
+    for (int i = 0; i < VD_MAX; ++i) VdClearCustomWallpaper(i);
+    FreeWallCache();
+    if (desk) InvalidateRect(desk, nullptr, FALSE);
+}
+static void ApplyDesktopWallpaper(int desk) {                // 4.30.0 / 4.72.0: each virtual desktop keeps its own wallpaper & live effect
+    int wk = VdWallKindRaw(desk);
+    std::wstring p = VdWallpaperRaw(desk);
+    if (wk < 0 && !p.empty()) wk = 0;                        // legacy VdWallpaper<i> compatibility
+    if (wk < 0) {
+        g_wallKind = g_wallGlobalKind;
+        g_wallPath = g_wallGlobalPath;
+        g_wallMode = g_wallGlobalMode;
+        g_wallColor = g_wallGlobalColor;
+        g_wallGradA = g_wallGlobalGradA;
+        g_wallGradB = g_wallGlobalGradB;
+        g_wallGradDir = g_wallGlobalGradDir;
+    } else {
+        g_wallKind = wk;
+        g_wallPath = p;
+        int m = VdWallpaperModeRaw(desk);
+        g_wallMode = (m < 0 || m > 4) ? g_wallGlobalMode : m;
+        g_wallColor = VdWallColorRaw(desk, g_wallGlobalColor);
+        g_wallGradA = VdWallGradARaw(desk, g_wallGlobalGradA);
+        g_wallGradB = VdWallGradBRaw(desk, g_wallGlobalGradB);
+        g_wallGradDir = VdWallGradDirRaw(desk, g_wallGlobalGradDir);
+    }
+    int lw = VdLiveWallRaw(desk);
+    int targetLw = (lw >= 0 && lw <= 4) ? lw : g_liveWallGlobalMode;
+    if (targetLw != g_liveWallMode) {
+        g_liveWallMode = targetLw;
+        if (g_desktop) {
+            if (g_liveWallMode > 0) SetTimer(g_desktop, 27, 45, nullptr);
+            else KillTimer(g_desktop, 27);
+        }
+    }
+    LoadWallpaper();                                         // also calls FreeWallCache() -> SecWallChanged()
+    if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+}
 static void WallApply(HWND desk) {                            // a colour / gradient / feed choice replaces "follow Windows"
     g_wallFollow = false; RegSetDword(L"WallpaperFollow", 0);
-    WallKindSave();
+    if (g_vdCount >= 2) {
+        VdSaveCurrentWallpaper(g_vdCur);
+    } else {
+        g_wallGlobalKind = g_wallKind; g_wallGlobalColor = g_wallColor;
+        g_wallGlobalGradA = g_wallGradA; g_wallGlobalGradB = g_wallGradB; g_wallGlobalGradDir = g_wallGradDir;
+        WallKindSave();
+    }
     FreeWallCache();
     if (desk) InvalidateRect(desk, nullptr, FALSE);
     if (g_desktop && g_desktop != desk) InvalidateRect(g_desktop, nullptr, FALSE);
@@ -14070,6 +14261,7 @@ static int SystemWallpaperMode() {
     return 0;
 }
 static void SyncSystemWallpaper(HWND desk, bool force) {
+    if (!force && g_vdCount >= 2 && VdHasCustomWallpaper(g_vdCur)) return; // 4.72.0: never overwrite per-desktop custom wallpaper
     wchar_t buf[MAX_PATH] = {};
     if (!SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, buf, 0) || !buf[0]) return;
     WIN32_FILE_ATTRIBUTE_DATA fa = {}; FILETIME ft = {};
@@ -14077,6 +14269,7 @@ static void SyncSystemWallpaper(HWND desk, bool force) {
     int mode = SystemWallpaperMode();
     if (!force && g_wallPath == buf && g_wallMode == mode && CompareFileTime(&ft, &g_wallStamp) == 0) return;
     g_wallPath = buf; g_wallStamp = ft; g_wallMode = mode;
+    g_wallGlobalPath = buf; g_wallGlobalMode = mode; g_wallGlobalKind = 0;
     LoadWallpaper();
     if (desk) InvalidateRect(desk, nullptr, FALSE);
 }
@@ -14167,9 +14360,14 @@ static void BuildSlideList() {
 static void ApplyWallpaper(HWND desk) {
     g_wallFollow = false; RegSetDword(L"WallpaperFollow", 0);      // an explicit choice replaces "follow Windows"
     LoadWallpaper();
-    RegSetStr(L"Wallpaper", g_wallPath);
-    RegSetDword(L"WallpaperMode", (DWORD)g_wallMode);
-    InvalidateRect(desk, nullptr, FALSE);
+    if (g_vdCount >= 2) {
+        VdSaveCurrentWallpaper(g_vdCur);
+    } else {
+        g_wallGlobalKind = g_wallKind; g_wallGlobalPath = g_wallPath; g_wallGlobalMode = g_wallMode;
+        RegSetStr(L"Wallpaper", g_wallPath);
+        RegSetDword(L"WallpaperMode", (DWORD)g_wallMode);
+    }
+    if (desk) InvalidateRect(desk, nullptr, FALSE);
 }
 static void SetSlideshow(HWND desk, int minutes) {
     g_slideMin = minutes; RegSetDword(L"SlideshowMinutes", (DWORD)minutes);
@@ -14557,6 +14755,7 @@ struct StickyNote {
     int x = 0, y = 0, w = 0, h = 0;
     COLORREF col = RGB(0xF7, 0xE7, 0x6A);
     std::wstring text;
+    int desk = -1;                           // 4.72.0: -1 = all desktops, 0..VD_MAX-1 = specific Space
 };
 static std::vector<StickyNote> g_notes;
 static std::vector<HWND>   g_noteWnd;                      // one window per note, same index (nullptr = closed)
@@ -14568,13 +14767,15 @@ static const COLORREF kNotePal[6] = {
     RGB(0xF7, 0xE7, 0x6A), RGB(0xFC, 0xD9, 0xC8), RGB(0xCF, 0xEB, 0xD8), RGB(0xD7, 0xE4, 0xF8), RGB(0xEA, 0xD9, 0xF3), RGB(0x2E, 0x2E, 0x2E)
 };
 static void NoteSave() {
-    std::vector<std::wstring> v;
+    std::vector<std::wstring> v, vd;
     for (auto& n : g_notes) {
         wchar_t b[64];
         swprintf_s(b, L"%d|%d|%d|%d|%02X%02X%02X|", n.x, n.y, n.w, n.h, GetRValue(n.col), GetGValue(n.col), GetBValue(n.col));
         v.push_back(std::wstring(b) + n.text);
+        vd.push_back(std::to_wstring(n.desk));
     }
     RegSetMulti(L"Notes", v);
+    RegSetMulti(L"NoteDesks", vd);
 }
 static void NotePlace(StickyNote& n) {                      // keep a restored note on the visible desktop
     if (n.w < NOTE_MIN_W) n.w = NOTE_MIN_W;
@@ -14586,6 +14787,8 @@ static void NotePlace(StickyNote& n) {                      // keep a restored n
 }
 static void NoteLoad() {
     g_notes.clear();
+    auto desks = RegGetMulti(L"NoteDesks");
+    size_t idx = 0;
     for (auto& e : RegGetMulti(L"Notes")) {
         if (g_notes.size() >= 12) break;
         StickyNote n; n.w = Sc(220); n.h = Sc(170);
@@ -14595,13 +14798,15 @@ static void NoteLoad() {
             int v = _wtoi(e.substr(q, b - q).c_str()); q = b + 1;
             if (i == 0) n.x = v; else if (i == 1) n.y = v; else if (i == 2) n.w = v; else n.h = v;
         }
-        if (q == std::wstring::npos) continue;
-        size_t b = e.find(L'|', q); if (b == std::wstring::npos) continue;
+        if (q == std::wstring::npos) { ++idx; continue; }
+        size_t b = e.find(L'|', q); if (b == std::wstring::npos) { ++idx; continue; }
         DWORD c = wcstoul(e.substr(q, b - q).c_str(), nullptr, 16) & 0xFFFFFF;
         n.col = RGB((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
         n.text = e.substr(b + 1);
+        if (idx < desks.size()) { int dv = _wtoi(desks[idx].c_str()); if (dv >= -1 && dv < VD_MAX) n.desk = dv; }
         NotePlace(n);
         g_notes.push_back(n);
+        ++idx;
     }
 }
 static bool NoteIdx(HWND h, int& idx) {                     // the note a window belongs to
@@ -14632,6 +14837,7 @@ static HWND NoteCreate(int idx);                            // defined with the 
 static void NoteNew(const COLORREF& col, int w = 0, int h = 0) {
     StickyNote n; n.w = w ? w : Sc(220); n.h = h ? h : Sc(170);
     NotePlace(n); n.col = col;
+    n.desk = (g_vdCount >= 2 ? g_vdCur : -1);
     POINT p; GetCursorPos(&p);
     n.x = imin(p.x - n.w / 2, g_scrW - n.w - MARGIN); n.y = imin(p.y - 10, g_scrH - n.h - MARGIN);
     if (n.x < MARGIN) n.x = MARGIN; if (n.y < MARGIN) n.y = MARGIN;
@@ -14644,6 +14850,7 @@ static void NoteNewAt(const COLORREF& col, int x, int y, int w, int h) {
     n.w = imax(Sc(160), imin(Sc(520), w > 0 ? w : Sc(240)));
     n.h = imax(Sc(120), imin(Sc(420), h > 0 ? h : Sc(180)));
     n.col = col;
+    n.desk = (g_vdCount >= 2 ? g_vdCur : -1);
     POINT pt = { x, y };
     RECT mr = MonRect(MonAt(pt));
     n.x = imax((int)mr.left + MARGIN, imin(x, imax((int)mr.left + MARGIN, (int)mr.right - n.w - MARGIN)));
@@ -15076,12 +15283,20 @@ static int ClampAllOffscreenWindows() {
     return count;
 }
 
+static bool NoteOnDesktop(const StickyNote& n) { return g_vdCount < 2 || n.desk < 0 || n.desk == g_vdCur; }
+static void NotesSyncDesktopVisibility() {
+    for (size_t i = 0; i < g_notes.size() && i < g_noteWnd.size(); ++i) {
+        if (!g_noteWnd[i] || !IsWindow(g_noteWnd[i])) continue;
+        ShowWindow(g_noteWnd[i], NoteOnDesktop(g_notes[i]) ? SW_SHOWNOACTIVATE : SW_HIDE);
+    }
+}
 static HWND NoteCreate(int idx) {                            // one window per note; the index is the link
     if (idx < 0 || idx >= (int)g_notes.size()) return nullptr;
     while (g_noteWnd.size() < g_notes.size()) g_noteWnd.push_back(nullptr);
     const StickyNote& n = g_notes[idx];
     HINSTANCE hi = (HINSTANCE)GetModuleHandleW(nullptr);
-    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_NOTE, L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
+    DWORD st = WS_POPUP | WS_CLIPCHILDREN | (NoteOnDesktop(n) ? WS_VISIBLE : 0);
+    HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_NOTE, L"", st,
                              n.x, n.y, n.w, n.h, g_desktop, nullptr, hi, (LPVOID)(intptr_t)idx);
     g_noteWnd[idx] = w;
     if (w) {
@@ -15189,6 +15404,24 @@ static LRESULT CALLBACK NoteProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             g_notes[idx].x = nx; g_notes[idx].y = ny;
             SetWindowPos(h, nullptr, nx, ny, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
             return 0;
+        }
+        return 0; }
+    case WM_RBUTTONUP: {                                      // 4.72.0: assign sticky note to a virtual desktop
+        int idx = (int)GetWindowLongPtrW(h, GWLP_USERDATA);
+        if (idx >= 0 && idx < (int)g_notes.size() && g_vdCount >= 2) {
+            HMENU m = CreatePopupMenu();
+            AppendMenuW(m, MF_STRING | (g_notes[idx].desk < 0 ? MF_CHECKED : 0), 100, L"Show on all desktops (Sticky)");
+            AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+            for (int d = 0; d < g_vdCount; ++d) {
+                std::wstring lbl = std::to_wstring(d + 1) + L": " + VdName(d);
+                AppendMenuW(m, MF_STRING | (g_notes[idx].desk == d ? MF_CHECKED : 0), 101 + d, lbl.c_str());
+            }
+            POINT pt; GetCursorPos(&pt);
+            SetForegroundWindow(h);
+            int c = TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, h, nullptr);
+            DestroyMenu(m);
+            if (c == 100) { g_notes[idx].desk = -1; NoteSave(); NotesSyncDesktopVisibility(); }
+            else if (c >= 101 && c < 101 + g_vdCount) { g_notes[idx].desk = c - 101; NoteSave(); NotesSyncDesktopVisibility(); }
         }
         return 0; }
     case WM_LBUTTONUP: {
@@ -16585,6 +16818,7 @@ struct CwWidget {
     bool on = true;
     bool floatOn = false;                    // 4.24.0: "float=1" - the card is its own window, free on any screen
     bool topmost = true;                     // 4.67.0: "topmost=0|1" - keep floating widget above other windows
+    int  desk = -1;                          // 4.72.0: -1 = all desktops, 0..VD_MAX-1 = specific Space
     int  width = 0;                          // float only: card width (0 = the panel width)
     int  x = INT_MIN, y = INT_MIN;           // float only: where it sits (INT_MIN = not placed yet)
     HWND wnd = nullptr;                      // float only: the card's window
@@ -16596,13 +16830,15 @@ struct CwWidget {
 static std::vector<CwWidget> g_cws;
 static std::map<std::wstring, std::pair<int, int>> g_cwPos;   // 4.24.0: where each floating skin sits (registry CwPos)
 static std::map<std::wstring, std::pair<int, int>> g_cwSize;  // 4.25.0: how big a floating skin was dragged to (registry CwSize)
+static std::map<std::wstring, int> g_cwDesk;                  // 4.72.0: per-widget virtual desktop assignment (registry CwDesk)
 static std::vector<std::wstring> g_cwOff;    // file names switched off by hand (registry CwOff)
 static bool CwIsOff(const std::wstring& f) {
     for (auto& o : g_cwOff) if (_wcsicmp(o.c_str(), f.c_str()) == 0) return true;
     return false;
 }
 static bool CwVisible(const CwWidget& c) { return c.on && !CwIsOff(c.file); }
-static bool CwOnPanel(const CwWidget& c) { return CwVisible(c) && !c.floatOn; }   // a floating skin is its own window
+static bool CwOnDesktop(const CwWidget& c) { return g_vdCount < 2 || c.desk < 0 || c.desk == g_vdCur; }
+static bool CwOnPanel(const CwWidget& c) { return CwVisible(c) && !c.floatOn && CwOnDesktop(c); }   // a floating skin is its own window
 static int CwCount() { int n = 0; for (auto& c : g_cws) if (CwOnPanel(c)) ++n; return n; }
 static std::wstring CwLabel(const std::wstring& n) {          // "&" is a mnemonic in a menu, so double it
     std::wstring o;
@@ -16754,9 +16990,15 @@ static void LoadWidgets() {
 }
 static void LayoutIcons();         // defined later; needed by ApplyWidgets
 static void ApplyWidgets() { LayoutIcons(); CwRenderAllFloating(); if (g_desktop) { EnsureSmtc(); InvalidateRect(g_desktop, nullptr, FALSE); } }
+static int g_widgetsGlobalOn = 0;            // 4.72.0: global fallback for per-desktop docked widget panel
 static void ToggleWidgetPanel() {
     g_widgetsOn = g_widgetsOn ? 0 : 1;
-    RegSetDword(L"Widgets", g_widgetsOn);
+    if (g_vdCount >= 2) {
+        VdSetWidgetsOn(g_vdCur, g_widgetsOn);
+    } else {
+        g_widgetsGlobalOn = g_widgetsOn;
+        RegSetDword(L"Widgets", g_widgetsOn);
+    }
     ApplyWidgets();
 }
 static RECT WidgetPanelRect() {
@@ -17355,6 +17597,11 @@ static void CwParseLine(const std::wstring& line, CwWidget& w) {
     else if (k == L"width") w.width = _wtoi(v.c_str());
     else if (k == L"x") w.x = _wtoi(v.c_str());
     else if (k == L"y") w.y = _wtoi(v.c_str());
+    else if (k == L"desk" || k == L"desktop" || k == L"space") {
+        std::wstring sv = CwLower(v);
+        if (sv == L"all" || sv == L"*" || sv == L"-1") w.desk = -1;
+        else { int d = _wtoi(sv.c_str()); if (d >= 0 && d < VD_MAX) w.desk = d; }
+    }
 }
 static bool CwLoadFile(const std::wstring& path, CwWidget& w) {
     std::wstring raw;
@@ -17454,10 +17701,24 @@ static void CwLoadSize() {
         g_cwSize[e.substr(0, a)] = std::make_pair(_wtoi(e.substr(a + 1, b - a - 1).c_str()), _wtoi(e.substr(b + 1).c_str()));
     }
 }
+static void CwSaveDesk() {
+    std::vector<std::wstring> v;
+    for (auto& kv : g_cwDesk) v.push_back(kv.first + L"|" + std::to_wstring(kv.second));
+    RegSetMulti(L"CwDesk", v);
+}
+static void CwLoadDesk() {
+    g_cwDesk.clear();
+    for (auto& e : RegGetMulti(L"CwDesk")) {
+        size_t b = e.rfind(L'|'); if (b == std::wstring::npos || b == 0) continue;
+        int d = _wtoi(e.substr(b + 1).c_str());
+        if (d >= -1 && d < VD_MAX) g_cwDesk[e.substr(0, b)] = d;
+    }
+}
 static void CwLoad() {
     g_cwOff = RegGetMulti(L"CwOff");
     CwLoadPos();
     CwLoadSize();
+    CwLoadDesk();
     CwLoadDir(CwDir(), true);
 }
 static void CwLoadDir(const std::wstring& dir, bool seed) {
@@ -17484,6 +17745,8 @@ static void CwLoadDir(const std::wstring& dir, bool seed) {
             if (it != g_cwPos.end()) { w.x = it->second.first; w.y = it->second.second; }
             auto it2 = g_cwSize.find(n);                        // ...and a size it was dragged to wins over width= / height=
             if (it2 != g_cwSize.end()) { w.width = it2->second.first; w.height = it2->second.second; CwClamp(w); }
+            auto it3 = g_cwDesk.find(n);                        // 4.72.0: per-widget virtual desktop assignment
+            if (it3 != g_cwDesk.end()) w.desk = it3->second;
             built.push_back(w);
         }
     }
@@ -18030,6 +18293,7 @@ static void CwDelete(int idx) {
     DeleteFileW(path.c_str());
     g_cwPos.erase(file); CwSavePos();
     g_cwSize.erase(file); CwSaveSize();
+    g_cwDesk.erase(file); CwSaveDesk();
     for (size_t i = 0; i < g_cwOff.size(); ++i)
         if (_wcsicmp(g_cwOff[i].c_str(), file.c_str()) == 0) { g_cwOff.erase(g_cwOff.begin() + i); break; }
     RegSetMulti(L"CwOff", g_cwOff);
@@ -18179,6 +18443,16 @@ static void CwMenu(HWND h, POINT pt, int idx) {
     AppendMenuW(sm, MF_STRING | (g_cws[idx].style == 3 ? MF_CHECKED : 0), 23, L"Solid");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)sm, L"Surface style");
     if (g_cws[idx].floatOn) AppendMenuW(m, MF_STRING | (g_cws[idx].topmost ? MF_CHECKED : 0), 24, L"Keep on top of other windows");
+    if (g_vdCount >= 2) {
+        HMENU dm = CreatePopupMenu();
+        AppendMenuW(dm, MF_STRING | (g_cws[idx].desk < 0 ? MF_CHECKED : 0), 30, L"All desktops (Sticky)");
+        AppendMenuW(dm, MF_SEPARATOR, 0, nullptr);
+        for (int d = 0; d < g_vdCount; ++d) {
+            std::wstring dl = std::to_wstring(d + 1) + L": " + VdName(d);
+            AppendMenuW(dm, MF_STRING | (g_cws[idx].desk == d ? MF_CHECKED : 0), 31 + d, dl.c_str());
+        }
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)dm, L"Virtual desktop");
+    }
     AppendMenuW(m, MF_STRING, 1, L"Edit this widget (.ini)...");
     AppendMenuW(m, MF_STRING, 2, L"Refresh now");
     AppendMenuW(m, MF_STRING, 7, L"Duplicate widget");
@@ -18204,6 +18478,13 @@ static void CwMenu(HWND h, POINT pt, int idx) {
     else if (id == 9) ShowWidgetPicker(g_desktop);
     else if (id == 24) CwSetTopmost(idx, !g_cws[idx].topmost);
     else if (id >= 20 && id <= 23) CwSetStyle(idx, id - 20);
+    else if (id == 30 || (id >= 31 && id < 31 + g_vdCount)) {
+        int nd = (id == 30) ? -1 : (id - 31);
+        g_cws[idx].desk = nd;
+        g_cwDesk[g_cws[idx].file] = nd;
+        CwSaveDesk();
+        VdSyncSpaceSurfaces(g_vdCur);
+    }
 }
 static void CwNew(HWND h) {
     std::wstring nm = L"My widget";
@@ -18331,14 +18612,62 @@ static HWND SkinMakeWindow(int i) {
     SetWindowLongPtrW(hw, GWLP_USERDATA, (LONG_PTR)i);
     SetTimer(hw, 1, 1000, nullptr);                              // the clock and the sources keep moving on their own
     SkinRender(hw);                                              // populate 32-bit ARGB layered surface BEFORE showing
-    ShowWindow(hw, SW_SHOWNOACTIVATE);
-    if (c.topmost) {
-        SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    } else {
-        if (g_desktop) SetWindowPos(g_desktop, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        SetWindowPos(hw, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    if (CwOnDesktop(c)) {
+        ShowWindow(hw, SW_SHOWNOACTIVATE);
+        if (c.topmost) {
+            SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        } else {
+            if (g_desktop) SetWindowPos(g_desktop, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(hw, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
     }
     return hw;
+}
+static void CwSyncDesktopVisibility() {                          // 4.72.0: show/hide floating widgets belonging to active Space
+    for (size_t i = 0; i < g_cws.size(); ++i) {
+        auto& c = g_cws[i];
+        if (!c.floatOn) continue;
+        if (CwVisible(c) && CwOnDesktop(c)) {
+            if (!c.wnd || !IsWindow(c.wnd)) c.wnd = SkinMakeWindow((int)i);
+            else {
+                SkinRender(c.wnd);
+                if (!IsWindowVisible(c.wnd)) ShowWindow(c.wnd, SW_SHOWNOACTIVATE);
+                if (c.topmost) SetWindowPos(c.wnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                else SetWindowPos(c.wnd, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+            }
+        } else if (c.wnd && IsWindow(c.wnd)) {
+            ShowWindow(c.wnd, SW_HIDE);
+        }
+    }
+    if (g_desktop) SetWindowPos(g_desktop, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+}
+static void VdSyncSpaceSurfaces(int desk) {                      // 4.72.0: switch widgets, notes, icon visibility, panel & fence page per Space
+    int hi = VdHideIconsRaw(desk);
+    g_deskHideIcons = (g_vdCount >= 2 && hi == 1);
+    int wo = VdWidgetsOnRaw(desk);
+    g_widgetsOn = (g_vdCount >= 2 && (wo == 0 || wo == 1)) ? wo : g_widgetsGlobalOn;
+    if (g_deskGroup == 4 && g_vdCount >= 2) {
+        int dp = VdDeskPageRaw(desk);
+        if (dp >= 0 && dp < DESK_PAGES) g_deskPage = dp;
+    }
+    CwSyncDesktopVisibility();
+    NotesSyncDesktopVisibility();
+    LayoutIcons();
+    if (g_desktop) { EnsureSmtc(); InvalidateRect(g_desktop, nullptr, FALSE); }
+}
+static void VdRemapSurfacesOnClose(int closedDesk, int targetDesk) {
+    bool cwCh = false;
+    for (auto& c : g_cws) {
+        if (c.desk == closedDesk) { c.desk = targetDesk; g_cwDesk[c.file] = targetDesk; cwCh = true; }
+        else if (c.desk > closedDesk) { c.desk -= 1; g_cwDesk[c.file] = c.desk; cwCh = true; }
+    }
+    if (cwCh) CwSaveDesk();
+    bool nCh = false;
+    for (auto& n : g_notes) {
+        if (n.desk == closedDesk) { n.desk = targetDesk; nCh = true; }
+        else if (n.desk > closedDesk) { n.desk -= 1; nCh = true; }
+    }
+    if (nCh) NoteSave();
 }
 static void CwBuildWindows() {
     if (!g_inst) return;
@@ -18463,7 +18792,7 @@ static void SaveIconPos() {
 // Each group gets a header strip; click it (or the pile) to collapse the group into a stack and again to open it. Which stacks are closed is
 // remembered (DeskStacksClosed). In a grouped layout the icons are placed by the group, not by IconPos.
 static const int STACK_HDR_H = 30;
-static int g_deskGroup = 0;
+// g_deskGroup declared above with g_deskPage for VdSwitch/VdInit
 static std::set<std::wstring> g_stackClosed;       // "<mode>:<group>" the user closed
 static std::set<std::wstring> g_stackForced;       // opened by a click this session: never closed automatically to make room
 struct StackHdr { int mode, idx; std::wstring label; int count; RECT rc, pile; bool closed, autoClosed; int first; };
@@ -19045,6 +19374,7 @@ static void EnumHoldEnd(HWND owner) {
 }
 
 static int IconAt(int x, int y) {
+    if (g_deskHideIcons) return -1;                          // 4.72.0: icons hidden on this virtual desktop
     POINT p = { x, y };
     for (size_t i = 0; i < g_icons.size(); ++i) if (!g_icons[i].hid && PtInRect(&g_icons[i].rc, p)) return (int)i;
     return -1;
@@ -19671,6 +20001,7 @@ enum { ID_WP_CHANGE = 1, ID_WP_MODE0 = 10, ID_WP_SLIDE0 = 20, ID_WP_NEXT = 30, I
        ID_WP_GRAD0 = 348, ID_WP_GRAD_PICK = 354, ID_WP_GRAD_DIR0 = 356,    // 4.38.0: a gradient background
        ID_WP_FEED_REDDIT = 362, ID_WP_FEED_CUSTOM = 363, ID_WP_FEED_NEXT = 364, ID_WP_FEED_ROT0 = 366,   // 4.38.0: photos from a feed
        ID_WP_BING = 372,                                    // 4.48.0: Bing wallpaper of the day
+       ID_WP_LIVE0 = 380, ID_WP_APPLY_ALL = 386, ID_WP_RESET_SPACE = 387, ID_SPACE_ICONS = 388, // 4.72.0: per-desktop space options
        ID_ABOUT = 98, ID_EXIT = 99, ID_SHELL_BASE = 1000 };
 static const int g_slideOpts[5] = { 0, 1, 5, 15, 30 };
 
@@ -19710,11 +20041,21 @@ static void DesktopMenu(HWND h, POINT pt) {
         AppendMenuW(wm, MF_POPUP, (UINT_PTR)wmg, L"Gradient");
         AppendMenuW(wm, MF_POPUP, (UINT_PTR)wmf, L"Photos from a feed");
         AppendMenuW(wm, MF_STRING | (g_wallKind == 4 ? MF_CHECKED : 0), ID_WP_BING, L"Bing Wallpaper of the Day");
+        HMENU wml = CreatePopupMenu();
+        for (int i = 0; i < 5; ++i)
+            AppendMenuW(wml, MF_STRING | (g_liveWallMode == i ? MF_CHECKED : 0), ID_WP_LIVE0 + i, LiveWallModeName(i));
+        AppendMenuW(wm, MF_POPUP, (UINT_PTR)wml, L"Live wallpaper");
     }
     AppendMenuW(wm, MF_POPUP, (UINT_PTR)mm, L"Picture position");
     AppendMenuW(wm, MF_POPUP, (UINT_PTR)sm, L"Slideshow (images in same folder)");
     AppendMenuW(wm, MF_STRING, ID_WP_NEXT, L"Next wallpaper");
     AppendMenuW(wm, MF_SEPARATOR, 0, nullptr);
+    if (g_vdCount >= 2) {                                    // 4.72.0: per-desktop wallpaper management
+        AppendMenuW(wm, MF_STRING, ID_WP_APPLY_ALL, L"Apply this wallpaper to all desktops");
+        if (VdHasCustomWallpaper(g_vdCur))
+            AppendMenuW(wm, MF_STRING, ID_WP_RESET_SPACE, (L"Reset " + VdName(g_vdCur) + L" to global wallpaper").c_str());
+        AppendMenuW(wm, MF_SEPARATOR, 0, nullptr);
+    }
     if (g_deskGroup == 4) {                                // 4.34.0: one wallpaper per desktop page
         wchar_t b[64]; swprintf_s(b, L"Choose an image for page %d...", g_deskPage + 1);
         AppendMenuW(wm, MF_STRING, ID_PAGEWP_SET, b);
@@ -19742,6 +20083,8 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(m, MF_STRING, ID_TASKMGR, L"Task Manager");
     AppendMenuW(m, MF_STRING, ID_FM, (L"Open " + FileManagerName()).c_str());
     AppendMenuW(m, MF_STRING, ID_ARRANGE, L"Reset icon positions");
+    if (g_vdCount >= 2)
+        AppendMenuW(m, MF_STRING | (!g_deskHideIcons ? MF_CHECKED : 0), ID_SPACE_ICONS, (L"Show desktop icons (" + VdName(g_vdCur) + L")").c_str());
     {
         HMENU gm = CreatePopupMenu();
         static const wchar_t* gn[5] = { L"None", L"Kind (folders, documents, images ...)", L"Date modified", L"Date created", L"Fences (boxes you draw)" };
@@ -19864,6 +20207,17 @@ static void DesktopMenu(HWND h, POINT pt) {
     } else if (id == ID_WP_BING) {                              // 4.48.0: Bing wallpaper of the day
         g_wallKind = 4; g_wallFollow = false; WallKindSave();
         BingWallStart(); WallApply(h);
+    } else if (id >= ID_WP_LIVE0 && id < ID_WP_LIVE0 + 5) {     // 4.72.0: per-desktop live wallpaper
+        LiveWallSetMode(id - ID_WP_LIVE0);
+        if (g_vdCount >= 2) VdSetLiveWall(g_vdCur, g_liveWallMode);
+        else g_liveWallGlobalMode = g_liveWallMode;
+    } else if (id == ID_WP_APPLY_ALL) {
+        VdApplyWallpaperToAll(h);
+    } else if (id == ID_WP_RESET_SPACE) {
+        VdClearCustomWallpaper(g_vdCur);
+        ApplyDesktopWallpaper(g_vdCur);
+    } else if (id == ID_SPACE_ICONS) {
+        VdSetHideIcons(g_vdCur, !g_deskHideIcons);
     }
     else if (id == ID_PAGEWP_SET) {                        // 4.34.0: this page's own wallpaper
         std::wstring f;
@@ -20371,6 +20725,7 @@ static void DeskCreateWidgetOfKind(HWND owner, int kind, int style, bool hasRect
         CwWrite(fullPath, ini);
         g_cwPos[file] = std::make_pair(bx, by);
         g_cwSize[file] = std::make_pair(lw, lh);
+        if (g_vdCount >= 2) { g_cwDesk[file] = g_vdCur; CwSaveDesk(); }
         CwSavePos(); CwSaveSize();
         CwLoad(); ApplyWidgets();
         CwEdit(fullPath);
@@ -20446,6 +20801,7 @@ static void DeskCreateWidgetOfKind(HWND owner, int kind, int style, bool hasRect
     CwWrite(fullPath, ini);
     g_cwPos[file] = std::make_pair(bx, by);
     g_cwSize[file] = std::make_pair(lw, lh);
+    if (g_vdCount >= 2) { g_cwDesk[file] = g_vdCur; CwSaveDesk(); }
     CwSavePos();
     CwSaveSize();
     CwLoad();
@@ -20708,7 +21064,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     DrawTextC(g, g_apps[i].label, RGB(255, 255, 255), RectF((REAL)(tx + 4), (REAL)(ty + tileS - 22), (REAL)(tileS - 8), 18.f), 8.f, false, StringAlignmentNear);
                 }
             }
-            if (g_deskGroup == 4) for (auto& fe : g_fences) {   // 4.33.0: fence bodies - a translucent box with a grip in the corner
+            if (!g_deskHideIcons && g_deskGroup == 4) for (auto& fe : g_fences) {   // 4.33.0: fence bodies - a translucent box with a grip in the corner
                 if (fe.page != g_deskPage || fe.rolled) continue;
                 int fw = fe.rc.right - fe.rc.left, fh = fe.rc.bottom - fe.rc.top;
                 Color fc, fe2; FenceColors(fe, fc, fe2);          // 4.35.0: the theme's own, or the fence's
@@ -20717,7 +21073,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 Pen gp(Color(120, 255, 255, 255), 1.5f);
                 for (int k = 1; k <= 3; ++k) g.DrawLine(&gp, (INT)(fe.rc.right - 2 - 4 * k), (INT)(fe.rc.bottom - 2), (INT)(fe.rc.right - 2), (INT)(fe.rc.bottom - 2 - 4 * k));
             }
-            for (auto& hd : g_hdrs) {                      // stack headers: strip, chevron, and for a closed stack a pile of cards
+            if (!g_deskHideIcons) for (auto& hd : g_hdrs) {                      // stack headers: strip, chevron, and for a closed stack a pile of cards
                 int hw = hd.rc.right - hd.rc.left, hh = hd.rc.bottom - hd.rc.top;
                 { SolidBrush b(Color(130, 18, 18, 22)); g.FillRectangle(&b, (INT)hd.rc.left, (INT)hd.rc.top, (INT)hw, (INT)hh); }
                 { Pen p(Color(90, 255, 255, 255), 1.f); g.DrawRectangle(&p, (INT)hd.rc.left, (INT)hd.rc.top, (INT)(hw - 1), (INT)(hh - 1)); }
@@ -20734,7 +21090,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
             }
             g.SetSmoothingMode(SmoothingModeDefault);
-            for (size_t i = 0; i < g_icons.size(); ++i) {
+            if (!g_deskHideIcons) for (size_t i = 0; i < g_icons.size(); ++i) {
                 if (g_icons[i].hid) continue;
                 bool sel = g_icons[i].sel, hot = (int)i == g_hot;
                 if (sel || hot) {
@@ -20779,31 +21135,35 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
             }
         }
-        for (auto& d : g_icons)   // pass 2: icons (GDI)
-            if (d.icon && !d.hid) DrawIconEx(mem, d.rc.left + (CellW() - DeskIconPx()) / 2, d.rc.top + (g_metro ? 16 : 8), d.icon, DeskIconPx(), DeskIconPx(), 0, nullptr, DI_NORMAL);
-        for (auto& hd : g_hdrs)   // the icon on top of a closed stack
-            if (hd.closed && hd.first >= 0 && hd.first < (int)g_icons.size() && g_icons[hd.first].icon)
-                DrawIconEx(mem, hd.pile.left + 12 + (62 - 32) / 2, hd.pile.top + 14 + (54 - 32) / 2, g_icons[hd.first].icon, 32, 32, 0, nullptr, DI_NORMAL);
+        if (!g_deskHideIcons) {
+            for (auto& d : g_icons)   // pass 2: icons (GDI)
+                if (d.icon && !d.hid) DrawIconEx(mem, d.rc.left + (CellW() - DeskIconPx()) / 2, d.rc.top + (g_metro ? 16 : 8), d.icon, DeskIconPx(), DeskIconPx(), 0, nullptr, DI_NORMAL);
+            for (auto& hd : g_hdrs)   // the icon on top of a closed stack
+                if (hd.closed && hd.first >= 0 && hd.first < (int)g_icons.size() && g_icons[hd.first].icon)
+                    DrawIconEx(mem, hd.pile.left + 12 + (62 - 32) / 2, hd.pile.top + 14 + (54 - 32) / 2, g_icons[hd.first].icon, 32, 32, 0, nullptr, DI_NORMAL);
+        }
         {   // pass 3: labels
             Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-            for (auto& hd : g_hdrs) {
-                std::wstring lab = hd.closed ? hd.label : hd.label + L"  (" + std::to_wstring(hd.count) + L")";
-                RectF hr((REAL)hd.rc.left + 24, (REAL)hd.rc.top, (REAL)(hd.rc.right - hd.rc.left) - 28, (REAL)(hd.rc.bottom - hd.rc.top));
-                DrawTextC(g, lab, RGB(255, 255, 255), hr, 9.f, true, StringAlignmentNear);
-                if (hd.closed) {
-                    std::wstring n = std::to_wstring(hd.count) + (hd.count == 1 ? L" item" : L" items");
-                    DrawTextC(g, n, RGB(0, 0, 0), RectF((REAL)hd.pile.left + 5, (REAL)hd.pile.top + 77, (REAL)CellW() - 8, 18), 9.f, false, StringAlignmentCenter);
-                    DrawTextC(g, n, RGB(255, 255, 255), RectF((REAL)hd.pile.left + 4, (REAL)hd.pile.top + 76, (REAL)CellW() - 8, 18), 9.f, false, StringAlignmentCenter);
+            if (!g_deskHideIcons) {
+                for (auto& hd : g_hdrs) {
+                    std::wstring lab = hd.closed ? hd.label : hd.label + L"  (" + std::to_wstring(hd.count) + L")";
+                    RectF hr((REAL)hd.rc.left + 24, (REAL)hd.rc.top, (REAL)(hd.rc.right - hd.rc.left) - 28, (REAL)(hd.rc.bottom - hd.rc.top));
+                    DrawTextC(g, lab, RGB(255, 255, 255), hr, 9.f, true, StringAlignmentNear);
+                    if (hd.closed) {
+                        std::wstring n = std::to_wstring(hd.count) + (hd.count == 1 ? L" item" : L" items");
+                        DrawTextC(g, n, RGB(0, 0, 0), RectF((REAL)hd.pile.left + 5, (REAL)hd.pile.top + 77, (REAL)CellW() - 8, 18), 9.f, false, StringAlignmentCenter);
+                        DrawTextC(g, n, RGB(255, 255, 255), RectF((REAL)hd.pile.left + 4, (REAL)hd.pile.top + 76, (REAL)CellW() - 8, 18), 9.f, false, StringAlignmentCenter);
+                    }
+                }
+                for (auto& d : g_icons) {
+                    if (d.hid) continue;
+                    RectF lr((REAL)d.rc.left + 4, (REAL)d.rc.top + (g_metro ? 86 : 46), (REAL)CellW() - 8, 44);
+                    RectF sh = lr; sh.X += 1; sh.Y += 1;
+                    DrawTextC(g, d.name, RGB(0, 0, 0), sh, 9.f, false, StringAlignmentCenter, true);
+                    DrawTextC(g, d.name, RGB(255, 255, 255), lr, 9.f, false, StringAlignmentCenter, true);
                 }
             }
-            for (auto& d : g_icons) {
-                if (d.hid) continue;
-                RectF lr((REAL)d.rc.left + 4, (REAL)d.rc.top + (g_metro ? 86 : 46), (REAL)CellW() - 8, 44);
-                RectF sh = lr; sh.X += 1; sh.Y += 1;
-                DrawTextC(g, d.name, RGB(0, 0, 0), sh, 9.f, false, StringAlignmentCenter, true);
-                DrawTextC(g, d.name, RGB(255, 255, 255), lr, 9.f, false, StringAlignmentCenter, true);
-            }
-            if (!g_wall && g_icons.empty())
+            if (!g_wall && g_icons.empty() && !g_deskHideIcons)
                 DrawTextC(g, L"Right-click the desktop for wallpaper and options", C_MUTED, RectF(0, (REAL)r.bottom / 2, (REAL)r.right, 24), 11, false, StringAlignmentCenter);
         }
         {   // pass 4: desktop widgets (docked panel)
@@ -21032,15 +21392,15 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_deskGroup == 4 && (GetKeyState(VK_CONTROL) & 0x8000))
             SetDeskPage(h, (g_deskPage + ((short)HIWORD(w) > 0 ? DESK_PAGES - 1 : 1)) % DESK_PAGES);
         return 0;
-    case WM_MOUSEHWHEEL: {                                     // 4.45.0: horizontal gestures for virtual desktops
+    case WM_MOUSEHWHEEL: {                                     // 4.45.0 / 4.72.0: smooth debounced macOS horizontal gestures for Spaces
         if (g_vdCount > 1) {
             static int s_hwheelAccum = 0; static ULONGLONG s_hwheelTick = 0;
             ULONGLONG now = GetTickCount64();
             if (now - s_hwheelTick > 500) s_hwheelAccum = 0;
             s_hwheelTick = now;
             s_hwheelAccum += (short)HIWORD(w);
-            if (s_hwheelAccum >= WHEEL_DELTA) { VdSwitch((g_vdCur + 1) % g_vdCount); s_hwheelAccum = 0; }
-            else if (s_hwheelAccum <= -WHEEL_DELTA) { VdSwitch((g_vdCur + g_vdCount - 1) % g_vdCount); s_hwheelAccum = 0; }
+            if (s_hwheelAccum >= WHEEL_DELTA) { VdWheelSwitch(+1); s_hwheelAccum = 0; }
+            else if (s_hwheelAccum <= -WHEEL_DELTA) { VdWheelSwitch(-1); s_hwheelAccum = 0; }
         }
         return 0; }
     case WM_LBUTTONDBLCLK: {
@@ -23769,16 +24129,35 @@ static void VdCellMenu(HWND h, int i, int screenX = INT_MIN) {              // r
     if (fg) fg = GetAncestor(fg, GA_ROOTOWNER);
     if (!fg || !g_vdOf.count(fg)) fg = g_vdLastFg[g_vdCur];          // the taskbar itself may hold the focus: use the window you had before
     bool canMove = fg && IsWindow(fg) && IsWindowVisible(fg) && g_vdOf.count(fg) && g_vdOf[fg] != i;
-    wchar_t t1[64], t2[80]; swprintf_s(t1, L"Switch to desktop %d", i + 1); swprintf_s(t2, L"Move the active window to desktop %d", i + 1);
+    wchar_t t1[80], t2[96]; swprintf_s(t1, L"Switch to %s", VdName(i).c_str()); swprintf_s(t2, L"Move the active window to %s", VdName(i).c_str());
+    bool iconsHiddenI = (VdHideIconsRaw(i) == 1);
+    int wOnI = VdWidgetsOnRaw(i);
+    bool widgetsShownI = (wOnI == 1) || (wOnI < 0 && g_widgetsGlobalOn != 0);
     HMENU m = CreatePopupMenu();
     AppendMenuW(m, MF_STRING | (i == g_vdCur ? MF_GRAYED : 0), 1, t1);
     AppendMenuW(m, MF_STRING | (canMove ? 0 : MF_GRAYED), 2, t2);
+    AppendMenuW(m, MF_STRING, 10, L"Rename this desktop...");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(m, MF_STRING, 3, L"Set wallpaper for this desktop...");
+    {
+        HMENU lm = CreatePopupMenu();
+        int curLw = VdLiveWallRaw(i);
+        AppendMenuW(lm, MF_STRING | (curLw < 0 ? MF_CHECKED : 0), 130, L"Follow global");
+        for (int k = 0; k < 5; ++k)
+            AppendMenuW(lm, MF_STRING | (curLw == k ? MF_CHECKED : 0), 131 + k, LiveWallModeName(k));
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)lm, L"Live wallpaper for this desktop");
+    }
+    AppendMenuW(m, MF_STRING, 11, L"Set accent colour for this desktop...");
+    AppendMenuW(m, MF_STRING | (!iconsHiddenI ? MF_CHECKED : 0), 12, L"Show desktop icons on this desktop");
+    AppendMenuW(m, MF_STRING | (widgetsShownI ? MF_CHECKED : 0), 13, L"Show docked widget panel on this desktop");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);                               // 4.31.0: this desktop's whole look
     AppendMenuW(m, MF_STRING, 4, L"Save this desktop's look as a profile...");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)VdProfileMenu(), L"Restore a look...");
     AppendMenuW(m, MF_STRING, 5, L"Reset this desktop's look");
     AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING | (g_vdCount >= VD_MAX ? MF_GRAYED : 0), 14, L"Add new desktop\tWin+Ctrl+D");
+    AppendMenuW(m, MF_STRING | (g_vdCount <= 1 ? MF_GRAYED : 0), 15, L"Close this desktop\tWin+Ctrl+F4");
+    AppendMenuW(m, MF_STRING | (g_vdSlideAnim ? MF_CHECKED : 0), 16, L"Smooth macOS slide animation");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildVdCountMenu(), L"Number of desktops");
     RECT cr = VdCell(i); POINT pt = { cr.left, 0 }; ClientToScreen(h, &pt);
     if (screenX != INT_MIN) pt.x = screenX;
@@ -23790,14 +24169,36 @@ static void VdCellMenu(HWND h, int i, int screenX = INT_MIN) {              // r
     DestroyMenu(m);
     if (c == 1) VdSwitch(i);
     else if (c == 2 && canMove) VdMoveWindow(fg, i);
-    else if (c == 3) {                                   // 4.30.0: per-desktop wallpaper
+    else if (c == 3) {                                   // 4.30.0 / 4.72.0: per-desktop wallpaper
         std::wstring f;
         if (PickFile(h, L"Images\0*.jpg;*.jpeg;*.png;*.bmp;*.gif\0All files\0*.*\0", f)) {
+            RegSetDword((L"VdWallKind" + std::to_wstring(i)).c_str(), 0);
             RegSetStr((L"VdWallpaper" + std::to_wstring(i)).c_str(), f);
             RegSetDword((L"VdWallpaperMode" + std::to_wstring(i)).c_str(), (DWORD)g_wallMode);
             if (i == g_vdCur) ApplyDesktopWallpaper(i);
         }
     }
+    else if (c == 10) {
+        std::wstring nm = VdName(i);
+        if (PromptText(h, L"Rename virtual desktop", L"Enter a name for this Space (shown in the Space HUD and Mission Control):", nm)) {
+            VdSetName(i, Trim(nm));
+            if (i == g_vdCur) VdHudShow(i);
+        }
+    }
+    else if (c == 11) {
+        COLORREF col = (VdAccentRaw(i) != 0xFFFFFFFF) ? (COLORREF)(VdAccentRaw(i) & 0xFFFFFF) : C_ACCENT;
+        if (PickColor(h, col)) {
+            RegSetDword((L"VdAccent" + std::to_wstring(i)).c_str(), (DWORD)col);
+            if (i == g_vdCur) ApplyDesktopAccent(i);
+        }
+    }
+    else if (c == 12) VdSetHideIcons(i, !iconsHiddenI);
+    else if (c == 13) { VdSetWidgetsOn(i, widgetsShownI ? 0 : 1); if (i == g_vdCur) VdSyncSpaceSurfaces(i); }
+    else if (c == 14) VdAddDesktop();
+    else if (c == 15) VdCloseDesktop(i);
+    else if (c == 16) { g_vdSlideAnim = !g_vdSlideAnim; RegSetDword(L"VdSlideAnim", g_vdSlideAnim ? 1 : 0); }
+    else if (c == 130) { VdSetLiveWall(i, -1); if (i == g_vdCur) ApplyDesktopWallpaper(i); }
+    else if (c >= 131 && c <= 135) { VdSetLiveWall(i, c - 131); if (i == g_vdCur) ApplyDesktopWallpaper(i); }
     else if (c == 4) VdProfileCmd(h, i, 4);                              // 4.31.0: save
     else if (c == 5) VdProfileCmd(h, i, 5);                              // reset
     else if (c >= 70 && c < 90) VdProfileCmd(h, i, c);                   // restore
@@ -31072,9 +31473,10 @@ static void VdProfileCmd(HWND h, int desk, int cmd) {
     }
     if (cmd == 5) {                                                    // back to the global look
         RegSetDword((L"VdAccent" + std::to_wstring(desk)).c_str(), 0xFFFFFFFF);
-        RegSetStr((L"VdWallpaper" + std::to_wstring(desk)).c_str(), L"");
-        RegSetDword((L"VdWallpaperMode" + std::to_wstring(desk)).c_str(), 0xFFFFFFFF);
-        if (desk == g_vdCur) { ApplyDesktopAccent(desk); ApplyDesktopWallpaper(desk); }
+        VdClearCustomWallpaper(desk);
+        RegSetDword((L"VdHideIcons" + std::to_wstring(desk)).c_str(), (DWORD)-1);
+        RegSetDword((L"VdWidgetsOn" + std::to_wstring(desk)).c_str(), (DWORD)-1);
+        if (desk == g_vdCur) { ApplyDesktopAccent(desk); ApplyDesktopWallpaper(desk); VdSyncSpaceSurfaces(desk); }
         return;
     }
     std::vector<std::wstring> names = RegGetMulti(L"VdProfiles");
@@ -34055,7 +34457,7 @@ static LRESULT CALLBACK SecProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEWHEEL: {
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &p);
         RECT r; GetClientRect(h, &r);
-        if (SecHitTest(s, p.x, p.y, r.right).vd >= 0) VdSwitch(g_vdCur + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1));
+        if (SecHitTest(s, p.x, p.y, r.right).vd >= 0) VdWheelSwitch(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : +1);
         return 0; }
     case WM_LBUTTONDBLCLK: {
         RECT r; GetClientRect(h, &r);
@@ -34707,18 +35109,18 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEWHEEL: {
         POINT p = { (short)LOWORD(l), (short)HIWORD(l) }; ScreenToClient(h, &p);
         RECT r; GetClientRect(h, &r);
-        if (VdHit(p.x, p.y) >= 0) { VdSwitch(g_vdCur + (GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : 1)); return 0; }
+        if (VdHit(p.x, p.y) >= 0) { VdWheelSwitch(GET_WHEEL_DELTA_WPARAM(w) > 0 ? -1 : +1); return 0; }
         if (RightHit(p.x, p.y, r.right) == 1) { VolChange((GET_WHEEL_DELTA_WPARAM(w) / WHEEL_DELTA) * 3); PollIndicators(false); }
         return 0; }
-    case WM_MOUSEHWHEEL: {                                     // 4.45.0: horizontal gestures for virtual desktops
+    case WM_MOUSEHWHEEL: {                                     // 4.45.0 / 4.72.0: smooth debounced macOS horizontal gestures for Spaces
         if (g_vdCount > 1) {
             static int s_hwheelAccum = 0; static ULONGLONG s_hwheelTick = 0;
             ULONGLONG now = GetTickCount64();
             if (now - s_hwheelTick > 500) s_hwheelAccum = 0;
             s_hwheelTick = now;
             s_hwheelAccum += (short)HIWORD(w);
-            if (s_hwheelAccum >= WHEEL_DELTA) { VdSwitch((g_vdCur + 1) % g_vdCount); s_hwheelAccum = 0; }
-            else if (s_hwheelAccum <= -WHEEL_DELTA) { VdSwitch((g_vdCur + g_vdCount - 1) % g_vdCount); s_hwheelAccum = 0; }
+            if (s_hwheelAccum >= WHEEL_DELTA) { VdWheelSwitch(+1); s_hwheelAccum = 0; }
+            else if (s_hwheelAccum <= -WHEEL_DELTA) { VdWheelSwitch(-1); s_hwheelAccum = 0; }
         }
         return 0; }
     case WM_LBUTTONDOWN: {
@@ -40750,6 +41152,79 @@ static int RunSelfTest() {
                 (aboveDesk ? L"z=above" : L"z=BEHIND"));
     }
 
+    // ---- 4.72.0: macOS-Style Smooth Virtual Desktops (Spaces) regression checks
+    STAdd(L"");
+    STAdd(L"4.72.0 macOS-Style Smooth Virtual Desktops (Spaces)");
+    {
+        // 1. Cubic ease-out curve accuracy
+        bool easeOk = (VdEaseOutCubic(0.0) == 0.0 && fabs(VdEaseOutCubic(0.5) - 0.875) < 1e-6 && VdEaseOutCubic(1.0) == 1.0);
+        STCheck(easeOk, L"Space slide cubic ease-out curve matches macOS deceleration (0 -> 0.875 -> 1)", L"");
+
+        // 2. Per-desktop wallpaper kind/color/gradient/live wallpaper isolation (non-destructive on slot 8)
+        int svVdCnt = g_vdCount, svVdCur = g_vdCur;
+        int svWk = g_wallKind, svGk = g_wallGlobalKind, svLw = g_liveWallMode, svGlw = g_liveWallGlobalMode;
+        COLORREF svWc = g_wallColor, svGwc = g_wallGlobalColor;
+        std::wstring svWp = g_wallPath, svGwp = g_wallGlobalPath;
+        int svWm = g_wallMode, svGwm = g_wallGlobalMode;
+
+        int oldK8 = VdWallKindRaw(8), oldLw8 = VdLiveWallRaw(8);
+        std::wstring oldP8 = VdWallpaperRaw(8);
+        int oldM8 = VdWallpaperModeRaw(8);
+        COLORREF oldC8 = VdWallColorRaw(8, RGB(0, 0, 0));
+
+        g_vdCount = 9; g_wallGlobalKind = 0; g_wallGlobalColor = RGB(0x1E, 0x1E, 0x1E); g_liveWallGlobalMode = 0;
+        g_wallKind = 1; g_wallColor = RGB(0x12, 0x44, 0x77); g_wallPath.clear();
+        VdSaveCurrentWallpaper(8);
+        VdSetLiveWall(8, 3); // Aurora Waves on Space 9
+        g_wallKind = 0; g_wallColor = RGB(0, 0, 0); g_liveWallMode = 0;
+        ApplyDesktopWallpaper(8);
+        bool wpIsoOk = (g_wallKind == 1 && g_wallColor == RGB(0x12, 0x44, 0x77) && g_liveWallMode == 3);
+        VdClearCustomWallpaper(8);
+        ApplyDesktopWallpaper(8);
+        bool wpFallbackOk = (g_wallKind == 0 && g_liveWallMode == 0);
+
+        // Restore slot 8 & globals
+        RegSetDword(L"VdWallKind8", (DWORD)oldK8);
+        RegSetStr(L"VdWallpaper8", oldP8);
+        RegSetDword(L"VdWallpaperMode8", (DWORD)oldM8);
+        RegSetDword(L"VdWallColor8", (DWORD)oldC8);
+        RegSetDword(L"VdLiveWall8", (DWORD)oldLw8);
+        g_vdCount = svVdCnt; g_vdCur = svVdCur;
+        g_wallKind = svWk; g_wallGlobalKind = svGk; g_liveWallMode = svLw; g_liveWallGlobalMode = svGlw;
+        g_wallColor = svWc; g_wallGlobalColor = svGwc; g_wallPath = svWp; g_wallGlobalPath = svGwp;
+        g_wallMode = svWm; g_wallGlobalMode = svGwm;
+        STCheck(wpIsoOk && wpFallbackOk, L"per-desktop wallpaper kind, color, live wallpaper, and global fallback",
+                (wpIsoOk ? L"iso=ok " : L"iso=FAIL ") + std::wstring(wpFallbackOk ? L"fallback=ok" : L"fallback=FAIL"));
+
+        // 3. Per-desktop floating widget & sticky note filtering + CwParseLine("desk=2")
+        int svCnt2 = g_vdCount, svCur2 = g_vdCur;
+        g_vdCount = 4; g_vdCur = 1;
+        CwWidget cwSticky = {}, cwSpace2 = {}, cwParsed = {};
+        cwSticky.on = true; cwSticky.desk = -1;
+        cwSpace2.on = true; cwSpace2.desk = 2;
+        CwParseLine(L"desk=2", cwParsed);
+        StickyNote snAll = {}, sn1 = {}, sn2 = {};
+        snAll.desk = -1; sn1.desk = 1; sn2.desk = 2;
+        bool filterOk = CwOnDesktop(cwSticky) && !CwOnDesktop(cwSpace2) && cwParsed.desk == 2 &&
+                        NoteOnDesktop(snAll) && NoteOnDesktop(sn1) && !NoteOnDesktop(sn2);
+        g_vdCur = 2;
+        filterOk = filterOk && CwOnDesktop(cwSpace2) && NoteOnDesktop(sn2) && !NoteOnDesktop(sn1);
+        g_vdCount = svCnt2; g_vdCur = svCur2;
+        STCheck(filterOk, L"per-desktop widgets & sticky notes isolate cleanly per Space and parse desk=<n>", L"");
+
+        // 4. Floating glass Space HUD renders cleanly via ULW_ALPHA
+        ULONG_PTR htok = 0; GdiplusStartupInput hgi; GdiplusStartup(&htok, &hgi, nullptr);
+        WNDCLASSEXW hwc = {}; hwc.cbSize = sizeof(hwc); hwc.lpfnWndProc = VdHudProc;
+        hwc.hInstance = g_inst; hwc.lpszClassName = CLS_VDHUD; RegisterClassExW(&hwc);
+        HWND hh = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLS_VDHUD, L"", WS_POPUP,
+                                  -3200, -3200, Sc(240), Sc(60), nullptr, nullptr, g_inst, nullptr);
+        g_vdHudDesk = 0; g_vdHudLastUlwOk = false;
+        if (hh) { VdHudRender(hh, 240); DestroyWindow(hh); }
+        UnregisterClassW(CLS_VDHUD, g_inst);
+        GdiplusShutdown(htok);
+        STCheck(g_vdHudLastUlwOk, L"macOS floating glass Space HUD renders cleanly via UpdateLayeredWindow(ULW_ALPHA)", L"");
+    }
+
     STAdd(L"");
     STAdd(g_stFail ? L"RESULT: FAILED - see the [FAIL] lines above" : L"RESULT: all checks passed");
     STEmit();
@@ -40848,6 +41323,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_wallGradA = RegGetColor(L"WallGradA", g_wallGradA);
     g_wallGradB = RegGetColor(L"WallGradB", g_wallGradB);
     g_wallGradDir = (int)RegGetDword(L"WallGradDir", 0); if (g_wallGradDir < 0 || g_wallGradDir > 2) g_wallGradDir = 0;
+    g_wallGlobalKind = g_wallKind; g_wallGlobalColor = g_wallColor;
+    g_wallGlobalGradA = g_wallGradA; g_wallGlobalGradB = g_wallGradB; g_wallGlobalGradDir = g_wallGradDir;
     g_wallFeed = RegGetStr(L"WallFeed");
     g_slideMin = (int)RegGetDword(L"SlideshowMinutes", 0);
     g_barTop = RegGetDword(L"BarTop", 0) != 0;
@@ -40887,6 +41364,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_autoMuteLock = RegGetDword(L"AutoMuteLock", 0) != 0;                 // 4.66.0: auto-mute on lock
     g_liveWallMode = (int)RegGetDword(L"LiveWallMode", 0);                 // 4.68.0: procedural live wallpaper
     if (g_liveWallMode < 0 || g_liveWallMode > 4) g_liveWallMode = 0;
+    g_liveWallGlobalMode = g_liveWallMode;                                 // 4.72.0: global fallback for per-desktop live wallpaper
+    g_vdSlideAnim = RegGetDword(L"VdSlideAnim", 1) != 0;                   // 4.72.0: macOS horizontal slide Space transition
+    g_vdHudOn = RegGetDword(L"VdHud", 1) != 0;                             // 4.72.0: floating glass Space indicator pill HUD
     g_clipAutoExpire = RegGetDword(L"ClipAutoExpire", 0) != 0;             // 4.68.0: clipboard auto-expire guard
     g_triggersOn = RegGetDword(L"AutoTriggers", 0) != 0;                   // 4.68.0: context auto-triggers
     g_ecoIdle = RegGetDword(L"EcoIdle", 1) != 0;                           // 4.70.0: idle power-saver mode
@@ -40900,6 +41380,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     ClipLoad();                            // clipboard history (text, files and pictures) from the last session
     LangLoad();                            // UI language (English / Chinese)
     LoadWidgets();                         // desktop widget panel settings (clock / system stats / dock)
+    g_widgetsGlobalOn = g_widgetsOn;       // 4.72.0: global fallback for per-desktop widget panel toggle
     CwLoad();                              // 4.23.0: the user's own widget skins, one .ini per card
     LoadStartIcon();                       // start button icon: Windows logo / picture
     g_updateCheck = RegGetDword(L"UpdateCheck", 1) != 0; g_updateUrl = RegGetStr(L"UpdateUrl");   // update check (on by default since 4.53)
@@ -41034,6 +41515,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     while (GetMessageW(&msg, nullptr, 0, 0)) { SoReset(); TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     NoteShutDown();                                        // 4.20.0: the text of every open note goes to the registry
+    VdSlideStop();                                         // 4.72.0: clean up Space slide overlay if active
     if (!g_restart) WinFxRestoreAll();                     // 4.20.0: no window keeps a layer bit we added
     if (!g_restart) VdRestoreAll();                          // leaving the shell: every hidden window comes back (a restart keeps the desktops)
     if (g_kbHook) UnhookWindowsHookEx(g_kbHook);
