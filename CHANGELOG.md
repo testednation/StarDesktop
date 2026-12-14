@@ -1,5 +1,16 @@
 # StarDesktop changelog
 
+## 4.71.0
+- **Zero-Freeze Search Overhaul (Eliminated UI-Thread Disk I/O & Lock Contention):**
+  - **Zero `GetFileAttributesW` on MFT Search Hits & Launcher Open:** `MakeResultFromPath()` now skips synchronous disk/network attribute probes whenever folder state is already provided by the MFT index, and empty-query recent items skip blocking UNC/disk probes.
+  - **100% Pure In-Memory `IconForPathFast()`:** Removed synchronous `SHGetFileInfoW` (`ExtIconFor` / `ExtIconIsGeneric`) from the UI thread; unseen extensions and per-file icons resolve asynchronously on `IconWorkerThread` (`WM_APP_ICONREADY`, with `SHGFI_USEFILEATTRIBUTES` fallback and shared extension caching).
+  - **Lock-Free MFT Cache Streaming & Zero Deep-Copy Volume Publish:** `MftBuildIndexAll()` now streams each volume to `mft.cache.tmp` completely outside `g_mftCs` and publishes volumes via O(1) `std::move` (eliminating multi-second lock holds from deep-copying `g_mftVols` or writing `mft.cache` under lock); `MftModeLabel()` uses non-blocking `TryEnterCriticalSection`.
+  - **Async UltraSearch / UltraFind Worker (`WM_APP_ULTRASEARCH`):** Moved `UltraSearchRun()` off the UI thread with instant generation cancellation so filename/regex/content-grep searches never freeze the UltraSearch window.
+  - **Reduced Keystroke Thrash:** `PlaceMenu()` skips redundant `SetWindowPos` calls when geometry is unchanged, and `StartPreview()` defers spawning preview threads while a file search is actively in flight.
+- **Drawn Floating Widgets & Dynamic Island Visibility Fix:**
+  - **Fixed `UpdateLayeredWindow` Returning `FALSE` (`SelectObject` Order Bug):** Both `SkinRender()` and `IslandRender()` previously deselected the 32-bit DIB from `mdc` (`SelectObject(mdc, old)`) *before* calling `UpdateLayeredWindow(..., ULW_ALPHA)`, causing `ULW_ALPHA` to fail and leaving drawn floating widgets 100% transparent/invisible. The DIB now remains selected during `UpdateLayeredWindow` with `Graphics::Flush(FlushIntentionSync)`.
+  - **Fixed Floating Widget Z-Order Trap Behind `g_desktop`:** Removed `SetWindowPos(hw, HWND_BOTTOM, ...)` from `SkinMakeWindow()` and `CwSetTopmost()`, made non-topmost floating widgets and Sticky Notes owned by `g_desktop`, rendered `SkinRender()` *before* `ShowWindow(SW_SHOWNOACTIVATE)`, and added `WM_WINDOWPOSCHANGING` to both `DeskProcImpl` and `SecWallProcImpl` pinning wallpaper windows strictly to `HWND_BOTTOM` so drawn widgets stay permanently visible above the desktop.
+
 ## 4.70.0
 - **UltraSearch & UltraFind Visual Search Suite (`:ultrasearch` / `:ultrafind`):**
   - **Multi-Column NTFS MFT Search Window (`:ultrasearch` / `:us`):** Live-as-you-type filename, wildcard, and **Regex (`std::wregex`)** search with clickable quick filter chips (`All`, `Docs`, `Images`, `Video`, `Audio`, `Code`, `Archives`, `Apps`, `Folders`, `>50MB`, `Today`), drive scope selector, sortable `Name / Folder / Size / Modified / Type` columns, right-click actions (Open, Folder, Copy Path, StarDrop Radar, LAN QR, Drop Shelf, 3-Pass Shred), and **One-Click CSV Export**.

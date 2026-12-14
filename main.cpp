@@ -290,6 +290,7 @@ static const UINT WM_APP_OCR_DONE  = WM_APP + 76;    // 4.65.0: background WinRT
 static const UINT WM_APP_PING_DONE = WM_APP + 77;    // 4.66.0: background ICMP ping completed (lparam = PingReport*)
 static const UINT WM_APP_EXPAND    = WM_APP + 78;    // 4.66.0: async text expander trigger (wparam = trigLen, lparam = std::wstring*)
 static const UINT WM_APP_ICONREADY = WM_APP + 79;    // 4.70.0: background icon worker finished resolving a per-file icon
+static const UINT WM_APP_ULTRASEARCH = WM_APP + 80;  // 4.71.0: async UltraSearch / UltraFind worker completed
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 static const UINT WM_APP_AUTOSEARCH = WM_APP + 32;   // Focus search edit and position cursor on launch
@@ -4155,36 +4156,41 @@ static std::wstring MftCacheFilePath() {
     return d + L"\\mft.cache";
 }
 
+static bool MftWriteAll(HANDLE f, const void* data, size_t bytes) {
+    const BYTE* p = (const BYTE*)data;
+    while (bytes > 0) {
+        DWORD chunk = (DWORD)imin(bytes, (size_t)(16 * 1024 * 1024));
+        DWORD bw = 0;
+        if (!WriteFile(f, p, chunk, &bw, nullptr) || bw == 0) return false;
+        p += bw; bytes -= bw;
+    }
+    return true;
+}
+
+static bool MftWriteVolToCache(HANDLE f, const MftVol& v) {
+    uint32_t letter = (uint32_t)v.letter, fromMft = v.fromMft ? 1u : 0u;
+    uint64_t jid = (uint64_t)v.journalId, usn = (uint64_t)v.nextUsn;
+    uint32_t nEnt = (uint32_t)v.entries.size();
+    uint32_t nName = (uint32_t)v.namePool.size();
+    uint32_t nLow  = (uint32_t)v.lowerPool.size();
+    return MftWriteAll(f, &letter, 4) && MftWriteAll(f, &fromMft, 4) && MftWriteAll(f, &jid, 8) && MftWriteAll(f, &usn, 8) &&
+           MftWriteAll(f, &nEnt, 4) && MftWriteAll(f, &nName, 4) && MftWriteAll(f, &nLow, 4) &&
+           (!nEnt  || MftWriteAll(f, v.entries.data(), (size_t)nEnt * sizeof(MftEntry))) &&
+           (!nName || MftWriteAll(f, v.namePool.data(), (size_t)nName * sizeof(wchar_t))) &&
+           (!nLow  || MftWriteAll(f, v.lowerPool.data(), (size_t)nLow * sizeof(wchar_t)));
+}
+
 static bool MftSaveCacheToPath(const std::wstring& path, const std::vector<MftVol>& vols) {
     if (path.empty() || vols.empty()) return false;
     std::wstring tmp = path + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
-    auto writeAll = [&](const void* data, size_t bytes) -> bool {
-        const BYTE* p = (const BYTE*)data;
-        while (bytes > 0) {
-            DWORD chunk = (DWORD)imin(bytes, (size_t)(16 * 1024 * 1024));
-            DWORD bw = 0;
-            if (!WriteFile(f, p, chunk, &bw, nullptr) || bw == 0) return false;
-            p += bw; bytes -= bw;
-        }
-        return true;
-    };
     const char magic[8] = { 'S','D','M','F','T','2',0,0 };
     uint32_t vCount = (uint32_t)vols.size();
-    bool ok = writeAll(magic, 8) && writeAll(&vCount, sizeof(vCount));
+    bool ok = MftWriteAll(f, magic, 8) && MftWriteAll(f, &vCount, sizeof(vCount));
     for (const auto& v : vols) {
         if (!ok) break;
-        uint32_t letter = (uint32_t)v.letter, fromMft = v.fromMft ? 1u : 0u;
-        uint64_t jid = (uint64_t)v.journalId, usn = (uint64_t)v.nextUsn;
-        uint32_t nEnt = (uint32_t)v.entries.size();
-        uint32_t nName = (uint32_t)v.namePool.size();
-        uint32_t nLow  = (uint32_t)v.lowerPool.size();
-        ok = writeAll(&letter, 4) && writeAll(&fromMft, 4) && writeAll(&jid, 8) && writeAll(&usn, 8) &&
-             writeAll(&nEnt, 4) && writeAll(&nName, 4) && writeAll(&nLow, 4) &&
-             (!nEnt  || writeAll(v.entries.data(), (size_t)nEnt * sizeof(MftEntry))) &&
-             (!nName || writeAll(v.namePool.data(), (size_t)nName * sizeof(wchar_t))) &&
-             (!nLow  || writeAll(v.lowerPool.data(), (size_t)nLow * sizeof(wchar_t)));
+        ok = MftWriteVolToCache(f, v);
     }
     CloseHandle(f);
     if (!ok) { DeleteFileW(tmp.c_str()); return false; }
@@ -4328,9 +4334,23 @@ static void MftBuildIndexAll() {
         }
     }
 
-    std::vector<MftVol> built;
+    // 4.71.0: Zero-lock-contention incremental publish + lock-free disk cache streaming.
+    // Never deep-copy MftVol or write mft.cache while holding g_mftCs!
     int nDirect = 0, nFallback = 0;
     size_t total = 0;
+    uint32_t publishedVols = 0;
+    std::wstring cachePath = MftCacheFilePath();
+    std::wstring cacheTmp = cachePath.empty() ? L"" : (cachePath + L".tmp");
+    HANDLE cf = INVALID_HANDLE_VALUE;
+    bool cacheOk = false;
+    if (!cacheTmp.empty()) {
+        cf = CreateFileW(cacheTmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (cf != INVALID_HANDLE_VALUE) {
+            const char magic[8] = { 'S','D','M','F','T','2',0,0 };
+            uint32_t zeroCnt = 0;
+            cacheOk = MftWriteAll(cf, magic, 8) && MftWriteAll(cf, &zeroCnt, sizeof(zeroCnt));
+        }
+    }
 
     wchar_t drives[512] = {};
     DWORD dn = GetLogicalDriveStringsW(512, drives);
@@ -4342,35 +4362,50 @@ static void MftBuildIndexAll() {
         MftVol vol;
         bool ok = false;
         if (isNtfs) ok = MftEnumVolume(letter, vol);
-        if (ok) { ++nDirect; total += vol.entries.size(); built.push_back(std::move(vol)); }
+        if (ok) { ++nDirect; total += vol.entries.size(); }
         else if (!g_evQuit) {
-            MftVol fb;
-            if (MftScanFallbackVolume(letter, fb)) {
-                ++nFallback; total += fb.entries.size(); built.push_back(std::move(fb));
-            }
+            vol = MftVol();
+            ok = MftScanFallbackVolume(letter, vol);
+            if (ok) { ++nFallback; total += vol.entries.size(); }
         }
-        // Publish C: (first finished volume) immediately so full search is live without waiting for secondary drives
-        if (built.size() == 1 && !g_evQuit) {
-            EnterCriticalSection(&g_mftCs);
-            g_mftVols = built;
-            g_mftTotalCount = total;
-            g_mftDirectVols = nDirect;
-            g_mftFallbackVols = nFallback;
-            g_mftLastUsnPoll = GetTickCount64();
-            LeaveCriticalSection(&g_mftCs);
+        if (!ok || g_evQuit) continue;
+
+        // Stream this volume to mft.cache.tmp BEFORE acquiring g_mftCs (zero lock held during disk I/O!)
+        if (cacheOk && cf != INVALID_HANDLE_VALUE) {
+            if (!MftWriteVolToCache(cf, vol)) cacheOk = false;
         }
+
+        // Publish immediately in O(1) via std::move (microseconds, zero deep-copy)
+        std::vector<MftVol> dropOld;
+        EnterCriticalSection(&g_mftCs);
+        if (publishedVols == 0) g_mftVols.swap(dropOld);
+        g_mftVols.push_back(std::move(vol));
+        ++publishedVols;
+        g_mftTotalCount = total;
+        g_mftDirectVols = nDirect;
+        g_mftFallbackVols = nFallback;
+        g_mftLastUsnPoll = GetTickCount64();
+        LeaveCriticalSection(&g_mftCs);
+        // dropOld is destroyed OUTSIDE g_mftCs!
+    }
+
+    if (cf != INVALID_HANDLE_VALUE) {
+        if (cacheOk && !g_evQuit && publishedVols > 0) {
+            LARGE_INTEGER li = {}; li.QuadPart = 8;
+            if (!SetFilePointerEx(cf, li, nullptr, FILE_BEGIN) || !MftWriteAll(cf, &publishedVols, sizeof(publishedVols))) cacheOk = false;
+        } else {
+            cacheOk = false;
+        }
+        CloseHandle(cf);
+        if (cacheOk) MoveFileExW(cacheTmp.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING);
+        else DeleteFileW(cacheTmp.c_str());
     }
 
     DWORD elapsed = GetTickCount() - t0;
     EnterCriticalSection(&g_mftCs);
-    g_mftVols.swap(built);
-    g_mftTotalCount = total;
-    g_mftDirectVols = nDirect;
-    g_mftFallbackVols = nFallback;
     g_mftBuildMs = elapsed;
     g_mftFromCache = false;
     g_mftLastUsnPoll = GetTickCount64();
-    if (!g_evQuit && !g_mftVols.empty()) MftSaveCacheToPath(MftCacheFilePath(), g_mftVols);
     LeaveCriticalSection(&g_mftCs);
 
     InterlockedExchange(&g_mftReady, 1);
@@ -4379,10 +4414,14 @@ static void MftBuildIndexAll() {
 
 static std::wstring MftModeLabel() {
     MftEnsureCs();
-    EnterCriticalSection(&g_mftCs);
     size_t tot = g_mftTotalCount;
     int dv = g_mftDirectVols, fv = g_mftFallbackVols;
-    LeaveCriticalSection(&g_mftCs);
+    if (TryEnterCriticalSection(&g_mftCs)) {
+        tot = g_mftTotalCount;
+        dv = g_mftDirectVols;
+        fv = g_mftFallbackVols;
+        LeaveCriticalSection(&g_mftCs);
+    }
     wchar_t num[32]; swprintf_s(num, L"%zu", tot);
     if (g_mftIndexing && !g_mftReady) return L"indexing NTFS MFT...";
     if (dv > 0 && fv == 0) return L"NTFS MFT direct (" + std::wstring(num) + L" items)";
@@ -5349,6 +5388,7 @@ static void FreePreview() {
 // Builds the preview for the selected result. Items with no file behind them (commands, web, math)
 // are filled in at once; files and folders are loaded on a worker thread and arrive as WM_APP_PREVIEW.
 // The previous preview stays on screen until the new one is ready, so arrow-key scrolling does not flicker.
+static bool g_filePending = false;                   // a file search is running on the worker thread
 static void StartPreview() {
     if (g_menuWnd) KillTimer(g_menuWnd, 12);
     if (!PreviewOn() || g_resSel < 0 || g_resSel >= (int)g_results.size()) return;
@@ -5363,6 +5403,7 @@ static void StartPreview() {
         InvalidateRect(g_menuWnd, nullptr, FALSE);
         return;
     }
+    if (g_filePending) return;                       // 4.71.0: avoid spawning preview threads while search results are still in flight
     PrevJob* j = new PrevJob{ r.path, g_prevGen, r.kind == RK_FOLDER };
     HANDLE t = CreateThread(nullptr, 0, PreviewThread, j, 0, nullptr);
     if (t) CloseHandle(t); else delete j;
@@ -5372,7 +5413,7 @@ static void StartPreview() {
 static void SchedulePreview() {
     if (!g_menuWnd || !g_preview) return;
     ++g_prevGen;
-    SetTimer(g_menuWnd, 12, 120, nullptr);
+    SetTimer(g_menuWnd, 12, 220, nullptr);
 }
 
 // called from MenuProc when a worker thread finishes
@@ -10639,8 +10680,12 @@ static int MatchQuality(const std::wstring& nameLower, const std::wstring& qLowe
 static Result MakeResultFromPath(const std::wstring& p, int forceFolder = -1) {
     Result r = {};
     r.path = p;
-    DWORD a = GetFileAttributesW(p.c_str());
-    bool folder = forceFolder >= 0 ? forceFolder != 0 : (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY));
+    bool folder = forceFolder >= 0 ? (forceFolder != 0) : false;
+    if (forceFolder < 0) {
+        // 4.71.0: Only touch disk when caller did not already supply folder state from MFT!
+        DWORD a = GetFileAttributesW(p.c_str());
+        folder = (a != INVALID_FILE_ATTRIBUTES && (a & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    }
     std::wstring e = ExtOf(p);
     bool app = e == L".exe" || e == L".lnk" || e == L".bat" || e == L".cmd" || e == L".msc" || e == L".appref-ms" || e == L".com";
     r.kind = folder ? RK_FOLDER : (app ? RK_APP : RK_FILE);
@@ -10655,13 +10700,13 @@ static Result MakeResultFromPath(const std::wstring& p, int forceFolder = -1) {
 struct Scored { int q; int kindRank; DWORD run; size_t len; Result r; };
 
 static int g_searchSeq = 0, g_fileGen = 0;           // generation counter for file searches (stale replies are dropped)
-static bool g_filePending = false;                   // a file search is running on the worker thread
 static size_t g_webIdx = 0;                          // where file hits are inserted
 static bool g_deferEnter = false; static int g_deferMode = 0;     // Enter pressed while the file list was still loading
 static std::map<std::wstring, bool> g_seenKeys;
 static std::wstring g_qLowerCur; static std::vector<std::wstring> g_toksCur;
 
-// 4.69.0: Zero-disk-I/O fast icon lookup for search results so AcceptSearch/UpdateResults paint in < 2 ms.
+// 4.71.0: 100% pure O(1) in-memory icon lookup on UI thread — ZERO SHGetFileInfoW / disk / registry I/O!
+// Cache misses are resolved asynchronously by IconWorkerThread (WM_APP_ICONREADY).
 static HICON IconForPathFast(const std::wstring& path, bool isFolder, bool& needsReal) {
     needsReal = false;
     if (path.empty()) return LoadIconW(nullptr, IDI_APPLICATION);
@@ -10675,9 +10720,15 @@ static HICON IconForPathFast(const std::wstring& path, bool isFolder, bool& need
     }
     const wchar_t* pExt = PathFindExtensionW(path.c_str());
     std::wstring pure = (pExt && *pExt == L'.') ? Lower(pExt + 1) : Lower(pExt ? pExt : L"");
-    if (IconIsPerPathExt(pure) || ExtIconIsGeneric(pure)) needsReal = true;
-    HICON ic = !pure.empty() ? ExtIconFor(pure, true) : nullptr;
-    return ic ? ic : KindIcon(RK_FILE, true);
+    if (!pure.empty()) {
+        auto eit = g_extIconCache.find(L"L|" + pure);
+        if (eit != g_extIconCache.end() && eit->second) {
+            if (IconIsPerPathExt(pure)) needsReal = true;
+            return eit->second;
+        }
+    }
+    needsReal = true;
+    return IconIsPerPathExt(pure) ? KindIcon(RK_APP, true) : KindIcon(RK_FILE, true);
 }
 
 static void FillResultIcons(size_t from = 0) {
@@ -10705,7 +10756,14 @@ static void UpdateResults() {
     g_filePending = false; g_webIdx = 0;
     const std::wstring q = g_query;
     if (q.empty()) {
-        if (g_launch) for (auto& p : g_recent) if (GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES) g_results.push_back(MakeResultFromPath(p));
+        // 4.71.0: Never block the UI thread probing stale/UNC recent paths via GetFileAttributesW!
+        if (g_launch) {
+            for (auto& p : g_recent) {
+                if (p.empty() || (p.size() >= 2 && p[0] == L'\\' && p[1] == L'\\')) continue;
+                int guessDir = ExtOf(p).empty() ? 1 : 0;
+                g_results.push_back(MakeResultFromPath(p, guessDir));
+            }
+        }
         FillResultIcons();
         if (g_launch && g_results.empty()) g_status = L"Type to search  |  > cmd  >> PowerShell   = math   ? web   : commands   #ff8800 colour   5 km to mi   100 usd to eur";
         return;
@@ -11452,11 +11510,22 @@ static void PlaceMenu(bool show) {
     else { x = 0; y = g_barTop ? TASKBAR_H : g_scrH - TASKBAR_H - h; }
     g_menuBaseX = x; g_menuBaseY = y;
     RECT er = EditRect();
-    SetWindowPos(g_edit, nullptr, er.left, er.top, er.right - er.left, er.bottom - er.top, SWP_NOZORDER | SWP_NOACTIVATE);
+    bool wantEditVis = !(g_xp && !g_launch && !ShowingResults());
+    static int s_lastX = INT_MIN, s_lastY = INT_MIN, s_lastW = -1, s_lastH = -1;
+    static RECT s_lastEr = { -1, -1, -1, -1 };
+    int my = y + MenuAnimOffset();
+    if (show || er.left != s_lastEr.left || er.top != s_lastEr.top || er.right != s_lastEr.right || er.bottom != s_lastEr.bottom) {
+        SetWindowPos(g_edit, nullptr, er.left, er.top, er.right - er.left, er.bottom - er.top, SWP_NOZORDER | SWP_NOACTIVATE);
+        s_lastEr = er;
+    }
     // 4.42.0: the XP menu has no search field while it is idle (the real one did not either); typing still
     // works - the field appears the moment the menu switches to its results view.
-    ShowWindow(g_edit, (g_xp && !g_launch && !ShowingResults()) ? SW_HIDE : SW_SHOW);
-    SetWindowPos(g_menuWnd, HWND_TOPMOST, x, y + MenuAnimOffset(), w, h, SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0));
+    if ((IsWindowVisible(g_edit) != FALSE) != wantEditVis)
+        ShowWindow(g_edit, wantEditVis ? SW_SHOW : SW_HIDE);
+    if (show || !IsWindowVisible(g_menuWnd) || x != s_lastX || my != s_lastY || w != s_lastW || h != s_lastH) {
+        SetWindowPos(g_menuWnd, HWND_TOPMOST, x, my, w, h, SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0));
+        s_lastX = x; s_lastY = my; s_lastW = w; s_lastH = h;
+    }
     InvalidateRect(g_menuWnd, nullptr, FALSE);
 }
 
@@ -15013,7 +15082,7 @@ static HWND NoteCreate(int idx) {                            // one window per n
     const StickyNote& n = g_notes[idx];
     HINSTANCE hi = (HINSTANCE)GetModuleHandleW(nullptr);
     HWND w = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_NOTE, L"", WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN,
-                             n.x, n.y, n.w, n.h, nullptr, nullptr, hi, (LPVOID)(intptr_t)idx);
+                             n.x, n.y, n.w, n.h, g_desktop, nullptr, hi, (LPVOID)(intptr_t)idx);
     g_noteWnd[idx] = w;
     if (w) {
         HWND ed = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", n.text.c_str(),
@@ -16214,6 +16283,12 @@ static void IslandRender(HWND h) {
                 }
             }
         }
+        // 4.71.0: dib MUST remain selected in mdc during UpdateLayeredWindow (deselecting before ULW causes ULW_ALPHA to fail!)
+        RECT wr; GetWindowRect(h, &wr);
+        POINT pos = { wr.left, wr.top }, src = { 0, 0 };
+        SIZE sz = { w, ht };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
         SelectObject(mdc, old);
 
         {
@@ -16230,12 +16305,6 @@ static void IslandRender(HWND h) {
                 SavePng(&bmp, shot);
             }
         }
-
-        RECT wr; GetWindowRect(h, &wr);
-        POINT pos = { wr.left, wr.top }, src = { 0, 0 };
-        SIZE sz = { w, ht };
-        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
         DeleteObject(dib);
     }
     DeleteDC(mdc);
@@ -17924,6 +17993,7 @@ static void CwSetStyle(int idx, int newStyle) {
     CwRenderFloating(idx);
     if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
 }
+static HWND SkinMakeWindow(int i);
 static void CwSetTopmost(int idx, bool onTop) {
     if (idx < 0 || idx >= (int)g_cws.size()) return;
     std::wstring path = CwDir() + L"\\" + g_cws[idx].file;
@@ -17946,8 +18016,11 @@ static void CwSetTopmost(int idx, bool onTop) {
     }
     g_cws[idx].topmost = onTop;
     if (g_cws[idx].wnd) {
-        SetWindowPos(g_cws[idx].wnd, onTop ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-        if (!onTop) SetWindowPos(g_cws[idx].wnd, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        // 4.71.0: Recreate cleanly so owner (g_desktop vs nullptr) and WS_EX_TOPMOST update without ever sinking behind g_desktop
+        HWND old = g_cws[idx].wnd;
+        g_cws[idx].wnd = nullptr;
+        DestroyWindow(old);
+        g_cws[idx].wnd = SkinMakeWindow(idx);
     }
 }
 static void CwDelete(int idx) {
@@ -18165,6 +18238,7 @@ static bool g_skinMove = false, g_skinMoved = false;
 static bool g_skinResize = false;                              // 4.25.0: the corner grip is being dragged
 static POINT g_skinOff = { 0, 0 }, g_skinDownPt = { 0, 0 };    // 4.67.0: 4px threshold so clicks never swallow as drags
 
+static bool g_skinLastUlwOk = false;                           // 4.71.0: tracks UpdateLayeredWindow success for self-test
 static void SkinRender(HWND h) {
     int idx = (int)(INT_PTR)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (idx < 0 || idx >= (int)g_cws.size()) return;
@@ -18188,7 +18262,15 @@ static void SkinRender(HWND h) {
           // Subtle bottom-right resize grip ticks so users immediately see floating widgets are resizable
           Pen gp(Color(90, 255, 255, 255), 1.2f);
           for (int k = 1; k <= 3; ++k)
-              g.DrawLine(&gp, w - Sc(4) - Sc(3) * k, ht - Sc(4), w - Sc(4), ht - Sc(4) - Sc(3) * k); }
+              g.DrawLine(&gp, w - Sc(4) - Sc(3) * k, ht - Sc(4), w - Sc(4), ht - Sc(4) - Sc(3) * k);
+          g.Flush(FlushIntentionSync); }
+        // 4.71.0: UpdateLayeredWindow MUST run while dib is STILL selected into mdc!
+        // Previously SelectObject(mdc, old) ran before ULW, causing ULW_ALPHA to fail and leaving drawn widgets 100% invisible.
+        RECT wr; GetWindowRect(h, &wr);
+        POINT pos = { wr.left, wr.top }, src = { 0, 0 };
+        SIZE sz = { w, ht };
+        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+        g_skinLastUlwOk = UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA) != FALSE;
         SelectObject(mdc, old);
         {   // ST_SKIN_SHOT=<file.png>: keep a picture of a floating skin, once, for eyeballing (like ST_WIDGET_SHOT)
             static bool dumped = false;
@@ -18199,11 +18281,6 @@ static void SkinRender(HWND h) {
                 SavePng(&bmp, shot);
             }
         }
-        RECT wr; GetWindowRect(h, &wr);
-        POINT pos = { wr.left, wr.top }, src = { 0, 0 };
-        SIZE sz = { w, ht };
-        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
         DeleteObject(dib);
     }
     DeleteDC(mdc);
@@ -18245,14 +18322,22 @@ static HWND SkinMakeWindow(int i) {
     RECT mr = MonRect(MonAt(pt));                                // a saved spot on a screen that is gone comes home
     x = imax(mr.left, imin(x, imax(mr.left, mr.right - w)));
     y = imax(mr.top,  imin(y, imax(mr.top,  mr.bottom - hh)));
+    // 4.71.0: Non-topmost floating widgets are owned by g_desktop so Win32 guarantees they ALWAYS stay above
+    // the desktop wallpaper window (never hidden behind g_desktop via HWND_BOTTOM!) while remaining below normal apps.
+    HWND owner = c.topmost ? nullptr : g_desktop;
     HWND hw = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | (c.topmost ? WS_EX_TOPMOST : 0), CLS_SKIN, L"", WS_POPUP,
-                              x, y, w, hh, nullptr, nullptr, g_inst, nullptr);
+                              x, y, w, hh, owner, nullptr, g_inst, nullptr);
     if (!hw) return nullptr;
     SetWindowLongPtrW(hw, GWLP_USERDATA, (LONG_PTR)i);
     SetTimer(hw, 1, 1000, nullptr);                              // the clock and the sources keep moving on their own
+    SkinRender(hw);                                              // populate 32-bit ARGB layered surface BEFORE showing
     ShowWindow(hw, SW_SHOWNOACTIVATE);
-    if (!c.topmost) SetWindowPos(hw, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-    SkinRender(hw);
+    if (c.topmost) {
+        SetWindowPos(hw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    } else {
+        if (g_desktop) SetWindowPos(g_desktop, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        SetWindowPos(hw, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
     return hw;
 }
 static void CwBuildWindows() {
@@ -18275,7 +18360,7 @@ static void CwRehomeAll() {                                  // 4.24.0: the scre
         int x = imax(mr.left, imin((int)wr.left, imax(mr.left, mr.right - w)));
         int y = imax(mr.top,  imin((int)wr.top,  imax(mr.top,  mr.bottom - hh)));
         if (x != (int)wr.left || y != (int)wr.top)
-            SetWindowPos(c.wnd, HWND_TOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
+            SetWindowPos(c.wnd, c.topmost ? HWND_TOPMOST : HWND_NOTOPMOST, x, y, 0, 0, SWP_NOSIZE | SWP_NOACTIVATE);
     }
 }
 static LRESULT CALLBACK SkinProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
@@ -20571,6 +20656,10 @@ static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
 
 static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_WINDOWPOSCHANGING: {                                 // 4.71.0: keep desktop wallpaper strictly at HWND_BOTTOM so floating widgets & sticky notes stay visible above it
+        WINDOWPOS* wp = (WINDOWPOS*)l;
+        if (wp && !(wp->flags & SWP_NOZORDER)) wp->hwndInsertAfter = HWND_BOTTOM;
+        return 0; }
     case WM_DPICHANGED: {
         g_dpiY = HIWORD(w);
         RECT* pr = (RECT*)l;
@@ -34017,6 +34106,10 @@ static HWND g_secBandWnd = nullptr;
 static POINT g_secBandA = { 0, 0 }, g_secBandB = { 0, 0 };
 static LRESULT CALLBACK SecWallProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_WINDOWPOSCHANGING: {                                 // 4.71.0: keep secondary wallpaper strictly behind floating widgets
+        WINDOWPOS* wp = (WINDOWPOS*)l;
+        if (wp && !(wp->flags & SWP_NOZORDER)) wp->hwndInsertAfter = HWND_BOTTOM;
+        return 0; }
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
     case WM_LBUTTONDOWN:
@@ -34980,17 +35073,29 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         return 0;
     case WM_APP_SEARCH: AcceptSearch((EvDone*)l); return 0;
-    case WM_APP_ICONREADY: {                                   // 4.70.0: background icon worker resolved a per-file icon
+    case WM_APP_ICONREADY: {                                   // 4.70.0 / 4.71.0: background icon worker resolved an icon
         IconReadyPkg* pkg = (IconReadyPkg*)l;
         if (pkg) {
             std::wstring key = L"L|" + Lower(pkg->path);
             if (!g_iconCache[key]) g_iconCache[key] = pkg->icon;
             else if (g_iconCache[key] != pkg->icon) DestroyIcon(pkg->icon);
             HICON ic = g_iconCache[key];
+            const wchar_t* pExt = PathFindExtensionW(pkg->path.c_str());
+            std::wstring pure = (pExt && *pExt == L'.') ? Lower(pExt + 1) : Lower(pExt ? pExt : L"");
+            if (!pure.empty() && !IconIsPerPathExt(pure)) {
+                std::wstring ekey = L"L|" + pure;
+                if (!g_extIconCache[ekey]) g_extIconCache[ekey] = ic;
+            }
             bool hit = false;
             for (auto& r : g_results) {
-                if (r.iconPending && _wcsicmp(r.path.c_str(), pkg->path.c_str()) == 0) {
-                    r.icon = ic; r.iconPending = false; hit = true;
+                if (r.iconPending) {
+                    bool match = (_wcsicmp(r.path.c_str(), pkg->path.c_str()) == 0);
+                    if (!match && !pure.empty() && !IconIsPerPathExt(pure)) {
+                        const wchar_t* rExt = PathFindExtensionW(r.path.c_str());
+                        std::wstring rPure = (rExt && *rExt == L'.') ? Lower(rExt + 1) : Lower(rExt ? rExt : L"");
+                        if (rPure == pure) match = true;
+                    }
+                    if (match) { r.icon = ic; r.iconPending = false; hit = true; }
                 }
             }
             delete pkg;
@@ -40576,6 +40681,73 @@ static int RunSelfTest() {
                 L"rapid Win re-open bypasses 250ms click debounce while taskbar click debounce stays active", L"");
         STCheck(editFallbackClose && menuFallbackClose,
                 L"direct VK_LWIN (edit) and VK_RWIN (menu) tap fallbacks close Start menu even without LL hook", L"");
+    }
+
+    // ---- 4.71.0: Zero-freeze search & drawn floating widget visibility/Z-order regression checks
+    STAdd(L"");
+    STAdd(L"4.71.0 Search Freeze & Drawn Widget Visibility");
+    {
+        // 1. MakeResultFromPath with forceFolder >= 0 must do ZERO disk/network I/O
+        ULONGLONG t0 = GetTickCount64();
+        Result rr = MakeResultFromPath(L"\\\\nonexistent-server-471\\share\\report.txt", 0);
+        ULONGLONG dtMr = GetTickCount64() - t0;
+        STCheck(rr.kind == RK_FILE && rr.name == L"report.txt" && dtMr < 50,
+                L"MakeResultFromPath skips GetFileAttributesW when forceFolder is provided",
+                std::to_wstring(dtMr) + L" ms");
+
+        // 2. IconForPathFast must be 100% pure O(1) memory lookup (no synchronous SHGetFileInfoW)
+        bool pend = false;
+        ULONGLONG t1 = GetTickCount64();
+        HICON fic = IconForPathFast(L"C:\\NonExistent\\probe_471.zz471unseen", false, pend);
+        ULONGLONG dtIc = GetTickCount64() - t1;
+        bool noSyncExt = (g_extIconCache.find(L"L|zz471unseen") == g_extIconCache.end());
+        STCheck(fic != nullptr && pend && noSyncExt && dtIc < 20,
+                L"IconForPathFast performs zero synchronous SHGetFileInfoW on UI thread",
+                std::to_wstring(dtIc) + L" ms");
+
+        // 3. Floating widget created via SkinMakeWindow must succeed UpdateLayeredWindow, be visible, owned by g_desktop, and ABOVE g_desktop
+        ULONG_PTR gtok = 0; GdiplusStartupInput gi; GdiplusStartup(&gtok, &gi, nullptr);
+        WNDCLASSEXW wcd = {}; wcd.cbSize = sizeof(wcd); wcd.lpfnWndProc = DeskProc;
+        wcd.hInstance = g_inst; wcd.lpszClassName = CLS_DESK; RegisterClassExW(&wcd);
+        WNDCLASSEXW wcs = {}; wcs.cbSize = sizeof(wcs); wcs.lpfnWndProc = SkinProc;
+        wcs.hInstance = g_inst; wcs.lpszClassName = CLS_SKIN; RegisterClassExW(&wcs);
+
+        HWND svDesk = g_desktop;
+        auto svCws = g_cws;
+        g_desktop = CreateWindowExW(WS_EX_TOOLWINDOW, CLS_DESK, L"", WS_POPUP | WS_VISIBLE,
+                                    -3200, -3200, 300, 200, nullptr, nullptr, g_inst, nullptr);
+        if (g_desktop) SetWindowPos(g_desktop, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        g_cws.clear();
+        CwWidget tw = {};
+        tw.file = L"test471.ini"; tw.name = L"Clock"; tw.on = true; tw.floatOn = true; tw.topmost = false;
+        tw.width = 220; tw.height = 100; tw.x = 40; tw.y = 40; tw.style = 1; tw.text = L"%time%";
+        g_cws.push_back(tw);
+
+        g_skinLastUlwOk = false;
+        HWND hw = SkinMakeWindow(0);
+        bool ulwOk = g_skinLastUlwOk;
+        bool visOk = hw && IsWindowVisible(hw) != FALSE;
+        bool ownerOk = hw && g_desktop && GetWindow(hw, GW_OWNER) == g_desktop;
+        bool aboveDesk = false;
+        if (hw && g_desktop) {
+            for (HWND cur = GetWindow(hw, GW_HWNDNEXT); cur; cur = GetWindow(cur, GW_HWNDNEXT)) {
+                if (cur == g_desktop) { aboveDesk = true; break; }
+            }
+        }
+        if (hw) DestroyWindow(hw);
+        if (g_desktop) DestroyWindow(g_desktop);
+        g_desktop = svDesk;
+        g_cws = svCws;
+        UnregisterClassW(CLS_SKIN, g_inst);
+        UnregisterClassW(CLS_DESK, g_inst);
+        GdiplusShutdown(gtok);
+
+        STCheck(ulwOk && visOk && ownerOk && aboveDesk,
+                L"drawn floating widget succeeds ULW_ALPHA, is visible, owned by desktop, and strictly above g_desktop",
+                std::wstring(ulwOk ? L"ulw=ok " : L"ulw=FAIL ") +
+                (visOk ? L"vis=ok " : L"vis=FAIL ") +
+                (ownerOk ? L"owner=ok " : L"owner=FAIL ") +
+                (aboveDesk ? L"z=above" : L"z=BEHIND"));
     }
 
     STAdd(L"");

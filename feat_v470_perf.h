@@ -71,6 +71,9 @@ static DWORD WINAPI IconWorkerProc(LPVOID) {
             SHFILEINFOW sfi = {};
             if (SHGetFileInfoW(path.c_str(), 0, &sfi, sizeof(sfi), SHGFI_ICON | SHGFI_LARGEICON) && sfi.hIcon) {
                 ic = sfi.hIcon;
+            } else if (SHGetFileInfoW(path.c_str(), FILE_ATTRIBUTE_NORMAL, &sfi, sizeof(sfi),
+                                      SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES) && sfi.hIcon) {
+                ic = sfi.hIcon;
             } else {
                 ExtractIconExW(path.c_str(), 0, &ic, nullptr, 1);
             }
@@ -470,10 +473,15 @@ static std::wstring UltraFmtFileTime(ULONGLONG ft64) {
     return b;
 }
 
+static volatile LONG g_usLatestGen = 0;
+
 static std::vector<UltraRow> UltraSearchRun(const std::wstring& nameQ, const std::wstring& contentQ,
-                                            int chip, wchar_t driveFilter, bool useRegex, DWORD& outMs) {
+                                            int chip, wchar_t driveFilter, bool useRegex, DWORD& outMs, int cancelGen = 0) {
     ULONGLONG t0 = GetTickCount64();
     std::vector<UltraRow> out;
+    auto cancelled = [&]() -> bool {
+        return cancelGen != 0 && InterlockedCompareExchange(&g_usLatestGen, 0, 0) != cancelGen;
+    };
     std::wstring nq = Trim(nameQ), cq = Trim(contentQ);
     std::wstring nql = Lower(nq);
     bool wantLarge = (chip == 9);
@@ -488,11 +496,11 @@ static std::vector<UltraRow> UltraSearchRun(const std::wstring& nameQ, const std
     ULONGLONG budget = cq.empty() ? 220ULL : 1200ULL;
     bool stop = false;
     for (const auto& vol : g_mftVols) {
-        if (stop) break;
+        if (stop || cancelled()) break;
         if (driveFilter && towupper(vol.letter) != towupper(driveFilter)) continue;
         const wchar_t* lpool = vol.lowerPool.c_str();
         for (size_t ei = 0; ei < vol.entries.size(); ++ei) {
-            if ((ei & 4095) == 0 && (GetTickCount64() - t0) >= budget) { stop = true; break; }
+            if ((ei & 4095) == 0 && (cancelled() || (GetTickCount64() - t0) >= budget)) { stop = true; break; }
             const MftEntry& e = vol.entries[ei];
             if (e.deleted || e.parentIdx == -2) continue;
             if (qSig && (e.sig & qSig) != qSig) continue;
@@ -584,14 +592,48 @@ static void UltraSortRows() {
     });
 }
 
+struct UltraJob {
+    int gen;
+    std::wstring nameQ, contentQ;
+    int chip;
+    wchar_t drive;
+    bool useRegex;
+};
+struct UltraDone {
+    int gen;
+    DWORD ms;
+    std::vector<UltraRow> rows;
+};
+static bool g_usBusy = false;
+
+static DWORD WINAPI UltraWorkerProc(LPVOID p) {
+    UltraJob* job = (UltraJob*)p;
+    if (!job) return 0;
+    if (InterlockedCompareExchange(&g_usLatestGen, 0, 0) == job->gen) {
+        auto* done = new UltraDone();
+        done->gen = job->gen;
+        done->rows = UltraSearchRun(job->nameQ, job->contentQ, job->chip, job->drive, job->useRegex, done->ms, job->gen);
+        HWND w = g_usWnd;
+        if (!w || !IsWindow(w) || InterlockedCompareExchange(&g_usLatestGen, 0, 0) != job->gen ||
+            !PostMessageW(w, WM_APP_ULTRASEARCH, 0, (LPARAM)done)) {
+            delete done;
+        }
+    }
+    delete job;
+    return 0;
+}
+
 static void UltraRunQueryNow() {
     if (!g_usWnd) return;
     wchar_t nb[256] = {}, cb[256] = {};
     if (g_usNameEdit) GetWindowTextW(g_usNameEdit, nb, 256);
     if (g_usContEdit) GetWindowTextW(g_usContEdit, cb, 256);
-    g_usRows = UltraSearchRun(nb, cb, g_usChip, g_usDrive, g_usRegex, g_usLastMs);
-    UltraSortRows();
-    g_usSel = 0; g_usScroll = 0;
+    int gen = (int)InterlockedIncrement(&g_usLatestGen);
+    g_usBusy = true;
+    auto* job = new UltraJob{ gen, nb, cb, g_usChip, g_usDrive, g_usRegex };
+    HANDLE th = CreateThread(nullptr, 0, UltraWorkerProc, job, 0, nullptr);
+    if (th) CloseHandle(th);
+    else { delete job; g_usBusy = false; }
     InvalidateRect(g_usWnd, nullptr, FALSE);
 }
 
@@ -648,6 +690,20 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == 1) { KillTimer(h, 1); UltraRunQueryNow(); }
         return 0;
+    case WM_APP_ULTRASEARCH: {
+        UltraDone* d = (UltraDone*)l;
+        if (d) {
+            if (d->gen == InterlockedCompareExchange(&g_usLatestGen, 0, 0)) {
+                g_usBusy = false;
+                g_usLastMs = d->ms;
+                g_usRows.swap(d->rows);
+                UltraSortRows();
+                g_usSel = 0; g_usScroll = 0;
+                InvalidateRect(h, nullptr, FALSE);
+            }
+            delete d;
+        }
+        return 0; }
     case WM_MOUSEWHEEL: {
         int d = (GET_WHEEL_DELTA_WPARAM(w) > 0) ? -3 : 3;
         g_usScroll = imax(0, imin(imax(0, (int)g_usRows.size() - 16), g_usScroll + d));
@@ -799,9 +855,13 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawTextC(g, pv, C_TEXT, RectF((REAL)(px + 8), 162.f, (REAL)(pw - 16), (REAL)(ph - 30)), 8.f, false, StringAlignmentNear, true);
             }
             // Footer status bar
-            wchar_t sb[192];
-            swprintf_s(sb, L"%zu results in %lu ms  ·  MFT index: %zu items   |   Double-click opens · Right-click actions · Esc closes",
-                       g_usRows.size(), (unsigned long)g_usLastMs, g_mftTotalCount);
+            wchar_t sb[220];
+            if (g_usBusy) {
+                swprintf_s(sb, L"Searching MFT index (%zu items)...   |   Esc closes", g_mftTotalCount);
+            } else {
+                swprintf_s(sb, L"%zu results in %lu ms  ·  MFT index: %zu items   |   Double-click opens · Right-click actions · Esc closes",
+                           g_usRows.size(), (unsigned long)g_usLastMs, g_mftTotalCount);
+            }
             DrawTextC(g, sb, C_MUTED, RectF(14.f, (REAL)(rc.bottom - 24), (REAL)rc.right - 28.f, 18.f), 8.f);
         }
         BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);

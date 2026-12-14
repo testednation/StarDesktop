@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0"><img src="https://img.shields.io/badge/release-v4.70.0-blue?style=flat-square" alt="Release v4.70.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0"><img src="https://img.shields.io/badge/release-v4.71.0-blue?style=flat-square" alt="Release v4.71.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.70.0`)
+## Download (`v4.71.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.70.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `31a2ac757d462f20bc34cefb9f9870cfad8710bc9631818acae77516d0d0d7b8` |
-| [`StarDesktop-Portable-4.70.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.70.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `467f2731b7f576ff51e461a252483a47a988085dbcd60543c0cc60056faca1d1` |
+| [`StarDesktop-Setup-4.71.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `1da7bd43ac2a4fdb03a583d2bde611ebd4bedeca0d8ba4c724e8ce42451f40c2` |
+| [`StarDesktop-Portable-4.71.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.71.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `4d01a6576674bd4febac9301e6a4fe56aa7259c4118bd1647fca33425542ef40` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -35,9 +35,9 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 ## Highlights
 
 - **Single Executable, Zero Runtime:** Pure Win32 + GDI+ with no .NET, Electron, WebView2, or third-party DLLs. Settings live in `HKCU\Software\StarDesktop`; logs and caches in `%LOCALAPPDATA%\StarDesktop`.
-- **Sub-Millisecond NTFS MFT Search, Persistent Disk Cache & UltraSearch / UltraFind (`4.61–4.70`):**
-  - Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`), caches it to `%LOCALAPPDATA%\StarDesktop\mft.cache` (~30 ms cold-boot restore + live `FSCTL_READ_USN_JOURNAL` catch-up), and uses a **64-bit char+bigram bloom pre-filter**, **bounded top-K zero-allocation scanning**, **cooperative keystroke cancellation**, **Prefix Frecency Memory**, and a **dedicated background icon worker thread** (`0 ms` UI-thread icon stall).
-  - **UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** Multi-column NTFS MFT & full-file content grep window with clickable filter chips (`All`, `Docs`, `Images`, `Video`, `Audio`, `Code`, `Archives`, `Apps`, `Folders`, `>50MB`, `Today`), Regex (`std::wregex`), UTF-8/UTF-16LE line-number + match-snippet preview, sortable columns, right-click actions, and one-click CSV export.
+- **Zero-Freeze NTFS MFT Search, Persistent Disk Cache & UltraSearch / UltraFind (`4.61–4.71`):**
+  - Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`), streams `mft.cache` to disk completely outside `g_mftCs` (~30 ms cold-boot restore + live `FSCTL_READ_USN_JOURNAL` catch-up + O(1) move volume publish), and uses a **64-bit char+bigram bloom pre-filter**, **bounded top-K zero-allocation scanning**, **cooperative keystroke cancellation**, **zero UI-thread disk/shell icon I/O** (`IconWorkerThread`), and **Prefix Frecency Memory**.
+  - **Async UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** Non-blocking background multi-column NTFS MFT & full-file content grep window with clickable filter chips (`All`, `Docs`, `Images`, `Video`, `Audio`, `Code`, `Archives`, `Apps`, `Folders`, `>50MB`, `Today`), Regex (`std::wregex`), UTF-8/UTF-16LE line-number + match-snippet preview, sortable columns, right-click actions, and one-click CSV export.
   - **Built-In Performance Profiler HUD (`:perf`), Idle Power-Saver (`:eco`) & EcoQoS (`:proclimit`):** Live search/paint/RAM/handle HUD with one-click RAM compaction, reusable desktop back-buffers, idle timer throttling, and Windows 11 EcoQoS process efficiency mode.
 - **Powerful Search & Launcher (`Alt+Space` / `Win+S` / `Win+Q`):**
   - Scoped instant prefixes: `f <q>` (folders), `d <q>` (user docs/downloads), `p <q>` (running processes + EcoQoS), `s <q>` (Windows & StarDesktop Settings), `b <q>` (browser bookmarks).
