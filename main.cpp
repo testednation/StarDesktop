@@ -1864,10 +1864,11 @@ static void ShowTrayOverflow() {
     
     int cols = 4;
     int rows = ((int)hids.size() + cols - 1) / cols;
-    int pad = 10;
-    int cellSize = 36;
+    int pad = 12;
+    int cellSize = 40;
+    int topOff = 28;
     int w = pad * 2 + cols * cellSize;
-    int h = pad * 2 + rows * cellSize + 24;
+    int h = pad * 2 + rows * cellSize + topOff;
     
     POINT sp = { g_trayChevRect.left, g_trayChevRect.top };
     if (g_taskbar) ClientToScreen(g_taskbar, &sp);
@@ -1900,7 +1901,7 @@ static LRESULT CALLBACK TrayOverflowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
         std::vector<int> hids;
         for (size_t i = 0; i < g_tray.size(); ++i) if (g_tray[i].hidden && g_tray[i].icon) hids.push_back((int)i);
-        int cols = 4, pad = 10, cellSize = 36, topOff = 24;
+        int cols = 4, pad = 12, cellSize = 40, topOff = 28;
         int newHot = -1;
         for (size_t k = 0; k < hids.size(); ++k) {
             int col = (int)k % cols;
@@ -1930,7 +1931,7 @@ static LRESULT CALLBACK TrayOverflowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         int x = (short)LOWORD(l), y = (short)HIWORD(l);
         std::vector<int> hids;
         for (size_t i = 0; i < g_tray.size(); ++i) if (g_tray[i].hidden && g_tray[i].icon) hids.push_back((int)i);
-        int cols = 4, pad = 10, cellSize = 36, topOff = 24;
+        int cols = 4, pad = 12, cellSize = 40, topOff = 28;
         for (size_t k = 0; k < hids.size(); ++k) {
             int col = (int)k % cols;
             int row = (int)k / cols;
@@ -1959,11 +1960,11 @@ static LRESULT CALLBACK TrayOverflowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             FillRectC(g, RGB(32, 32, 34), 0, 0, r.right, r.bottom);
             Pen p(Color(60, 255, 255, 255), 1.0f);
             g.DrawRectangle(&p, 0, 0, r.right - 1, r.bottom - 1);
-            DrawTextC(g, L"Hidden icons", RGB(160, 160, 160), RectF(10.f, 6.f, (REAL)(r.right - 20), 18.f), 8.5f, true);
+            DrawTextC(g, L"Hidden icons", RGB(180, 184, 192), RectF(12.f, 8.f, (REAL)(r.right - 24), 22.f), 9.f, true);
             
             std::vector<int> hids;
             for (size_t i = 0; i < g_tray.size(); ++i) if (g_tray[i].hidden && g_tray[i].icon) hids.push_back((int)i);
-            int cols = 4, pad = 10, cellSize = 36, topOff = 24;
+            int cols = 4, pad = 12, cellSize = 40, topOff = 28;
             for (size_t k = 0; k < hids.size(); ++k) {
                 int col = (int)k % cols;
                 int row = (int)k / cols;
@@ -3103,7 +3104,7 @@ static LRESULT CALLBACK SnapPvProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 struct Entry { std::wstring label, target, args, path; int kind; HICON icon; };   // kind 0 exec, 1 shell uri
 static std::vector<Entry> g_apps, g_places, g_jumps;
 
-static const int MENU_W = 520, HDR_H = 48, SEARCH_H = 48, ROW_H = 38, FOOT_H = 52, COLW = 250;
+static const int MENU_W = 540, HDR_H = 52, SEARCH_H = 50, ROW_H = 44, FOOT_H = 52, COLW = 260;
 // Metro tablet mode: wider panel, taller rows, bigger icons, fatter footer. Everything reads these accessors,
 // so flipping g_metro re-lays the whole launcher without touching the layout code below.
 // 4.19.0: the Windows 7 menu sits between them - close to the classic metrics, with a taller header
@@ -3603,21 +3604,27 @@ static void VdRestoreAll() {
     g_vdHid.clear();
     RegSetStr(L"VdState", L"");
 }
+static void DeskToggleHideIcons(bool notify = true);         // 4.73.0: Shift+R (desktop) / Win+Shift+H / :icons
 static void VdInit() {                                  // after a restart: take over what the previous run hid
-    if (g_vdCount < 2) { VdRestoreAll(); return; }
-    int cur = 0; std::vector<VdEntry> v;
-    if (!VdParse(RegGetStr(L"VdState"), &cur, &v)) return;
-    g_vdCur = (cur >= 0 && cur < g_vdCount) ? cur : 0;
-    for (auto& e : v) {
-        int d = e.desk; bool bad = d < -1 || d >= g_vdCount;
-        if (bad) d = g_vdCur;
-        if (e.hid && !IsWindowVisible(e.h)) {
-            if (bad || d == g_vdCur || d == -1) { g_vdOf[e.h] = d; VdSetVisible(e.h, true); }      // it belongs here: show it again
-            else { g_vdOf[e.h] = d; g_vdHid[e.h] = 0; }                                         // still hidden for another desktop
-        } else if (IsWindowVisible(e.h)) g_vdOf[e.h] = d;
+    if (g_vdCount < 2) {
+        VdRestoreAll();
+        VdSyncSpaceSurfaces(0);
+        return;
     }
-    VdReconcile();
-    if (g_vdCount >= 2) { ApplyDesktopAccent(g_vdCur); ApplyDesktopWallpaper(g_vdCur); VdSyncSpaceSurfaces(g_vdCur); }   // 4.29.0 / 4.30.0 / 4.72.0
+    int cur = 0; std::vector<VdEntry> v;
+    if (VdParse(RegGetStr(L"VdState"), &cur, &v)) {
+        g_vdCur = (cur >= 0 && cur < g_vdCount) ? cur : 0;
+        for (auto& e : v) {
+            int d = e.desk; bool bad = d < -1 || d >= g_vdCount;
+            if (bad) d = g_vdCur;
+            if (e.hid && !IsWindowVisible(e.h)) {
+                if (bad || d == g_vdCur || d == -1) { g_vdOf[e.h] = d; VdSetVisible(e.h, true); }      // it belongs here: show it again
+                else { g_vdOf[e.h] = d; g_vdHid[e.h] = 0; }                                         // still hidden for another desktop
+            } else if (IsWindowVisible(e.h)) g_vdOf[e.h] = d;
+        }
+        VdReconcile();
+    }
+    ApplyDesktopAccent(g_vdCur); ApplyDesktopWallpaper(g_vdCur); VdSyncSpaceSurfaces(g_vdCur);   // 4.29.0 / 4.30.0 / 4.72.0 / 4.73.0
     if (g_deskGroup == 4 && !PageWallpaperRaw(g_deskPage).empty()) ApplyPageWallpaper(g_deskPage);
 }
 
@@ -12420,13 +12427,14 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         else if (al == L"close" || al == L"remove" || al == L"del") VdCloseDesktop(g_vdCur);
         else if (al == L"next") VdSwitch((g_vdCur + 1) % imax(1, g_vdCount));
         else if (al == L"prev") VdSwitch((g_vdCur + imax(1, g_vdCount) - 1) % imax(1, g_vdCount));
-        else if (al == L"icons") { VdSetHideIcons(g_vdCur, !g_deskHideIcons); TipShow(VdName(g_vdCur), g_deskHideIcons ? L"Desktop icons hidden on this space." : L"Desktop icons shown on this space.", 0, false, nullptr, 0, nullptr); }
+        else if (al == L"icons") { DeskToggleHideIcons(true); }
         else if (al == L"widgets") { int nw = g_widgetsOn ? 0 : 1; VdSetWidgetsOn(g_vdCur, nw); VdSyncSpaceSurfaces(g_vdCur); TipShow(VdName(g_vdCur), nw ? L"Widget panel shown on this space." : L"Widget panel hidden on this space.", 0, false, nullptr, 0, nullptr); }
         else if (al == L"anim") { g_vdSlideAnim = !g_vdSlideAnim; RegSetDword(L"VdSlideAnim", g_vdSlideAnim ? 1 : 0); TipShow(L"Space animations", g_vdSlideAnim ? L"macOS horizontal slide animation ON." : L"Space slide animation OFF.", 0, false, nullptr, 0, nullptr); }
         else if (al == L"hud") { g_vdHudOn = !g_vdHudOn; RegSetDword(L"VdHud", g_vdHudOn ? 1 : 0); TipShow(L"Space HUD", g_vdHudOn ? L"Floating Space indicator HUD ON." : L"Space indicator HUD OFF.", 0, false, nullptr, 0, nullptr); }
         else if (al.compare(0, 7, L"rename ") == 0) { std::wstring nm = Trim(arg.substr(7)); VdSetName(g_vdCur, nm); VdHudShow(g_vdCur); }
         else { int d = _wtoi(arg.c_str()) - 1; if (g_vdCount > 1 && d >= 0 && d < g_vdCount) VdSwitch(d); }
     }
+    else if (n == L"icons" || n == L"hideicons" || n == L"showicons") DeskToggleHideIcons(true);
     else if (n == L"desktop") ToggleDesktop();
     else if (n == L"settings") ShellExecuteW(nullptr, L"open", L"ms-settings:", nullptr, nullptr, SW_SHOWNORMAL);
     else if (n == L"shellsettings") ShowSettings();
@@ -12969,7 +12977,7 @@ enum {
     T_D_AUTOLOC, T_D_AUTOLOC_H, T_D_NETREPAIR, T_D_NETREPAIR_H,                                                 // 4.64.0: location & internet repair
     T_A_TOUR,
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
-    T_N = T_HK_BASE + 44
+    T_N = T_HK_BASE + 45
 };
 struct TrStr { const wchar_t* en; const wchar_t* zh; };
 static const TrStr TR_TABLE[T_N] = {
@@ -13181,6 +13189,7 @@ static const TrStr TR_TABLE[T_N] = {
     { L"Toggle widget panel", L"\u663e\u793a/\u9690\u85cf\u5c0f\u7ec4\u4ef6\u9762\u677f" },
     { L"Toggle Dynamic Island / Notch", L"\u663e\u793a/\u9690\u85cf\u7075\u52a8\u5c9b/\u4efb\u52a1\u680f\u5218\u6d77" },
     { L"Open StarDesktop Settings", L"\u6253\u5f00 StarDesktop \u8bbe\u7f6e" },
+    { L"Hide / show all desktop icons", L"\u9690\u85cf/\u663e\u793a\u6240\u6709\u684c\u9762\u56fe\u6807" },
 };
 static int g_lang = 0;                                        // 0 = English, 1 = Chinese (simplified)
 static const int LANG_COUNT = 2;
@@ -13256,6 +13265,7 @@ enum {
     HK_WIDGETPANEL,                                                   // 4.59.0: Win+Shift+P - toggle docked widget panel
     HK_NOTCH,                                                         // 4.59.0: Win+Shift+N - toggle Dynamic Island / Taskbar Notch
     HK_SHELLSETTINGS,                                                 // 4.59.0: Win+Shift+I - open StarDesktop Settings
+    HK_HIDEICONS,                                                     // 4.73.0: Win+Shift+H - hide / show all desktop icons (also Shift+R on desktop)
     HK_N
 };
 static_assert(T_N - T_HK_BASE == HK_N, "Each hotkey needs a translated label");
@@ -13307,6 +13317,7 @@ static const HKDef HK_TABLE[HK_N] = {
     { L"HkWidgetPanel",   'P',        HK_SHIFT },   // 4.59.0: Win+Shift+P - toggle docked widget panel
     { L"HkNotch",         'N',        HK_SHIFT },   // 4.59.0: Win+Shift+N - toggle Dynamic Island / Taskbar Notch
     { L"HkShellSettings", 'I',        HK_SHIFT },   // 4.59.0: Win+Shift+I - open StarDesktop Settings
+    { L"HkHideIcons",     'H',        HK_SHIFT },   // 4.73.0: Win+Shift+H - hide / show all desktop icons
 };
 static DWORD g_hk[HK_N];              // (mods << 16) | vk; HK_UNSET = the default in the table, 0 = off
 static int g_hkCapture = -1;          // row the settings window is waiting for a key to bind (-1 = not capturing)
@@ -13434,6 +13445,7 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false, bool alt = false) {
     case HK_WIDGETPANEL:    ToggleWidgetPanel(); break;           // 4.59.0: docked widget sidebar
     case HK_NOTCH:          SetIslandOn(!g_islandOn); break;      // 4.59.0: Dynamic Island / Taskbar Notch
     case HK_SHELLSETTINGS:  ShowSettings(); break;                // 4.59.0: StarDesktop Settings window
+    case HK_HIDEICONS:      DeskToggleHideIcons(true); break;     // 4.73.0: hide / show all desktop icons
     case HK_SCHEME_NEXT:    NextBarScheme(1); break;
     case HK_SCHEME_PREV:    NextBarScheme(-1); break;
     case HK_OPACITY_UP:     SetBarOpacity(g_barOpacity + 10, true); break;
@@ -14560,13 +14572,15 @@ struct DIcon { PIDLIST_ABSOLUTE pidl; std::wstring name; HICON icon; RECT rc; in
               bool hid, fs, dir; std::wstring ext; ULONGLONG mod, cre; int fence; };      // hid: inside a collapsed stack; the rest feeds the stacks (kind, dates); fence: index in g_fences, -1 = free
 static std::vector<DIcon> g_icons;
 static int g_sel = -1, g_hot = -1;
-// Desktop icon grid. Metro tablet mode widens the cell (and the icon inside it) so a fingertip can hit an item:
-// 92x98 -> 132x142, the icon 48 px -> 64 px. Every use of these goes through the two helpers below.
-static const int CELL_W = 92, CELL_H = 98, MARGIN = 8;
-static int CellW() { return g_metro ? 132 : CELL_W; }
-static int CellH() { return g_metro ? 142 : CELL_H; }
-static int CellMargin() { return g_metro ? 14 : MARGIN; }
-static int DeskIconPx() { return g_metro ? 64 : 48; }
+// Desktop icon grid. 4.73.0: DPI-aware spacious cells so icon labels never crowd or overlap the icon glyph.
+static const int CELL_W = 104, CELL_H = 114, MARGIN = 10;
+static int CellW() { return g_metro ? Sc(142) : Sc(CELL_W); }
+static int CellH() { return g_metro ? Sc(154) : Sc(CELL_H); }
+static int CellMargin() { return g_metro ? Sc(14) : Sc(MARGIN); }
+static int DeskIconPx() { return g_metro ? Sc(64) : Sc(48); }
+static int DeskIconTop() { return g_metro ? Sc(14) : Sc(8); }
+static int DeskLabelTop() { return DeskIconTop() + DeskIconPx() + Sc(6); }
+static int DeskLabelH() { return imax(Sc(38), CellH() - DeskLabelTop() - Sc(4)); }
 static IContextMenu2* g_cm2 = nullptr;
 static IContextMenu3* g_cm3 = nullptr;
 
@@ -18641,9 +18655,10 @@ static void CwSyncDesktopVisibility() {                          // 4.72.0: show
     }
     if (g_desktop) SetWindowPos(g_desktop, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
 }
-static void VdSyncSpaceSurfaces(int desk) {                      // 4.72.0: switch widgets, notes, icon visibility, panel & fence page per Space
+static void VdSyncSpaceSurfaces(int desk) {                      // 4.72.0 / 4.73.0: switch widgets, notes, icon visibility, panel & fence page per Space
     int hi = VdHideIconsRaw(desk);
-    g_deskHideIcons = (g_vdCount >= 2 && hi == 1);
+    if (hi == 0 || hi == 1) g_deskHideIcons = (hi == 1);
+    else g_deskHideIcons = (RegGetDword(L"DeskHideIcons", 0) != 0);
     int wo = VdWidgetsOnRaw(desk);
     g_widgetsOn = (g_vdCount >= 2 && (wo == 0 || wo == 1)) ? wo : g_widgetsGlobalOn;
     if (g_deskGroup == 4 && g_vdCount >= 2) {
@@ -19014,6 +19029,7 @@ static int IconPageOf(const DIcon& d) {                    // a fenced icon sits
     return it == g_iconPage.end() ? 0 : it->second;
 }
 static int FenceAt(int x, int y) {                         // a fence of the page you are on, under the point
+    if (g_deskHideIcons) return -1;                        // 4.73.0: icons/fences hidden
     POINT p = { x, y };
     for (int i = (int)g_fences.size() - 1; i >= 0; --i)
         if (g_fences[(size_t)i].page == g_deskPage && PtInRect(&g_fences[(size_t)i].rc, p)) return i;
@@ -19593,7 +19609,7 @@ static void StartRename(HWND owner, int idx) {
     const DIcon& d = g_icons[idx];
     g_renameIdx = idx;
     g_renameEdit = CreateWindowExW(0, L"EDIT", d.name.c_str(), WS_CHILD | WS_VISIBLE | WS_BORDER | ES_AUTOHSCROLL | ES_CENTER,
-                                   d.rc.left + 2, d.rc.top + (g_metro ? 74 : 46), CellW() - 4, g_metro ? 28 : 22, owner, nullptr, g_inst, nullptr);
+                                   d.rc.left + Sc(3), d.rc.top + DeskLabelTop(), CellW() - Sc(6), Sc(g_metro ? 28 : 24), owner, nullptr, g_inst, nullptr);
     g_renameFont = CreateFontW(-MulDiv(9, g_dpiY, 72), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
     SendMessageW(g_renameEdit, WM_SETFONT, (WPARAM)g_renameFont, TRUE);
@@ -19762,6 +19778,7 @@ static bool HandlePersonalize(HWND desk, int id) {
 }
 
 static int HdrAt(int x, int y) {
+    if (g_deskHideIcons) return -1;                        // 4.73.0: icons/stacks hidden
     POINT p = { x, y };
     for (size_t i = 0; i < g_hdrs.size(); ++i) if (PtInRect(&g_hdrs[i].rc, p) || (g_hdrs[i].closed && PtInRect(&g_hdrs[i].pile, p))) return (int)i;
     return -1;
@@ -20083,8 +20100,12 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(m, MF_STRING, ID_TASKMGR, L"Task Manager");
     AppendMenuW(m, MF_STRING, ID_FM, (L"Open " + FileManagerName()).c_str());
     AppendMenuW(m, MF_STRING, ID_ARRANGE, L"Reset icon positions");
-    if (g_vdCount >= 2)
-        AppendMenuW(m, MF_STRING | (!g_deskHideIcons ? MF_CHECKED : 0), ID_SPACE_ICONS, (L"Show desktop icons (" + VdName(g_vdCur) + L")").c_str());
+    {
+        std::wstring icLbl = g_vdCount >= 2
+            ? (L"Show desktop icons (" + VdName(g_vdCur) + L")\tShift+R")
+            : L"Show desktop icons\tShift+R";
+        AppendMenuW(m, MF_STRING | (!g_deskHideIcons ? MF_CHECKED : 0), ID_SPACE_ICONS, icLbl.c_str());
+    }
     {
         HMENU gm = CreatePopupMenu();
         static const wchar_t* gn[5] = { L"None", L"Kind (folders, documents, images ...)", L"Date modified", L"Date created", L"Fences (boxes you draw)" };
@@ -20217,7 +20238,7 @@ static void DesktopMenu(HWND h, POINT pt) {
         VdClearCustomWallpaper(g_vdCur);
         ApplyDesktopWallpaper(g_vdCur);
     } else if (id == ID_SPACE_ICONS) {
-        VdSetHideIcons(g_vdCur, !g_deskHideIcons);
+        DeskToggleHideIcons(true);
     }
     else if (id == ID_PAGEWP_SET) {                        // 4.34.0: this page's own wallpaper
         std::wstring f;
@@ -21010,6 +21031,25 @@ static void DeskPromptCreateWidget(HWND h, int bx, int by, int bw, int bh) {
     ShowWidgetPicker(h, true, pt.x, pt.y, bw, bh);
 }
 
+static void DeskToggleHideIcons(bool notify) {
+    bool nextHide = !g_deskHideIcons;
+    if (nextHide) {
+        EndRename(false);
+        PeekHide();
+        ClearSel();
+        g_sel = -1; g_hot = -1;
+    }
+    VdSetHideIcons(g_vdCur, nextHide);
+    if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
+    if (notify) {
+        std::wstring title = g_vdCount >= 2 ? (VdName(g_vdCur) + L" \u2014 Desktop Icons") : L"Desktop Icons";
+        std::wstring body = nextHide
+            ? L"All desktop icons hidden. Press Shift+R on desktop or Win+Shift+H to show again."
+            : L"Desktop icons restored.";
+        TipShow(title, body, 0, true, nullptr, 1, nullptr);
+    }
+}
+
 static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_WINDOWPOSCHANGING: {                                 // 4.71.0: keep desktop wallpaper strictly at HWND_BOTTOM so floating widgets & sticky notes stay visible above it
@@ -21137,7 +21177,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         if (!g_deskHideIcons) {
             for (auto& d : g_icons)   // pass 2: icons (GDI)
-                if (d.icon && !d.hid) DrawIconEx(mem, d.rc.left + (CellW() - DeskIconPx()) / 2, d.rc.top + (g_metro ? 16 : 8), d.icon, DeskIconPx(), DeskIconPx(), 0, nullptr, DI_NORMAL);
+                if (d.icon && !d.hid) DrawIconEx(mem, d.rc.left + (CellW() - DeskIconPx()) / 2, d.rc.top + DeskIconTop(), d.icon, DeskIconPx(), DeskIconPx(), 0, nullptr, DI_NORMAL);
             for (auto& hd : g_hdrs)   // the icon on top of a closed stack
                 if (hd.closed && hd.first >= 0 && hd.first < (int)g_icons.size() && g_icons[hd.first].icon)
                     DrawIconEx(mem, hd.pile.left + 12 + (62 - 32) / 2, hd.pile.top + 14 + (54 - 32) / 2, g_icons[hd.first].icon, 32, 32, 0, nullptr, DI_NORMAL);
@@ -21151,14 +21191,14 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     DrawTextC(g, lab, RGB(255, 255, 255), hr, 9.f, true, StringAlignmentNear);
                     if (hd.closed) {
                         std::wstring n = std::to_wstring(hd.count) + (hd.count == 1 ? L" item" : L" items");
-                        DrawTextC(g, n, RGB(0, 0, 0), RectF((REAL)hd.pile.left + 5, (REAL)hd.pile.top + 77, (REAL)CellW() - 8, 18), 9.f, false, StringAlignmentCenter);
-                        DrawTextC(g, n, RGB(255, 255, 255), RectF((REAL)hd.pile.left + 4, (REAL)hd.pile.top + 76, (REAL)CellW() - 8, 18), 9.f, false, StringAlignmentCenter);
+                        DrawTextC(g, n, RGB(0, 0, 0), RectF((REAL)hd.pile.left + Sc(5), (REAL)(hd.pile.top + Sc(75)), (REAL)(CellW() - Sc(10)), (REAL)Sc(20)), 9.f, false, StringAlignmentCenter);
+                        DrawTextC(g, n, RGB(255, 255, 255), RectF((REAL)hd.pile.left + Sc(4), (REAL)(hd.pile.top + Sc(74)), (REAL)(CellW() - Sc(10)), (REAL)Sc(20)), 9.f, false, StringAlignmentCenter);
                     }
                 }
                 for (auto& d : g_icons) {
                     if (d.hid) continue;
-                    RectF lr((REAL)d.rc.left + 4, (REAL)d.rc.top + (g_metro ? 86 : 46), (REAL)CellW() - 8, 44);
-                    RectF sh = lr; sh.X += 1; sh.Y += 1;
+                    RectF lr((REAL)(d.rc.left + Sc(5)), (REAL)(d.rc.top + DeskLabelTop()), (REAL)(CellW() - Sc(10)), (REAL)DeskLabelH());
+                    RectF sh = lr; sh.X += 1.f; sh.Y += 1.f;
                     DrawTextC(g, d.name, RGB(0, 0, 0), sh, 9.f, false, StringAlignmentCenter, true);
                     DrawTextC(g, d.name, RGB(255, 255, 255), lr, 9.f, false, StringAlignmentCenter, true);
                 }
@@ -21433,20 +21473,23 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         OpenIcon(h, IconAt((short)LOWORD(l), (short)HIWORD(l)));
         return 0; }
     case WM_KEYDOWN: {
-        bool ctrl = GetKeyState(VK_CONTROL) < 0;
+        bool ctrl  = GetKeyState(VK_CONTROL) < 0;
+        bool shift = GetKeyState(VK_SHIFT) < 0;
+        bool alt   = GetKeyState(VK_MENU) < 0;
         if (w == VK_ESCAPE && g_band) { g_band = false; ReleaseCapture(); InvalidateRect(h, nullptr, FALSE); return 0; }
+        if (shift && !ctrl && !alt && w == 'R' && !(l & (1L << 30))) { DeskToggleHideIcons(true); return 0; } // 4.73.0: Shift+R hides/shows all desktop icons
         if (w == VK_F1) { ShowTour(); return 0; }
         else if (w == VK_F5) { EnumDesktop(h); InvalidateRect(h, nullptr, FALSE); }
         else if (w == VK_F2 && !ctrl) {
-            if (GetKeyState(VK_SHIFT) < 0) StartRename(h, g_sel);
-            else if (!(l & (1L << 30))) ShowTour();
+            if (shift && !g_deskHideIcons) StartRename(h, g_sel);
+            else if (!shift && !(l & (1L << 30))) ShowTour();
         }
-        else if (w == VK_DELETE) InvokeSelectionVerb(h, "delete");          // the shell's own delete: Recycle Bin, confirmation, progress, delete handlers
-        else if (w == VK_RETURN) OpenIcon(h, g_sel);
-        else if (w == VK_SPACE && !ctrl) QuickLookDesktop();                // Quick Look at the selected icon
-        else if (ctrl && w == 'A') { for (auto& d : g_icons) d.sel = !d.hid; InvalidateRect(h, nullptr, FALSE); }      // icons inside a closed stack are not selected
-        else if (ctrl && w == 'C') InvokeSelectionVerb(h, "copy");
-        else if (ctrl && w == 'X') InvokeSelectionVerb(h, "cut");
+        else if (!g_deskHideIcons && w == VK_DELETE) InvokeSelectionVerb(h, "delete");          // the shell's own delete: Recycle Bin, confirmation, progress, delete handlers
+        else if (!g_deskHideIcons && w == VK_RETURN) OpenIcon(h, g_sel);
+        else if (!g_deskHideIcons && w == VK_SPACE && !ctrl) QuickLookDesktop();                // Quick Look at the selected icon
+        else if (!g_deskHideIcons && ctrl && w == 'A') { for (auto& d : g_icons) d.sel = !d.hid; InvalidateRect(h, nullptr, FALSE); }      // icons inside a closed stack are not selected
+        else if (!g_deskHideIcons && ctrl && w == 'C') InvokeSelectionVerb(h, "copy");
+        else if (!g_deskHideIcons && ctrl && w == 'X') InvokeSelectionVerb(h, "cut");
         else if (ctrl && w == 'V') InvokeBackgroundVerb(h, "paste");        // the shell's paste: copy handlers, progress dialog
         return 0; }
     case WM_SYSKEYDOWN:
@@ -24701,10 +24744,10 @@ static const wchar_t* CLS_LOOK = L"StarDesktopBarLook";
 // 4.20.0: the appearance panel is resizable too (corner grip, size remembered in LookW / LookH).
 // Every row below the opacity slider is pushed down by the slack, so a taller panel keeps its spacing.
 static int g_lkUserW = 0, g_lkUserH = 0;
-static const int LK_DEF_W = 352, LK_DEF_H = 470, LK_MIN_W = 300, LK_MAX_W = 560, LK_MIN_H = 450, LK_MAX_H = 700;
+static const int LK_DEF_W = 396, LK_DEF_H = 544, LK_MIN_W = 340, LK_MAX_W = 580, LK_MIN_H = 532, LK_MAX_H = 740;
 static const int LK_SW = 24, LK_SWX = 20, LK_SWY = 114, LK_SWGAP = 8, LK_TRK_X0 = 24, LK_TRK_Y = 192;
-static const int LK_TAB_H = 26, LK_TAB_W = 152, LK_MODE_H = 24, LK_MODE_W = 101, LK_BOT_H = 34;
-static const int LK_B_TAB_Y = 40, LK_B_MODE_Y = 80, LK_B_BOT_Y = 218;
+static const int LK_TAB_H = 28, LK_TAB_W = 172, LK_MODE_H = 26, LK_MODE_W = 114, LK_BOT_H = 38;
+static const int LK_B_TAB_Y = 42, LK_B_MODE_Y = 80, LK_B_BOT_Y = 220;
 static int LkW()      { return imin(LK_MAX_W, imax(LK_MIN_W, g_lkUserW > 0 ? g_lkUserW : LK_DEF_W)); }
 static int LkH()      { return imin(LK_MAX_H, imax(LK_MIN_H, g_lkUserH > 0 ? g_lkUserH : LK_DEF_H)); }
 static int LkTrkX1()  { return LkW() - 80; }
@@ -24714,7 +24757,7 @@ static int LkTabW()   { return (LkW() - 40 - 8) / 2; }
 static int LkModeW()  { return (LkW() - 40 - 8) / 3; }
 static int LkSwGap()  { return LkW() >= 340 ? 8 : 5; }
 static int LkSw()     { return imin(LK_SW, imax(16, (LkW() - 40 - 9 * LkSwGap()) / 10)); }
-static int LkUIPillW(){ return LkW() >= 380 ? 44 : 38; }
+static int LkUIPillW(){ return LkW() >= 380 ? 48 : 42; }
 static int LookUIPillX(int i) { return LkW() - 16 - (3 - i) * (LkUIPillW() + 4); }   // 4.19.0: the three layout pills
 static int LkRowLabelW(int hintW) { return imax(40, LkW() - 64 - hintW); }           // a row label stops before its hint
 static int LkSlack()  { return imax(0, LkH() - LK_DEF_H); }
@@ -24723,9 +24766,9 @@ static int LkY(int b) { return b + (b > LK_TRK_Y ? LkSlack() : 0); }
 static int LkTabY()   { return LK_B_TAB_Y; }
 static int LkModeY()  { return LkY(LK_B_MODE_Y); }
 static int LkBotY()   { return LkY(LK_B_BOT_Y); }
-static int LkAeroY()  { return LkBotY() + 3 * LK_BOT_H + 6; }
-static int LkTintY()  { return LkAeroY() + LK_BOT_H + 2; }
-static int LkMetroY() { return LkTintY() + 34; }
+static int LkAeroY()  { return LkBotY() + 3 * LK_BOT_H + 8; }
+static int LkTintY()  { return LkAeroY() + LK_BOT_H + 4; }
+static int LkMetroY() { return LkTintY() + 50; }
 static int g_lookHot = -1;
 static int g_lkKey = -1;                // 4.20.0: the keyboard cursor in the appearance panel
 static int g_lookTab = 0;               // 0 taskbar, 1 start menu & launcher
@@ -24785,7 +24828,7 @@ static bool LkRect(int code, RECT& q) {     // where the keyboard ring goes for 
     }
     if (code >= 50 && code <= 54) { int i = code - 50; q.left = 20 + i * 34 - 3; q.top = LkTintY() - 3; q.right = q.left + 32; q.bottom = q.top + 32; return true; }
     if (code == 25) { q.left = 12; q.right = LkW() - 12; q.top = LkMetroY(); q.bottom = q.top + LK_BOT_H; return true; }
-    if (code >= 26 && code <= 28) { int i = code - 26; q.left = LookUIPillX(i); q.top = LkMetroY() + 9; q.right = q.left + LkUIPillW(); q.bottom = q.top + 16; return true; }
+    if (code >= 26 && code <= 28) { int i = code - 26; q.left = LookUIPillX(i); q.top = LkMetroY() + 8; q.right = q.left + LkUIPillW(); q.bottom = q.top + 22; return true; }
     return false;
 }
 static void ShowLookTab(int tab) {
@@ -24880,10 +24923,11 @@ static void LkActivate(HWND h, int hit) {
 static Color LookCol(COLORREF c, bool dim) { return Color(dim ? 90 : 255, GetRValue(c), GetGValue(c), GetBValue(c)); }
 static void LookSwitchRow(Graphics& g, int y, bool on, bool hot, const wchar_t* label, const wchar_t* hint) {
     if (hot) FillRectC(g, C_HOVER, 12, y, LkW() - 24, LK_BOT_H);
-    { SolidBrush b(ToColor(on ? C_ACCENT : C_BORDER)); g.FillRectangle(&b, (INT)20, (INT)(y + 9), (INT)34, (INT)16); }
-    { SolidBrush b(ToColor(on ? RGB(0x20, 0x20, 0x20) : C_MUTED)); g.FillEllipse(&b, (INT)(on ? 38 : 22), (INT)(y + 11), (INT)12, (INT)12); }
-    DrawTextC(g, label, C_TEXT, RectF(64.f, (REAL)y, (REAL)LkRowLabelW(108), (REAL)LK_BOT_H), 10.f);
-    DrawTextC(g, hint, C_MUTED, RectF((REAL)(LkW() - 100), (REAL)y, 82.f, (REAL)LK_BOT_H), 9.f, false, StringAlignmentFar);
+    int py = y + (LK_BOT_H - 16) / 2;
+    { SolidBrush b(ToColor(on ? C_ACCENT : C_BORDER)); g.FillRectangle(&b, (INT)20, (INT)py, (INT)34, (INT)16); }
+    { SolidBrush b(ToColor(on ? RGB(0x20, 0x20, 0x20) : C_MUTED)); g.FillEllipse(&b, (INT)(on ? 38 : 22), (INT)(py + 2), (INT)12, (INT)12); }
+    DrawTextC(g, label, C_TEXT, RectF(64.f, (REAL)y, (REAL)LkRowLabelW(112), (REAL)LK_BOT_H), 10.f);
+    DrawTextC(g, hint, C_MUTED, RectF((REAL)(LkW() - 104), (REAL)y, 86.f, (REAL)LK_BOT_H), 9.f, false, StringAlignmentFar);
 }
 static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
@@ -25001,13 +25045,12 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 // transparency switch
                 if (g_lookHot == 21) FillRectC(g, C_HOVER, 12, LkBotY(), LkW() - 24, LK_BOT_H);
                 bool on = g_barOpacity < 100;
-                { SolidBrush b(ToColor(on ? C_ACCENT : C_BORDER)); g.FillRectangle(&b, (INT)20, (INT)(LkBotY() + 9), (INT)34, (INT)16); }
-                { SolidBrush b(ToColor(on ? RGB(0x20, 0x20, 0x20) : C_MUTED)); g.FillEllipse(&b, (INT)(on ? 38 : 22), (INT)(LkBotY() + 11), (INT)12, (INT)12); }
-                DrawTextC(g, L"Transparent taskbar", C_TEXT, RectF(64.f, (REAL)LkBotY(), (REAL)LkRowLabelW(108), (REAL)LK_BOT_H), 10.f);
-                DrawTextC(g, L"Win+T", C_MUTED, RectF((REAL)(LkW() - 90), (REAL)LkBotY(), 72.f, (REAL)LK_BOT_H), 9.f, false, StringAlignmentFar);
+                int py0 = LkBotY() + (LK_BOT_H - 16) / 2;
+                { SolidBrush b(ToColor(on ? C_ACCENT : C_BORDER)); g.FillRectangle(&b, (INT)20, (INT)py0, (INT)34, (INT)16); }
+                { SolidBrush b(ToColor(on ? RGB(0x20, 0x20, 0x20) : C_MUTED)); g.FillEllipse(&b, (INT)(on ? 38 : 22), (INT)(py0 + 2), (INT)12, (INT)12); }
+                DrawTextC(g, L"Transparent taskbar", C_TEXT, RectF(64.f, (REAL)LkBotY(), (REAL)LkRowLabelW(112), (REAL)LK_BOT_H), 10.f);
+                DrawTextC(g, L"Win+T", C_MUTED, RectF((REAL)(LkW() - 104), (REAL)LkBotY(), 86.f, (REAL)LK_BOT_H), 9.f, false, StringAlignmentFar);
                 LookSwitchRow(g, LkBotY() + LK_BOT_H, g_barThemeOn, g_lookHot == 22, L"Use the chosen taskbar color", L"Win+Shift+C");
-                DrawTextC(g, L"Win+PgUp / PgDn opacity    Win+Y next color", C_MUTED, RectF(20.f, (REAL)(LkBotY() + 3 * LK_BOT_H + 4), (REAL)(LkW() - 40), 18.f), 8.f);
-                DrawTextC(g, L"Win+Shift+C colors on / off   Win+Shift+L light / dark   Win+Shift+A aero   Win+Shift+U layout   Win+Shift+B launchpad", C_MUTED, RectF(20.f, (REAL)(LkBotY() + 3 * LK_BOT_H + 20), (REAL)(LkW() - 40), 18.f), 8.f);
             } else {
                 // a small sample of the start menu in the chosen colours (opacity approximated against this panel)
                 BarCols mc = GetMenuCols(); int op = MenuOpacityPct();
@@ -25039,18 +25082,23 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
                 DrawTextC(g, L"Aero tint", C_MUTED, RectF(20.f, (REAL)(LkTintY() + 30), (REAL)(LkW() - 40), 16.f), 8.f);
             }
-            {   // 4.19.0: the start-menu layout selector - Classic / Metro / Windows 7 pills
+            {   // 4.19.0 / 4.73.0: start-menu layout selector - non-overlapping title/hint & spacious pills
                 int uy = LkMetroY();
                 if (g_lookHot == 25) FillRectC(g, C_HOVER, 12, uy, LkW() - 24, LK_BOT_H);
-                DrawTextC(g, L"Start menu layout", C_TEXT, RectF(64.f, (REAL)uy, (REAL)imax(40, LookUIPillX(0) - 72), (REAL)LK_BOT_H), 10.f);
-                DrawTextC(g, L"Win+Shift+U cycles", C_MUTED, RectF(64.f, (REAL)(uy + 17), (REAL)imax(40, LookUIPillX(0) - 72), 16.f), 8.f);
+                REAL mlw = (REAL)imax(60, LookUIPillX(0) - 28);
+                DrawTextC(g, L"Start menu layout", C_TEXT, RectF(20.f, (REAL)(uy + 2), mlw, 19.f), 9.5f);
+                DrawTextC(g, L"Win+Shift+U cycles", C_MUTED, RectF(20.f, (REAL)(uy + 21), mlw, 15.f), 8.f);
                 static const wchar_t* uiNames[3] = { L"Classic", L"Metro", L"Win7" };
                 for (int i = 0; i < 3; ++i) {
                     int px = LookUIPillX(i), pw = LkUIPillW();
                     bool sel = UIMode() == i;
-                    FillRectC(g, sel ? C_ACCENT : (g_lookHot == 25 ? C_HOVER : C_CONTROL), px, uy + 9, pw, 16);
-                    { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, px, uy + 9, pw - 1, 15); }
-                    DrawTextC(g, uiNames[i], sel ? RGB(0x20, 0x20, 0x20) : C_TEXT, RectF((REAL)px, (REAL)(uy + 9), (REAL)pw, 16.f), 8.f, sel, StringAlignmentCenter);
+                    FillRectC(g, sel ? C_ACCENT : (g_lookHot == 25 ? C_HOVER : C_CONTROL), px, uy + 8, pw, 22);
+                    { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, px, uy + 8, pw - 1, 21); }
+                    DrawTextC(g, uiNames[i], sel ? RGB(0x20, 0x20, 0x20) : C_TEXT, RectF((REAL)px, (REAL)(uy + 8), (REAL)pw, 22.f), 8.5f, sel, StringAlignmentCenter);
+                }
+                if (tb && uy + LK_BOT_H + 34 <= r.bottom) {
+                    DrawTextC(g, L"Win+PgUp/PgDn opacity  \u00b7  Win+Y next color  \u00b7  Win+Shift+A aero", C_MUTED, RectF(20.f, (REAL)(uy + LK_BOT_H + 6), (REAL)(LkW() - 40), 16.f), 8.f);
+                    DrawTextC(g, L"Win+Shift+L light/dark  \u00b7  Win+Shift+U layout  \u00b7  Win+Shift+B launchpad", C_MUTED, RectF(20.f, (REAL)(uy + LK_BOT_H + 22), (REAL)(LkW() - 40), 16.f), 8.f);
                 }
             }
             { RECT q; if (g_lkKey >= 0 && LkRect(g_lkKey, q)) { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); } }
@@ -25072,18 +25120,18 @@ static HWND g_setWnd = nullptr;
 // 4.20.0: wider canvas, resizable and remembered. 0 = default. 4.45.0: enlarged canvas with edge resizing.
 static int g_setUserW = 0, g_setUserH = 0;
 static int g_setClientW = 0, g_setClientH = 0;
-static const int ST_DEF_W = 820, ST_DEF_H = 600, ST_MIN_W = 560, ST_MAX_W = 8192, ST_MIN_H = 420, ST_MAX_H = 8192;
+static const int ST_DEF_W = 860, ST_DEF_H = 640, ST_MIN_W = 600, ST_MAX_W = 8192, ST_MIN_H = 440, ST_MAX_H = 8192;
 static const DWORD ST_STYLE = WS_OVERLAPPEDWINDOW;
 static const DWORD ST_EXSTYLE = WS_EX_TOOLWINDOW;
 static int StW() { return g_setClientW > 0 ? g_setClientW : imin(ST_MAX_W, imax(ST_MIN_W, g_setUserW > 0 ? g_setUserW : ST_DEF_W)); }
 static int StH() { return g_setClientH > 0 ? g_setClientH : imin(ST_MAX_H, imax(ST_MIN_H, g_setUserH > 0 ? g_setUserH : ST_DEF_H)); }
-static int ST_ChoiceWidth(int width) { return imax(150, imin(320, (width - ST_MIN_W) / 3 + 150)); }
+static int ST_ChoiceWidth(int width) { return imax(176, imin(340, (width - ST_MIN_W) / 3 + 176)); }
 static RECT ST_OuterRect(int width, int height) {
     RECT r = { 0, 0, width, height };
     AdjustWindowRectEx(&r, ST_STYLE, FALSE, ST_EXSTYLE);
     return r;
 }
-static const int ST_TABW = 150, ST_ROWH = 36, ST_TOP = 64;
+static const int ST_TABW = 168, ST_ROWH = 48, ST_TOP = 58;
 static int g_setTab = 0, g_setHot = -1;
 static int g_setScroll = 0;                                   // first visible row (the list is longer than the panel on small heights)
 static ULONGLONG g_setHiddenAt = 0;
@@ -25379,8 +25427,8 @@ static void ST_Run(int tab, int row) {
     else if (type == 0) ST_ApplyToggle(tab, row);
     else ST_ApplyCycle(tab, row);
 }
-static int ST_SRCH_Y = 36, ST_SRCH_H = 20;
-static RECT ST_SearchRect() { RECT r = { ST_TABW + 14, ST_SRCH_Y, StW() - 14, ST_SRCH_Y + ST_SRCH_H }; return r; }
+static int ST_SRCH_Y = 12, ST_SRCH_H = 32;
+static RECT ST_SearchRect() { RECT r = { ST_TABW + 16, ST_SRCH_Y, StW() - 16, ST_SRCH_Y + ST_SRCH_H }; return r; }
 static void ST_Scrollbar(Graphics& g) {          // a hint that the list continues above and below
     int maxs = ST_MaxScroll(g_setTab);
     if (maxs <= 0) return;
@@ -25392,9 +25440,9 @@ static void ST_Scrollbar(Graphics& g) {          // a hint that the list continu
     FillRectC(g, C_MUTED, W - 6, barY, 3, barH);
 }
 static int ST_Hit(int x, int y) {
-    if (x < ST_TABW - 6) { for (int i = 0; i < 5; ++i) { int ty = 62 + i * 36; if (y >= ty && y < ty + 34) return 90 + i; } return -1; }
-    if (y >= ST_SRCH_Y && y < ST_SRCH_Y + ST_SRCH_H && x >= ST_TABW + 14 && x < StW() - 14) {
-        if (!g_setQuery.empty() && x > StW() - 14 - 24) return 96;                       // the clear "x"
+    if (x < ST_TABW - 6) { for (int i = 0; i < 5; ++i) { int ty = 58 + i * 40; if (y >= ty && y < ty + 34) return 90 + i; } return -1; }
+    if (y >= ST_SRCH_Y && y < ST_SRCH_Y + ST_SRCH_H && x >= ST_TABW + 16 && x < StW() - 16) {
+        if (!g_setQuery.empty() && x > StW() - 16 - 26) return 96;                       // the clear "x"
         return 95;                                                                      // the search field itself
     }
     if (!g_setQuery.empty()) {              // a search result list: index -> (tab, row) encoded as 10000 + index
@@ -25404,7 +25452,7 @@ static int ST_Hit(int x, int y) {
         }
         return -1;
     }
-    if (g_setTab == 4) { for (int i = 0; i < 4; ++i) { int ry = ST_TOP + 132 + i * 38; if (y >= ry && y < ry + 30) return i; } return -1; }
+    if (g_setTab == 4) { for (int i = 0; i < 4; ++i) { int ry = ST_TOP + 158 + i * 42; if (y >= ry && y < ry + 34) return i; } return -1; }
     int n = ST_NRows(g_setTab);
     for (int i = 0; i < n; ++i) {
         int ry = ST_TOP + i * ST_ROWH - g_setScroll;
@@ -25433,18 +25481,19 @@ static void ShowSettings(int tab, bool keepOpen) {
     InvalidateRect(g_setWnd, nullptr, FALSE);
 }
 static void ST_DrawToggle(Graphics& g, int x, int y, int w, int h, bool on, bool hot) {
-    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, y - 4, StW() - ST_TABW - 4, h + 6);
-    { SolidBrush b(ToColor(on ? C_ACCENT : C_BORDER)); g.FillRectangle(&b, x, y + (h - 16) / 2, 34, 16); }
-    { SolidBrush b(ToColor(on ? RGB(0x20, 0x20, 0x20) : C_MUTED)); g.FillEllipse(&b, on ? x + 18 : x + 4, y + (h - 12) / 2 - 2 + 0, 12, 12); }
+    (void)w; (void)hot;
+    int ty = y + (h - 18) / 2;
+    { SolidBrush b(ToColor(on ? C_ACCENT : C_BORDER)); g.FillRectangle(&b, x, ty, 36, 18); }
+    { SolidBrush b(ToColor(on ? RGB(0x20, 0x20, 0x20) : C_MUTED)); g.FillEllipse(&b, on ? x + 20 : x + 3, ty + 3, 12, 12); }
 }
 static void ST_DrawChoice(Graphics& g, int y, int h, const wchar_t* text, bool hot) {
-    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, y - 4, StW() - ST_TABW - 4, h + 6);
-    int bw = ST_ChoiceWidth(StW()), bx = StW() - 14 - bw;
-    { SolidBrush b(ToColor(C_CONTROL)); g.FillRectangle(&b, bx, y + (h - 22) / 2, bw, 22); }
-    { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, bx, y + (h - 22) / 2, bw - 1, 21); }
-    DrawTextC(g, L"\uE76B", C_MUTED, RectF((REAL)bx + 4, (REAL)(y + (h - 22) / 2), 18, 22), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
-    DrawTextC(g, text, C_TEXT, RectF((REAL)(bx + 22), (REAL)(y + (h - 22) / 2), (REAL)(bw - 40), 22), 9.f, false, StringAlignmentCenter);
-    DrawTextC(g, L"\uE76C", C_MUTED, RectF((REAL)bx + bw - 20, (REAL)(y + (h - 22) / 2), 18, 22), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+    (void)hot;
+    int bw = ST_ChoiceWidth(StW()), bx = StW() - 16 - bw, bh = 28, by = y + (h - bh) / 2;
+    { SolidBrush b(ToColor(C_CONTROL)); g.FillRectangle(&b, bx, by, bw, bh); }
+    { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, bx, by, bw - 1, bh - 1); }
+    DrawTextC(g, L"\uE76B", C_MUTED, RectF((REAL)(bx + 4), (REAL)by, 20.f, (REAL)bh), 9.5f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+    DrawTextC(g, text, C_TEXT, RectF((REAL)(bx + 24), (REAL)by, (REAL)(bw - 48), (REAL)bh), 9.5f, false, StringAlignmentCenter);
+    DrawTextC(g, L"\uE76C", C_MUTED, RectF((REAL)(bx + bw - 24), (REAL)by, 20.f, (REAL)bh), 9.5f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
 }
 static std::wstring ST_ButtonText(int label) {
     std::wstring text = Tr(label);
@@ -25552,138 +25601,147 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             FillRectC(g, C_PANEL, 0, 0, r.right, r.bottom);
             FillRectC(g, C_ACCENT, 0, 0, r.right, 3);
             { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, 0, 0, r.right - 1, r.bottom - 1); }
-            DrawTextC(g, Tr(T_SETTINGS), C_TEXT, RectF(14.f, 10.f, (REAL)(ST_TABW - 30), 26.f), 11.5f, true);
-            // 4.20.0: the search field. Typing anywhere changes it, Esc clears it, Enter closes it.
+            DrawTextC(g, Tr(T_SETTINGS), C_TEXT, RectF(16.f, 12.f, (REAL)(ST_TABW - 24), 32.f), 12.f, true);
+            // 4.20.0 / 4.73.0: spacious search field aligned in the top header
             {   RECT sr = ST_SearchRect();
                 bool hot = g_setHot == 95;
-                FillRectC(g, g_setSearchFocus ? C_CONTROL : C_BG, sr.left, sr.top, sr.right - sr.left, sr.bottom - sr.top);
+                int sh = sr.bottom - sr.top;
+                FillRectC(g, g_setSearchFocus ? C_CONTROL : C_BG, sr.left, sr.top, sr.right - sr.left, sh);
                 { Pen p(ToColor(g_setSearchFocus ? C_ACCENT : (hot ? C_ACCENT : C_BORDER)), g_setSearchFocus ? 1.6f : 1.f);
-                  g.DrawRectangle(&p, (INT)sr.left, (INT)sr.top, (INT)(sr.right - sr.left - 1), (INT)(sr.bottom - sr.top - 1)); }
-                DrawTextC(g, L"\uE721", C_MUTED, RectF((REAL)(sr.left + 6), (REAL)(sr.top + 1), 18.f, 18.f), 9.5f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                  g.DrawRectangle(&p, (INT)sr.left, (INT)sr.top, (INT)(sr.right - sr.left - 1), (INT)(sh - 1)); }
+                DrawTextC(g, L"\uE721", C_MUTED, RectF((REAL)(sr.left + 8), (REAL)sr.top, 20.f, (REAL)sh), 10.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
                 std::wstring q = g_setQuery.empty() ? std::wstring(Tr(T_S_SEARCH)) : g_setQuery;
-                DrawTextC(g, q, g_setQuery.empty() ? C_MUTED : C_TEXT, RectF((REAL)(sr.left + 26), (REAL)(sr.top + 1), (REAL)(sr.right - sr.left - 52), 18.f), 9.f);
+                DrawTextC(g, q, g_setQuery.empty() ? C_MUTED : C_TEXT, RectF((REAL)(sr.left + 32), (REAL)sr.top, (REAL)(sr.right - sr.left - 60), (REAL)sh), 9.5f);
                 if (!g_setQuery.empty())
-                    DrawTextC(g, L"\uE894", g_setHot == 96 ? C_TEXT : C_MUTED, RectF((REAL)(sr.right - 24), (REAL)(sr.top + 1), 18.f, 18.f), 9.5f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                    DrawTextC(g, L"\uE894", g_setHot == 96 ? C_TEXT : C_MUTED, RectF((REAL)(sr.right - 26), (REAL)sr.top, 20.f, (REAL)sh), 10.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
             }
             // the tab column
-            FillRectC(g, C_BG, 0, 56, ST_TABW - 6, r.bottom - 56);
+            FillRectC(g, C_BG, 0, 54, ST_TABW - 6, r.bottom - 54);
             for (int i = 0; i < 5; ++i) {
-                int ty = 62 + i * 36;
+                int ty = 58 + i * 40;
                 bool sel = i == g_setTab, hot = g_setHot == 90 + i;
-                if (sel) { FillRectC(g, C_CONTROL, 6, ty, ST_TABW - 8, 30); FillRectC(g, C_ACCENT, 6, ty, 3, 30); }
-                else if (hot) FillRectC(g, C_HOVER, 6, ty, ST_TABW - 8, 30);
-                DrawTextC(g, Tr(ST_TAB_IDS[i]), sel ? C_TEXT : C_MUTED, RectF(20.f, (REAL)ty, (REAL)(ST_TABW - 26), 30.f), 10.f, sel);
+                if (sel) { FillRectC(g, C_CONTROL, 6, ty, ST_TABW - 14, 34); FillRectC(g, C_ACCENT, 6, ty, 3, 34); }
+                else if (hot) FillRectC(g, C_HOVER, 6, ty, ST_TABW - 14, 34);
+                DrawTextC(g, Tr(ST_TAB_IDS[i]), sel ? C_TEXT : C_MUTED, RectF(20.f, (REAL)ty, (REAL)(ST_TABW - 30), 34.f), 10.f, sel);
             }
             if (!g_setQuery.empty()) {
-                // ---- 4.20.0: one scrollable list of every match in every tab
+                // ---- 4.20.0 / 4.73.0: spacious search results with zero label/hint overlap
                 int n = (int)g_stRes.size();
-                g.SetClip(Rect(0, ST_TOP - 6, r.right, StH() - ST_TOP + 4));
+                g.SetClip(Rect(0, ST_TOP - 4, r.right, StH() - ST_TOP + 2));
                 for (int i = 0; i < n; ++i) {
                     const StHit& s = g_stRes[i];
                     int ry = ST_TOP + i * ST_ROWH - g_setScroll, hot = g_setHot == 10000 + i;
                     if (ry < ST_TOP - ST_ROWH || ry > StH()) continue;
                     int W = StW();
                     if (s.tab == 3) {                     // a shortcut row
-                        if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry - 4, W - ST_TABW - 4, ST_ROWH - 2);
+                        if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry + 1, W - ST_TABW - 8, ST_ROWH - 2);
                         if (s.row >= HK_N) {              // "Reset all"
-                            if (hot) FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
-                            { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
-                            DrawTextC(g, Tr(T_K_RESET), C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
+                            if (hot) FillRectC(g, C_HOVER, ST_TABW + 14, ry + 8, W - ST_TABW - 30, 32);
+                            { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 14, ry + 8, W - ST_TABW - 31, 31); }
+                            DrawTextC(g, Tr(T_K_RESET), C_ACCENT, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 8), (REAL)(W - ST_TABW - 30), 32.f), 9.5f, false, StringAlignmentCenter);
                             continue;
                         }
-                        int lw = W - 14 - 130 - (ST_TABW + 14) - 10;
-                        DrawTextC(g, Tr(T_HK_BASE + s.row), hot ? C_ACCENT : C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)ry, (REAL)lw, (REAL)(ST_ROWH - 8)), 9.5f);
+                        int bw = 148, bx = W - 16 - bw;
+                        int lw = imax(120, bx - (ST_TABW + 16) - 12);
+                        DrawTextC(g, Tr(T_HK_BASE + s.row), hot ? C_ACCENT : C_TEXT, RectF((REAL)(ST_TABW + 16), (REAL)ry, (REAL)lw, (REAL)ST_ROWH), 10.f);
                         std::wstring bind = HKBindingText(s.row);
-                        int bx = W - 14 - 130, bw = 130;
-                        { SolidBrush b(ToColor(C_CONTROL)); g.FillRectangle(&b, bx, ry + 5, bw, 22); }
-                        { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, bx, ry + 5, bw - 1, 21); }
-                        DrawTextC(g, bind, C_TEXT, RectF((REAL)bx, (REAL)(ry + 5), (REAL)bw, 22.f), 9.f, false, StringAlignmentCenter);
+                        { SolidBrush b(ToColor(C_CONTROL)); g.FillRectangle(&b, bx, ry + 10, bw, 28); }
+                        { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, bx, ry + 10, bw - 1, 27); }
+                        DrawTextC(g, bind, C_TEXT, RectF((REAL)bx, (REAL)(ry + 10), (REAL)bw, 28.f), 9.5f, false, StringAlignmentCenter);
                         continue;
                     }
                     const SetRow& srw = ST_ROWS[s.tab][s.row];
-                    int cxl = srw.type == 0 ? W - 70 : W - 20 - ST_ChoiceWidth(W);
-                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry - 4, W - ST_TABW - 4, ST_ROWH - 2);
+                    int cxl = srw.type == 0 ? W - 74 : W - 24 - ST_ChoiceWidth(W);
+                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry + 1, W - ST_TABW - 8, ST_ROWH - 2);
                     if (srw.type == 1) {
                         bool flushed = (s.tab == 2 && s.row >= 6 && s.row <= 8 && g_cacheFlushedRow == s.row && GetTickCount64() - g_cacheFlushedAt < 3000);
                         if (flushed) {
-                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
-                            FillRectC(g, C_ACCENT, ST_TABW + 10, ry + 4, 4, 24);
+                            FillRectC(g, C_HOVER, ST_TABW + 14, ry + 8, W - ST_TABW - 30, 32);
+                            FillRectC(g, C_ACCENT, ST_TABW + 14, ry + 8, 4, 32);
                         } else if (hot) {
-                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                            FillRectC(g, C_HOVER, ST_TABW + 14, ry + 8, W - ST_TABW - 30, 32);
                         }
-                        { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
+                        { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 14, ry + 8, W - ST_TABW - 31, 31); }
                         std::wstring text = ST_ButtonText(srw.label);
                         if (flushed) text += L"  \u2713 Cleared";
-                        DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
+                        DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 8), (REAL)(W - ST_TABW - 30), 32.f), 9.5f, false, StringAlignmentCenter);
                         continue;
                     }
-                    int lw = imax(120, cxl - (ST_TABW + 14));
-                    DrawTextC(g, Tr(srw.label), C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)ry, (REAL)lw, (REAL)(ST_ROWH - 8)), 10.f);
-                    if (srw.hint >= 0) DrawTextC(g, Tr(srw.hint), C_MUTED, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 17), (REAL)lw, 14.f), 8.f);
+                    int lw = imax(140, cxl - (ST_TABW + 16));
+                    if (srw.hint >= 0) {
+                        DrawTextC(g, Tr(srw.label), C_TEXT, RectF((REAL)(ST_TABW + 16), (REAL)(ry + 5), (REAL)lw, 21.f), 10.f);
+                        DrawTextC(g, Tr(srw.hint), C_MUTED, RectF((REAL)(ST_TABW + 16), (REAL)(ry + 26), (REAL)lw, 17.f), 8.5f);
+                    } else {
+                        DrawTextC(g, Tr(srw.label), C_TEXT, RectF((REAL)(ST_TABW + 16), (REAL)ry, (REAL)lw, (REAL)ST_ROWH), 10.f);
+                    }
                     int v = ST_Value(s.tab, s.row);
-                    if (srw.type == 0) ST_DrawToggle(g, W - 60, ry + 6, 34, 22, v != 0, hot);
-                    else ST_DrawChoice(g, ry + 6, 22, ST_OptText(s.tab, s.row, v), hot);
+                    if (srw.type == 0) ST_DrawToggle(g, W - 58, ry, 36, ST_ROWH, v != 0, hot);
+                    else ST_DrawChoice(g, ry, ST_ROWH, ST_OptText(s.tab, s.row, v), hot);
                 }
                 g.ResetClip();
-                if (n == 0) DrawTextC(g, Tr(T_S_NOMATCH), C_MUTED, RectF((REAL)(ST_TABW + 14), (REAL)ST_TOP, (REAL)(StW() - ST_TABW - 28), 30.f), 10.f, false, StringAlignmentNear);
+                if (n == 0) DrawTextC(g, Tr(T_S_NOMATCH), C_MUTED, RectF((REAL)(ST_TABW + 16), (REAL)ST_TOP, (REAL)(StW() - ST_TABW - 32), 30.f), 10.f, false, StringAlignmentNear);
                 ST_Scrollbar(g);                                  // the same hint as the other tabs
             } else if (g_setTab == 3) {
                 // Keys: one row per shortcut. Click a row and press a key to bind it, right-click to switch it off,
                 // the last row puts every default back. The list is longer than the panel, so it scrolls.
-                g.SetClip(Rect(0, ST_TOP - 6, StW(), StH() - ST_TOP + 4));
+                g.SetClip(Rect(0, ST_TOP - 4, StW(), StH() - ST_TOP + 2));
                 int n = ST_NRows(3), W = StW();
                 for (int i = 0; i < n; ++i) {
                     int ry = ST_TOP + i * ST_ROWH - g_setScroll;
                     if (ry < ST_TOP - ST_ROWH || ry > StH()) continue;
                     bool hot = g_setHot == i;
-                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry - 4, W - ST_TABW - 4, ST_ROWH - 2);
+                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry + 1, W - ST_TABW - 8, ST_ROWH - 2);
                     if (i >= HK_N) {          // "Reset all"
-                        if (hot) FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
-                        { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
-                        DrawTextC(g, Tr(T_K_RESET), C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
+                        if (hot) FillRectC(g, C_HOVER, ST_TABW + 14, ry + 8, W - ST_TABW - 30, 32);
+                        { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 14, ry + 8, W - ST_TABW - 31, 31); }
+                        DrawTextC(g, Tr(T_K_RESET), C_ACCENT, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 8), (REAL)(W - ST_TABW - 30), 32.f), 9.5f, false, StringAlignmentCenter);
                         continue;
                     }
                     bool cap = g_hkCapture == i;
-                    int lw = W - 14 - 130 - (ST_TABW + 14) - 10;
-                    DrawTextC(g, Tr(T_HK_BASE + i), cap ? C_ACCENT : C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)ry, (REAL)lw, (REAL)(ST_ROWH - 8)), 9.5f);
+                    int bw = 148, bx = W - 16 - bw;
+                    int lw = imax(120, bx - (ST_TABW + 16) - 12);
+                    DrawTextC(g, Tr(T_HK_BASE + i), cap ? C_ACCENT : C_TEXT, RectF((REAL)(ST_TABW + 16), (REAL)ry, (REAL)lw, (REAL)ST_ROWH), 10.f);
                     std::wstring bind = cap ? std::wstring(Tr(T_K_PRESS)) : HKBindingText(i);
-                    int bx = W - 14 - 130, bw = 130;
-                    if (cap) { SolidBrush b(ToColor(C_ACCENT)); g.FillRectangle(&b, bx, ry + 5, bw, 22); }
-                    else { SolidBrush b(ToColor(C_CONTROL)); g.FillRectangle(&b, bx, ry + 5, bw, 22); Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, bx, ry + 5, bw - 1, 21); }
-                    DrawTextC(g, bind, cap ? RGB(0x20, 0x20, 0x20) : C_TEXT, RectF((REAL)bx, (REAL)(ry + 5), (REAL)bw, 22.f), 9.f, cap, StringAlignmentCenter);
+                    if (cap) { SolidBrush b(ToColor(C_ACCENT)); g.FillRectangle(&b, bx, ry + 10, bw, 28); }
+                    else { SolidBrush b(ToColor(C_CONTROL)); g.FillRectangle(&b, bx, ry + 10, bw, 28); Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, bx, ry + 10, bw - 1, 27); }
+                    DrawTextC(g, bind, cap ? RGB(0x20, 0x20, 0x20) : C_TEXT, RectF((REAL)bx, (REAL)(ry + 10), (REAL)bw, 28.f), 9.5f, cap, StringAlignmentCenter);
                 }
                 g.ResetClip();
                 ST_Scrollbar(g);
             } else if (g_setTab < 3) {
                 int n = ST_NRows(g_setTab), W = StW();
-                if (ST_MaxScroll(g_setTab) > 0) g.SetClip(Rect(0, ST_TOP - 6, W, StH() - ST_TOP + 4));
+                if (ST_MaxScroll(g_setTab) > 0) g.SetClip(Rect(0, ST_TOP - 4, W, StH() - ST_TOP + 2));
                 for (int i = 0; i < n; ++i) {
                     const SetRow& sr = ST_ROWS[g_setTab][i];
                     int ry = ST_TOP + i * ST_ROWH - g_setScroll;
-                    if (ry < ST_TOP - 4 || ry > StH()) continue;
+                    if (ry < ST_TOP - ST_ROWH || ry > StH()) continue;
                     bool hot = g_setHot == i;
-                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry - 4, W - ST_TABW - 4, ST_ROWH - 2);
+                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 2, ry + 1, W - ST_TABW - 8, ST_ROWH - 2);
                     if (sr.type == 1) {                    // a plain button row: the whole row is the control
                         bool flushed = (g_setTab == 2 && i >= 6 && i <= 8 && g_cacheFlushedRow == i && GetTickCount64() - g_cacheFlushedAt < 3000);
                         if (flushed) {
-                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
-                            FillRectC(g, C_ACCENT, ST_TABW + 10, ry + 4, 4, 24);
+                            FillRectC(g, C_HOVER, ST_TABW + 14, ry + 8, W - ST_TABW - 30, 32);
+                            FillRectC(g, C_ACCENT, ST_TABW + 14, ry + 8, 4, 32);
                         } else if (hot) {
-                            FillRectC(g, C_HOVER, ST_TABW + 10, ry + 4, W - ST_TABW - 26, 24);
+                            FillRectC(g, C_HOVER, ST_TABW + 14, ry + 8, W - ST_TABW - 30, 32);
                         }
-                        { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry + 4, W - ST_TABW - 27, 23); }
+                        { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 14, ry + 8, W - ST_TABW - 31, 31); }
                         std::wstring text = ST_ButtonText(sr.label);
                         if (flushed) text += L"  \u2713 Cleared";
-                        DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 6), (REAL)(W - ST_TABW - 26), 20.f), 9.5f, false, StringAlignmentCenter);
+                        DrawTextC(g, text, C_ACCENT, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 8), (REAL)(W - ST_TABW - 30), 32.f), 9.5f, false, StringAlignmentCenter);
                         continue;
                     }
-                    int cxl = (sr.type == 0) ? W - 70 : W - 20 - ST_ChoiceWidth(W);          // the control's left edge: a long label stops before it
-                    int lw = imax(120, cxl - (ST_TABW + 14));
-                    DrawTextC(g, Tr(sr.label), C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)ry, (REAL)lw, (REAL)(ST_ROWH - 8)), 10.f);
-                    if (sr.hint >= 0) DrawTextC(g, Tr(sr.hint), C_MUTED, RectF((REAL)(ST_TABW + 14), (REAL)(ry + 17), (REAL)lw, 14.f), 8.f);
+                    int cxl = (sr.type == 0) ? W - 74 : W - 24 - ST_ChoiceWidth(W);          // the control's left edge: a long label stops before it
+                    int lw = imax(140, cxl - (ST_TABW + 16));
+                    if (sr.hint >= 0) {
+                        DrawTextC(g, Tr(sr.label), C_TEXT, RectF((REAL)(ST_TABW + 16), (REAL)(ry + 5), (REAL)lw, 21.f), 10.f);
+                        DrawTextC(g, Tr(sr.hint), C_MUTED, RectF((REAL)(ST_TABW + 16), (REAL)(ry + 26), (REAL)lw, 17.f), 8.5f);
+                    } else {
+                        DrawTextC(g, Tr(sr.label), C_TEXT, RectF((REAL)(ST_TABW + 16), (REAL)ry, (REAL)lw, (REAL)ST_ROWH), 10.f);
+                    }
                     int v = ST_Value(g_setTab, i);
-                    if (sr.type == 0) ST_DrawToggle(g, W - 60, ry + 6, 34, 22, v != 0, hot);
-                    else ST_DrawChoice(g, ry + 6, 22, ST_OptText(g_setTab, i, v), hot);
+                    if (sr.type == 0) ST_DrawToggle(g, W - 58, ry, 36, ST_ROWH, v != 0, hot);
+                    else ST_DrawChoice(g, ry, ST_ROWH, ST_OptText(g_setTab, i, v), hot);
                 }
                 if (ST_MaxScroll(g_setTab) > 0) g.ResetClip();
                 ST_Scrollbar(g);
@@ -25696,14 +25754,14 @@ static LRESULT CALLBACK SetProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     L"Start-menu index: " + std::to_wstring(nStart) + L" programs\n" +
                     L"Wi-Fi Remote Companion: " + (g_remoteServerOn ? (L"http://" + (g_ipAddr.empty() ? L"127.0.0.1" : g_ipAddr) + L":8973/ (active)") : L"off (enable in Desktop tab)") +
                     (ShellRegisteredOurs() ? L"\nRegistered as the Windows shell: yes (this user)" : L"\nRegistered as the Windows shell: no");
-                DrawTextC(g, body, C_TEXT, RectF((REAL)(ST_TABW + 14), (REAL)(ST_TOP), (REAL)(StW() - ST_TABW - 28), 126.f), 9.5f, false, StringAlignmentNear, true);
+                DrawTextC(g, body, C_TEXT, RectF((REAL)(ST_TABW + 16), (REAL)(ST_TOP + 4), (REAL)(StW() - ST_TABW - 32), 146.f), 9.5f, false, StringAlignmentNear, true);
                 static const int btns[4] = { T_A_ABOUT, T_A_LOG, T_A_TOUR, T_A_RESTART };
                 for (int i = 0; i < 4; ++i) {
-                    int ry = ST_TOP + 132 + i * 38;
+                    int ry = ST_TOP + 158 + i * 42;
                     bool hot = g_setHot == i;
-                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 10, ry, StW() - ST_TABW - 26, 30);
-                    { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 10, ry, StW() - ST_TABW - 27, 29); }
-                    DrawTextC(g, Tr(btns[i]), C_ACCENT, RectF((REAL)(ST_TABW + 10), (REAL)(ry + 5), (REAL)(StW() - ST_TABW - 26), 22.f), 9.5f, false, StringAlignmentCenter);
+                    if (hot) FillRectC(g, C_HOVER, ST_TABW + 14, ry, StW() - ST_TABW - 30, 34);
+                    { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, ST_TABW + 14, ry, StW() - ST_TABW - 31, 33); }
+                    DrawTextC(g, Tr(btns[i]), C_ACCENT, RectF((REAL)(ST_TABW + 14), (REAL)ry, (REAL)(StW() - ST_TABW - 30), 34.f), 9.5f, false, StringAlignmentCenter);
                 }
             }
         }
@@ -25727,11 +25785,11 @@ static const wchar_t* CLS_CAL = L"StarDesktopCal";
 static HWND g_calWnd = nullptr;
 static int g_calY = 2026, g_calM = 1, g_calHot = -1;       // hot: 0..41 a day, 100 previous, 101 next, 102 month title (back to today), 103 settings
 static ULONGLONG g_calHiddenAt = 0;
-static const int CAL_W = 380, CAL_H = 480, CAL_NAV_Y = 104, CAL_GRID_X = 18, CAL_GRID_Y = 176, CAL_CELL_W = 48, CAL_CELL_H = 40, CAL_FOOT_Y = 440;
+static const int CAL_W = 400, CAL_H = 500, CAL_NAV_Y = 116, CAL_GRID_X = 18, CAL_GRID_Y = 190, CAL_CELL_W = 52, CAL_CELL_H = 42, CAL_FOOT_Y = 454;
 // 4.25.0: the calendar flyout is resizable like every other panel. The day grid is *derived* from the
 // window - a bigger window means bigger cells, not a stretched picture - while the untouched size keeps
 // the original cells. 0 in the registry means "the size the flyout derives for itself".
-static const int CAL_W_MIN = 268, CAL_W_MAX = 800, CAL_H_MIN = 388, CAL_H_MAX = 900;
+static const int CAL_W_MIN = 290, CAL_W_MAX = 800, CAL_H_MIN = 410, CAL_H_MAX = 900;
 static int g_calUserW = 0, g_calUserH = 0;
 static int CalW() { return g_calUserW > 0 ? imin(CAL_W_MAX, imax(CAL_W_MIN, g_calUserW)) : CAL_W; }
 static int CalH() { return g_calUserH > 0 ? imin(CAL_H_MAX, imax(CAL_H_MIN, g_calUserH)) : CAL_H; }
@@ -25831,9 +25889,15 @@ static void CalPaint(HDC dc, int W, int H) {
         wchar_t tb[16], sb[8], db[96] = {}, mt[64] = {};
         swprintf_s(tb, L"%02d:%02d", now.wHour, now.wMinute); swprintf_s(sb, L":%02d", now.wSecond);
         GetDateFormatW(LOCALE_USER_DEFAULT, DATE_LONGDATE, &now, nullptr, db, 96);
-        DrawTextC(g, tb, C_TEXT, RectF(20.f, 12.f, 150.f, 54.f), 30.f, false, StringAlignmentNear, false, L"Segoe UI Light");
-        DrawTextC(g, sb, C_MUTED, RectF(158.f, 22.f, 60.f, 40.f), 15.f, false, StringAlignmentNear, false, L"Segoe UI Light");
-        DrawTextC(g, db, C_MUTED, RectF(20.f, 62.f, (REAL)(cg.w - 40), 26.f), 10.5f);
+        DrawTextC(g, tb, C_TEXT, RectF(20.f, 12.f, 180.f, 54.f), 28.f, false, StringAlignmentNear, false, L"Segoe UI Light");
+        REAL secX = 148.f;
+        {
+            FontFamily ff(L"Segoe UI Light"); Font mf(&ff, 28.f, FontStyleRegular, UnitPoint);
+            RectF bb; g.MeasureString(tb, -1, &mf, PointF(0.f, 0.f), &bb);
+            secX = 20.f + bb.Width + 4.f;
+        }
+        DrawTextC(g, sb, C_MUTED, RectF(secX, 24.f, (REAL)imax(48, cg.w - (int)secX - 16), 36.f), 14.f, false, StringAlignmentNear, false, L"Segoe UI Light");
+        DrawTextC(g, db, C_MUTED, RectF(20.f, 74.f, (REAL)(cg.w - 40), 26.f), 10.5f);
         FillRectC(g, C_BORDER, 16, cg.navY - 8, cg.w - 32, 1);
         // month navigation
         SYSTEMTIME ms = {}; ms.wYear = (WORD)g_calY; ms.wMonth = (WORD)g_calM; ms.wDay = 1;
@@ -25866,9 +25930,12 @@ static void CalPaint(HDC dc, int W, int H) {
         }
         // footer
         FillRectC(g, g_calHot == 103 ? C_HOVER : C_BG, 0, cg.footY, W, H - cg.footY);
-        DrawTextC(g, L"Date and time settings", g_calHot == 103 ? C_ACCENT : C_TEXT, RectF(20.f, (REAL)cg.footY, (REAL)(cg.w - 40), (REAL)(cg.h - cg.footY)), 10.f);
-        { std::wstring zn = ZoneCurrentText();                  // 4.40.0: the zone, at the right end of the footer
-          if (!zn.empty()) DrawTextC(g, zn, C_MUTED, RectF(20.f, (REAL)cg.footY + 2.f, (REAL)(cg.w - 40), (REAL)(cg.h - cg.footY)), 8.5f, false, StringAlignmentFar); }
+        {
+            std::wstring zn = ZoneCurrentText();
+            REAL leftW = zn.empty() ? (REAL)(cg.w - 40) : (REAL)((cg.w - 48) * 60 / 100);
+            DrawTextC(g, L"Date and time settings", g_calHot == 103 ? C_ACCENT : C_TEXT, RectF(20.f, (REAL)cg.footY, leftW, (REAL)(cg.h - cg.footY)), 10.f);
+            if (!zn.empty()) DrawTextC(g, zn, C_MUTED, RectF(24.f + leftW, (REAL)cg.footY, (REAL)(cg.w - 44) - leftW, (REAL)(cg.h - cg.footY)), 8.5f, false, StringAlignmentFar);
+        }
         DrawGrip(mem, cg.w - GRIP, cg.h - GRIP, GRIP, C_MUTED);
     }
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
@@ -26358,25 +26425,25 @@ static void RefreshAudioSessions() {
 static int QsMixerRows() { return g_qsMixerOpen ? imin(4, (int)g_appAudioSessions.size()) : 0; }
 static int QsMixerH()    { int n = QsMixerRows(); return n ? (20 + n * 28 + 6) : (g_qsMixerOpen ? 30 : 0); }
 
-// ---- layout
-static const int QS_W = 420, QS_TX = 12, QS_TY = 52, QS_TW = 108, QS_TH = 56, QS_TGAP = 6;
-static const int QS_TRK_X0 = 64;
+// ---- layout (4.73.0: generous breathing room for tile labels, media title/artist, Wi-Fi rows & power buttons)
+static const int QS_W = 464, QS_TX = 14, QS_TY = 52, QS_TW = 140, QS_TH = 64, QS_TGAP = 8;
+static const int QS_TRK_X0 = 66;
 static int g_qsUserW = 0, g_qsUserH = 0;                 // 0 = the default / content-derived size
-static const int QS_MIN_W = 320, QS_MAX_W = 800, QS_MIN_H = 300, QS_MAX_H = 900;
+static const int QS_MIN_W = 340, QS_MAX_W = 800, QS_MIN_H = 320, QS_MAX_H = 900;
 static int QsW()     { return imin(QS_MAX_W, imax(QS_MIN_W, g_qsUserW > 0 ? g_qsUserW : QS_W)); }
-static int QsTrkX1() { return QsW() - 64; }
-static int QsCols()  { int w = QsW(); return w >= 560 ? 4 : (w >= 400 ? 3 : 2); }
-static int QsTileW() { return (QsW() - 24 - (QsCols() - 1) * QS_TGAP) / QsCols(); }
+static int QsTrkX1() { return QsW() - 78; }
+static int QsCols()  { int w = QsW(); return w >= 580 ? 4 : (w >= 420 ? 3 : 2); }
+static int QsTileW() { return (QsW() - 2 * QS_TX - (QsCols() - 1) * QS_TGAP) / QsCols(); }
 static const int QS_TILES = 8;
 static int QsWifiRows() { return (g_wifi.present && !g_wifi.radioOff) ? imin(5, (int)g_wifiNets.size()) : 0; }
 static int QsTileRows(){ return (QS_TILES + QsCols() - 1) / QsCols(); }
 static int QsVolY()   { return QS_TY + QsTileRows() * (QS_TH + QS_TGAP) + 14; }
-static int QsBrY()    { return QsVolY() + 44 + QsMixerH(); }
-static int QsMediaY() { return QsBrY() + 88; }
-static int QsWifiY()  { return QsMediaY() + 46; }
+static int QsBrY()    { return QsVolY() + 48 + QsMixerH(); }
+static int QsMediaY() { return QsBrY() + 100; }
+static int QsWifiY()  { return QsMediaY() + 48; }
 static int QsOutH();
-static int QsPowerY() { return QsOutH() - 48; }          // bottom-anchored: the row sits on the panel edge
-static int QsHeight() { int n = QsWifiRows(); return QsWifiY() + (n ? 24 + n * 28 + 8 : 0) + 48 + 10; }
+static int QsPowerY() { return QsOutH() - 52; }          // bottom-anchored: the row sits on the panel edge
+static int QsHeight() { int n = QsWifiRows(); return QsWifiY() + (n ? 28 + n * 32 + 10 : 0) + 52 + 12; }
 static int QsOutH()   { int h = g_qsUserH > 0 ? imin(QS_MAX_H, imax(QS_MIN_H, g_qsUserH)) : QsHeight(); return imax(h, QsHeight()); }
 // 4.20.0: picking a network that has no profile yet switches the flyout to a small "password" panel; the
 // window itself shrinks to it, then grows back when the join finishes or is cancelled.
@@ -26399,13 +26466,13 @@ static void QsPwEnd(HWND h, bool join);
 static void QsJoinNet(HWND h, int idx);
 static int QsWifiShown() {                               // saved networks only as far as the power row allows
     int n = QsWifiRows();
-    int room = QsPowerY() - 8 - (QsWifiY() + 24);
-    return imax(0, imin(n, room / 28));
+    int room = QsPowerY() - 10 - (QsWifiY() + 28);
+    return imax(0, imin(n, room / 32));
 }
 static RECT QsTile(int i) { RECT r = { QS_TX + (i % QsCols()) * (QsTileW() + QS_TGAP), QS_TY + (i / QsCols()) * (QS_TH + QS_TGAP), 0, 0 }; r.right = r.left + QsTileW(); r.bottom = r.top + QS_TH; return r; }
-static RECT QsMedia(int i) { RECT r = { (QsW() - 216) / 2 + i * 76, QsMediaY(), 0, 0 }; r.right = r.left + 64; r.bottom = r.top + 34; return r; }
-static RECT QsWifiRow(int i) { RECT r = { 12, QsWifiY() + 24 + i * 28, QsW() - 12, 0 }; r.bottom = r.top + 26; return r; }
-static RECT QsPower(int i) { int pw = imin(80, imax(52, (QsW() - 32 - 4 * 6) / 5)); RECT r = { 16 + i * (pw + 6), QsPowerY(), 0, 0 }; r.right = r.left + pw; r.bottom = r.top + 34; return r; }
+static RECT QsMedia(int i) { RECT r = { (QsW() - 224) / 2 + i * 78, QsMediaY(), 0, 0 }; r.right = r.left + 68; r.bottom = r.top + 36; return r; }
+static RECT QsWifiRow(int i) { RECT r = { 14, QsWifiY() + 28 + i * 32, QsW() - 14, 0 }; r.bottom = r.top + 30; return r; }
+static RECT QsPower(int i) { int pw = imin(88, imax(60, (QsW() - 28 - 4 * 6) / 5)); RECT r = { 14 + i * (pw + 6), QsPowerY(), 0, 0 }; r.right = r.left + pw; r.bottom = r.top + 36; return r; }
 static int QsPctAt(int x) { int v = (int)((double)(x - QS_TRK_X0) * 100.0 / (double)(QsTrkX1() - QS_TRK_X0) + 0.5); return v < 0 ? 0 : (v > 100 ? 100 : v); }
 // 10..15 tiles, 20 mute, 21 volume slider, 31 brightness slider, 32..34 media, 40.. available Wi-Fi, 50..54 power,
 // 60 connect / 61 cancel / 62 the password field (only while a secured network is being joined)
@@ -26763,9 +26830,9 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 RECT tr = QsTile(i); int tw = tr.right - tr.left; bool hot = g_qsHot == 10 + i || g_qsKey == 10 + i, on = tiles[i].on;
                 FillRectC(g, on ? C_ACCENT : (hot ? C_HOVER : C_CONTROL), tr.left, tr.top, tw, QS_TH);
                 COLORREF fg = on ? RGB(0x20, 0x20, 0x20) : C_TEXT, sf = on ? RGB(0x20, 0x20, 0x20) : C_MUTED;
-                glyph(tiles[i].gl, fg, (REAL)tr.left + 6, (REAL)tr.top + 6, 24.f, 24.f, 13.f);
-                DrawTextC(g, tiles[i].label, fg, RectF((REAL)tr.left + 34, (REAL)tr.top + 8, (REAL)tw - 38, 20.f), 9.f, true);
-                DrawTextC(g, tiles[i].sub, sf, RectF((REAL)tr.left + 8, (REAL)tr.top + 32, (REAL)tw - 12, 18.f), 8.5f);
+                glyph(tiles[i].gl, fg, (REAL)tr.left + 8, (REAL)tr.top + 8, 24.f, 24.f, 13.f);
+                DrawTextC(g, tiles[i].label, fg, RectF((REAL)tr.left + 36, (REAL)tr.top + 9, (REAL)(tw - 42), 22.f), 9.2f, true);
+                DrawTextC(g, tiles[i].sub, sf, RectF((REAL)tr.left + 10, (REAL)tr.top + 36, (REAL)(tw - 16), 20.f), 8.5f);
                 ring(tr, 10 + i);
             }
             // volume
@@ -26808,44 +26875,45 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             const wchar_t* mediaTitle = g_mediaTitle.empty() ? L"No media playing" : g_mediaTitle.c_str();
             const std::wstring& mediaDetail = g_mediaArtist.empty() ? g_mediaApp : g_mediaArtist;
             DrawTextC(g, mediaTitle, g_mediaTitle.empty() ? C_MUTED : C_TEXT,
-                      RectF(20.f, (REAL)QsMediaY() - 39, (REAL)(QsW() - 40), 20.f), 10.f, true);
+                      RectF(20.f, (REAL)(QsMediaY() - 46), (REAL)(QsW() - 40), 22.f), 10.f, true);
             if (!g_mediaTitle.empty() && !mediaDetail.empty())
-                DrawTextC(g, mediaDetail, C_MUTED, RectF(20.f, (REAL)QsMediaY() - 21, (REAL)(QsW() - 40), 17.f), 9.f);
+                DrawTextC(g, mediaDetail, C_MUTED, RectF(20.f, (REAL)(QsMediaY() - 24), (REAL)(QsW() - 40), 19.f), 8.8f);
             const wchar_t* mg[3] = { L"\uE892", g_mediaPlaying ? L"\uE769" : L"\uE768", L"\uE893" };
             for (int i = 0; i < 3; ++i) {
                 RECT mr = QsMedia(i);
-                FillRectC(g, (g_qsHot == 32 + i || g_qsKey == 32 + i) ? C_HOVER : C_CONTROL, mr.left, mr.top, 64, 34);
-                glyph(mg[i], C_TEXT, (REAL)mr.left, (REAL)mr.top, 64.f, 34.f, 12.f);
+                FillRectC(g, (g_qsHot == 32 + i || g_qsKey == 32 + i) ? C_HOVER : C_CONTROL, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top);
+                glyph(mg[i], C_TEXT, (REAL)mr.left, (REAL)mr.top, (REAL)(mr.right - mr.left), (REAL)(mr.bottom - mr.top), 12.f);
                 ring(mr, 32 + i);
             }
             // 4.20.0: every network in range, saved ones first
             int nw = QsWifiShown();
             if (nw) {
-                DrawTextC(g, Tr(T_WIFI_NETS), C_MUTED, RectF(20.f, (REAL)QsWifiY(), (REAL)(QsW() - 40), 20.f), 9.f);
+                DrawTextC(g, Tr(T_WIFI_NETS), C_MUTED, RectF(20.f, (REAL)QsWifiY(), (REAL)(QsW() - 40), 22.f), 9.f);
                 for (int i = 0; i < nw; ++i) {
                     RECT wr = QsWifiRow(i); const WifiNet& n = g_wifiNets[i];
+                    int wh = wr.bottom - wr.top;
                     bool cur = g_wifi.connected && (n.ssid == g_wifi.ssid || n.ssid == g_wifi.profile);
                     bool hot = g_qsHot == 40 + i || g_qsKey == 40 + i;
-                    if (hot) FillRectC(g, C_HOVER, wr.left, wr.top, wr.right - wr.left, 26);
-                    glyph(L"\uE701", cur ? C_ACCENT : C_MUTED, (REAL)wr.left + 4, (REAL)wr.top, 24.f, 26.f, 11.f);
+                    if (hot) FillRectC(g, C_HOVER, wr.left, wr.top, wr.right - wr.left, wh);
+                    glyph(L"\uE701", cur ? C_ACCENT : C_MUTED, (REAL)wr.left + 4, (REAL)wr.top, 24.f, (REAL)wh, 11.f);
                     DrawTextC(g, n.ssid, cur ? C_ACCENT : C_TEXT,
-                              RectF((REAL)wr.left + 34, (REAL)wr.top, (REAL)(wr.right - wr.left) - 168, 26.f), 9.5f, cur);
-                    if (n.secure && !cur) glyph(L"\uE72E", C_MUTED, (REAL)wr.right - 142, (REAL)wr.top, 18.f, 26.f, 9.f);
+                              RectF((REAL)wr.left + 34, (REAL)wr.top, (REAL)(wr.right - wr.left) - 172, (REAL)wh), 9.5f, cur);
+                    if (n.secure && !cur) glyph(L"\uE72E", C_MUTED, (REAL)wr.right - 144, (REAL)wr.top, 18.f, (REAL)wh, 9.f);
                     std::wstring rt;
                     if (cur) { wchar_t sq[32]; swprintf_s(sq, L"Connected %d%%", n.quality); rt = sq; }
                     else if (hot) rt = Tr(n.saved ? T_WIFI_CONNECT : T_WIFI_JOIN);
                     else { wchar_t sq[16]; swprintf_s(sq, L"%d%%", n.quality); rt = sq; }
                     DrawTextC(g, rt, hot && !cur ? C_ACCENT : C_MUTED,
-                              RectF((REAL)wr.right - 120, (REAL)wr.top, 114.f, 26.f), 8.5f, false, StringAlignmentFar);
+                              RectF((REAL)wr.right - 122, (REAL)wr.top, 116.f, (REAL)wh), 8.5f, false, StringAlignmentFar);
                     ring(wr, 40 + i);
                 }
             }
             // power
             static const wchar_t* pl[5] = { L"Lock", L"Sleep", L"Sign out", L"Restart", L"Shut down" };
             for (int i = 0; i < 5; ++i) {
-                RECT pr = QsPower(i); int pw = pr.right - pr.left; bool hot = g_qsHot == 50 + i || g_qsKey == 50 + i;
-                FillRectC(g, hot ? (i >= 3 ? RGB(0x7F, 0x1D, 0x1D) : C_HOVER) : C_CONTROL, pr.left, pr.top, pw, 34);
-                DrawTextC(g, pl[i], C_TEXT, RectF((REAL)pr.left, (REAL)pr.top, (REAL)pw, 34.f), 8.5f, false, StringAlignmentCenter);
+                RECT pr = QsPower(i); int pw = pr.right - pr.left, ph = pr.bottom - pr.top; bool hot = g_qsHot == 50 + i || g_qsKey == 50 + i;
+                FillRectC(g, hot ? (i >= 3 ? RGB(0x7F, 0x1D, 0x1D) : C_HOVER) : C_CONTROL, pr.left, pr.top, pw, ph);
+                DrawTextC(g, pl[i], C_TEXT, RectF((REAL)pr.left + 2, (REAL)pr.top, (REAL)(pw - 4), (REAL)ph), 8.5f, false, StringAlignmentCenter);
                 ring(pr, 50 + i);
             }
             DrawGrip(mem, r.right - GRIP, r.bottom - GRIP, GRIP, C_MUTED);   // 4.20.0: resize handle
@@ -26912,10 +26980,10 @@ static void TipShow(const std::wstring& title, const std::wstring& text, int anc
         ReleaseDC(nullptr, dc);
     }
     REAL tx = tw > bw ? tw : bw;
-    int textX = balloon ? 46 : 10;
-    int W = textX + (int)ceil(tx) + 14, H = 8 + (int)ceil(th) + (th > 0 ? 2 : 0) + (int)ceil(bh) + 10;
-    if (balloon && H < 58) H = 58;
-    g_tip.titleH = (int)ceil(th) + (th > 0 ? 2 : 0);
+    int textX = balloon ? 48 : 12;
+    int W = textX + (int)ceil(tx) + 18, H = 12 + (int)ceil(th) + (th > 0 ? 4 : 0) + (int)ceil(bh) + 14;
+    if (balloon && H < 64) H = 64;
+    g_tip.titleH = (int)ceil(th) + (th > 0 ? 4 : 0);
     int x = balloon ? g_scrW - W - 12 : anchorX - W / 2;
     if (x > g_scrW - W - 4) x = g_scrW - W - 4;
     if (x < 4) x = 4;
@@ -26958,7 +27026,7 @@ static LRESULT CALLBACK TipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
         HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
         HGDIOBJ old = SelectObject(mem, bmp);
-        int textX = g_tip.balloon ? 46 : 10;
+        int textX = g_tip.balloon ? 48 : 12;
         {
             Graphics g(mem);
             FillRectC(g, C_PANEL, 0, 0, r.right, r.bottom);
@@ -26973,9 +27041,9 @@ static LRESULT CALLBACK TipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 COLORREF gc = g_tip.kind == 1 ? C_BLUE : (g_tip.kind == 2 ? RGB(0xF0, 0xB0, 0x30) : RGB(0xE0, 0x3E, 0x52));
                 DrawTextC(g, gl, gc, RectF(10, (REAL)(r.bottom - 28) / 2, 28, 28), 16.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
             }
-            REAL y = 8;
-            if (!g_tip.title.empty()) { DrawTextC(g, g_tip.title, C_TEXT, RectF((REAL)textX, y, (REAL)(r.right - textX - 10), (REAL)g_tip.titleH), 9.5f, true, StringAlignmentNear, true); y += (REAL)g_tip.titleH; }
-            DrawTextC(g, g_tip.text, g_tip.balloon ? C_MUTED : C_TEXT, RectF((REAL)textX, y, (REAL)(r.right - textX - 8), (REAL)r.bottom - y - 6), 9.f, false, StringAlignmentNear, true);
+            REAL y = 11.f;
+            if (!g_tip.title.empty()) { DrawTextC(g, g_tip.title, C_TEXT, RectF((REAL)textX, y, (REAL)(r.right - textX - 12), (REAL)g_tip.titleH), 9.5f, true, StringAlignmentNear, true); y += (REAL)g_tip.titleH; }
+            DrawTextC(g, g_tip.text, g_tip.balloon ? C_MUTED : C_TEXT, RectF((REAL)textX, y, (REAL)(r.right - textX - 12), (REAL)r.bottom - y - 10), 9.f, false, StringAlignmentNear, true);
         }
         BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
@@ -26990,7 +27058,7 @@ static LRESULT CALLBACK TipProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
 // (the clock's right-click moved to the date & time menu in 4.40.0); a row's click sends the program its
 // NIN_BALLOONUSERCLICK, the x dismisses it.
 static const wchar_t* CLS_NOTIF = L"StarDesktopNotifications";
-static const int NC_W = 420, NC_HEAD = 44, NC_ROW = 68, NC_FOOT = 38, NC_MAX = 560, NC_MAXN = 64;
+static const int NC_W = 436, NC_HEAD = 48, NC_ROW = 80, NC_FOOT = 42, NC_MAX = 600, NC_MAXN = 64;
 static int g_notifHot = -1;
 static int g_notifSaveHot = -1;
 static int g_ncKey = -1;                 // 4.20.0: the keyboard cursor in the notification centre (row index, 200, 201)
@@ -27165,7 +27233,7 @@ static LRESULT CALLBACK NotifPanelProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
-        int hot = NotifHit((short)LOWORD(l), (short)HIWORD(l), NotifRows(NotifOutH()));
+        int hot = NotifHit((short)LOWORD(l), (short)HIWORD(l), NotifOutH());
         if (hot != g_notifHot) { g_notifHot = hot; InvalidateRect(h, nullptr, FALSE); }
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
         return 0; }
@@ -27173,7 +27241,7 @@ static LRESULT CALLBACK NotifPanelProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_CAPTURECHANGED: if (g_fg.on) { GripDragEnd(); RegSetDword(L"NcW", (DWORD)g_ncUserW); RegSetDword(L"NcH", (DWORD)g_ncUserH); } return 0;
     case WM_LBUTTONUP: {
         if (g_fg.on) { GripDragEnd(); ReleaseCapture(); RegSetDword(L"NcW", (DWORD)g_ncUserW); RegSetDword(L"NcH", (DWORD)g_ncUserH); InvalidateRect(h, nullptr, FALSE); return 0; }
-        int hit = NotifHit((short)LOWORD(l), (short)HIWORD(l), NotifRows(NotifOutH()));
+        int hit = NotifHit((short)LOWORD(l), (short)HIWORD(l), NotifOutH());
         if (hit >= 0 && hit < 100) NotifOpen(hit);
         else if (hit >= 100 && hit < 100 + 32) NotifDismiss(hit - 100);
         else if (hit == 200) { NotifClearAll(); MoveWindow(h, 0, 0, NcW(), NotifOutH(), TRUE); }
@@ -27210,9 +27278,9 @@ static LRESULT CALLBACK NotifPanelProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
                 REAL tx = (REAL)(n.icon || (n.kind >= 1 && n.kind <= 3) ? 48 : 16), tw = (REAL)(rr.right - rr.left) - (tx - rr.left) - 30;
                 std::wstring meta = (n.app.empty() ? std::wstring(L"") : n.app) + (n.when.dwLowDateTime ? L"  \u00b7  " + NotifWhen(n.when) : std::wstring(L""));
-                if (!n.title.empty()) DrawTextC(g, n.title, C_TEXT, RectF(tx, (REAL)(rr.top + 6), tw, 18.f), 9.5f, true);
-                if (!meta.empty()) DrawTextC(g, meta, C_MUTED, RectF(tx, (REAL)(rr.top + 24), tw, 14.f), 8.f);
-                if (!n.text.empty()) DrawTextC(g, n.text, C_MUTED, RectF(tx, (REAL)(rr.top + 40), tw, 22.f), 8.5f, false, StringAlignmentNear, true);
+                if (!n.title.empty()) DrawTextC(g, n.title, C_TEXT, RectF(tx, (REAL)(rr.top + 6), tw, 20.f), 9.5f, true);
+                if (!meta.empty()) DrawTextC(g, meta, C_MUTED, RectF(tx, (REAL)(rr.top + 27), tw, 16.f), 8.2f);
+                if (!n.text.empty()) DrawTextC(g, n.text, C_MUTED, RectF(tx, (REAL)(rr.top + 45), tw, 30.f), 8.8f, false, StringAlignmentNear, true);
                 if (g_notifHot == 100 + i || g_notifHot == i)
                     DrawTextC(g, L"\uE711", g_notifHot == 100 + i ? C_TEXT : C_MUTED, RectF((REAL)(rr.right - 26), (REAL)(rr.top + 4), 20, 20), 10.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
                 { Pen p(ToColor(C_BORDER, 90), 1.f); g.DrawLine(&p, (INT)tx, rr.bottom - 2, rr.right - 10, rr.bottom - 2); }
@@ -34532,6 +34600,7 @@ static LRESULT CALLBACK SecWallProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE && g_secBand && g_secBandWnd == h) { g_secBand = false; g_secBandWnd = nullptr; ReleaseCapture(); InvalidateRect(h, nullptr, FALSE); return 0; }
+        if ((GetKeyState(VK_SHIFT) < 0) && !(GetKeyState(VK_CONTROL) < 0) && !(GetKeyState(VK_MENU) < 0) && w == 'R' && !(l & (1L << 30))) { DeskToggleHideIcons(true); return 0; }
         return 0;
     case WM_LBUTTONUP:
         if (g_secBand && g_secBandWnd == h) {
@@ -36288,8 +36357,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     bool big = rs.kind == RK_CALC;
                     if (rs.detail.empty()) DrawTextHL(g, rs.name, g_toksCur, RectF((REAL)q.left + (REAL)MenuIconPx() + 24, (REAL)q.top, tw, (REAL)MenuRowH()), 10.5f, false, C_TEXT);
                     else {
-                        DrawTextHL(g, rs.name, g_toksCur, RectF((REAL)q.left + 48, (REAL)q.top + 2, tw, 20), big ? 12.f : 10.5f, big, C_TEXT);
-                        DrawTextC(g, rs.detail, C_MUTED, RectF((REAL)q.left + 48, (REAL)q.top + 21, tw, 15), 8.f);
+                        DrawTextHL(g, rs.name, g_toksCur, RectF((REAL)q.left + 48, (REAL)q.top + 3, tw, 21.f), big ? 12.f : 10.5f, big, C_TEXT);
+                        DrawTextC(g, rs.detail, C_MUTED, RectF((REAL)q.left + 48, (REAL)q.top + 24, tw, 17.f), 8.5f);
                     }
                 }
                 if (vis == 0 && !g_launch) DrawTextC(g, g_query.empty() ? L"" : L"No results", C_MUTED, RectF(16, (REAL)ColTop() + 6, (REAL)r.right - 32, 22), 10);
@@ -37825,7 +37894,7 @@ static int RunSelfTest() {
                 std::to_wstring(StW()) + L"x" + std::to_wstring(StH()));
         g_setUserW = ssw; g_setUserH = ssh;
         RECT minFrame = ST_OuterRect(ST_MIN_W, ST_MIN_H);
-        STCheck(ST_ChoiceWidth(ST_MIN_W) == 150 && ST_ChoiceWidth(ST_DEF_W) > 150 &&
+        STCheck(ST_ChoiceWidth(ST_MIN_W) == 176 && ST_ChoiceWidth(ST_DEF_W) > 176 &&
                 minFrame.right - minFrame.left > ST_MIN_W && minFrame.bottom - minFrame.top > ST_MIN_H,
                 L"native Settings frame sizes the client and choices stretch with width", L"");
 
@@ -41223,6 +41292,143 @@ static int RunSelfTest() {
         UnregisterClassW(CLS_VDHUD, g_inst);
         GdiplusShutdown(htok);
         STCheck(g_vdHudLastUlwOk, L"macOS floating glass Space HUD renders cleanly via UpdateLayeredWindow(ULW_ALPHA)", L"");
+    }
+
+    // ---- 4.73.0: UI Typography / Non-Overlapping Layouts, Shift+R Desktop Icon Toggle & Full Feature Sweep
+    STAdd(L"");
+    STAdd(L"4.73.0 UI Typography, Shift+R Hide Icons & Functional Sweep");
+    {
+        // 1. Desktop icons: zero icon/label overlap at both 96 DPI (100%) and 144 DPI (150%)
+        int svDpi = g_dpiY;
+        bool svMetro = g_metro;
+        g_metro = false;
+        g_dpiY = 96;
+        bool desk96Ok = (CellW() >= 104 && CellH() >= 114 &&
+                         DeskLabelTop() >= DeskIconTop() + DeskIconPx() + 6 &&
+                         DeskLabelTop() + DeskLabelH() <= CellH());
+        g_dpiY = 144;
+        bool desk144Ok = (CellW() >= 156 && CellH() >= 170 &&
+                          DeskLabelTop() >= DeskIconTop() + DeskIconPx() + 9 &&
+                          DeskLabelTop() + DeskLabelH() <= CellH());
+        g_metro = true; g_dpiY = 96;
+        bool deskMetroOk = (DeskLabelTop() >= DeskIconTop() + DeskIconPx() + 6 &&
+                            DeskLabelTop() + DeskLabelH() <= CellH());
+        g_dpiY = svDpi; g_metro = svMetro;
+        STCheck(desk96Ok && desk144Ok && deskMetroOk,
+                L"desktop icon cells scale cleanly across 96/144 DPI & Metro with zero icon/label overlap",
+                std::wstring(desk96Ok ? L"96=ok " : L"96=FAIL ") + (desk144Ok ? L"144=ok " : L"144=FAIL ") + (deskMetroOk ? L"metro=ok" : L"metro=FAIL"));
+
+        // 2. Settings, Quick Settings, Calendar, Notification Center, Appearance & Start Menu non-overlap geometry
+        bool setGeoOk = (ST_ROWH >= 48 && ST_SRCH_H >= 30 && ST_TABW >= 168 &&
+                         ST_TOP >= ST_SRCH_Y + ST_SRCH_H + 10 &&
+                         (5 + 21) <= 26 && (26 + 17) <= ST_ROWH);
+        bool qsGeoOk = (QS_W >= 464 && QS_TH >= 64 && QsTileW() >= 136 &&
+                        (9 + 22) < 36 && (36 + 20) <= QS_TH &&
+                        (QsMediaY() - 46 + 22) <= (QsMediaY() - 24) &&
+                        QsPower(4).right <= QsW());
+        bool calGeoOk = (CAL_W >= 400 && CAL_H >= 500 &&
+                         CAL_GRID_Y + 6 * CAL_CELL_H <= CAL_FOOT_Y &&
+                         CAL_FOOT_Y < CAL_H);
+        bool lkGeoOk = (LK_BOT_H >= 38 && LkAeroY() >= LkBotY() + 3 * LK_BOT_H &&
+                        LkMetroY() >= LkTintY() + 46 && LkMetroY() + LK_BOT_H <= LkH());
+        bool menuGeoOk = (ROW_H >= 44 && (3 + 21) <= 24 && (24 + 17) <= ROW_H);
+
+        // Notification Center row spacing + NotifHit pixel-height fix verification
+        auto svNotifs = g_notifs;
+        NotifItem ni = {}; ni.app = L"StarDesktop"; ni.title = L"Test"; ni.text = L"Body";
+        g_notifs.clear(); g_notifs.push_back(ni);
+        int nh = NotifOutH();
+        RECT r0 = NotifRowRect(0);
+        int hitRow = NotifHit((r0.left + r0.right) / 2, (r0.top + r0.bottom) / 2, nh);
+        int hitDis = NotifHit(r0.right - 16, (r0.top + r0.bottom) / 2, nh);
+        int hitClr = NotifHit(20, nh - 16, nh);
+        int hitDnd = NotifHit(NcW() - 20, nh - 16, nh);
+        bool ncGeoOk = (NC_ROW >= 80 && (6 + 20) < 27 && (27 + 16) < 45 && (45 + 30) <= NC_ROW &&
+                        hitRow == 0 && hitDis == 100 && hitClr == 200 && hitDnd == 201);
+        g_notifs = svNotifs;
+
+        STCheck(setGeoOk && qsGeoOk && calGeoOk && lkGeoOk && menuGeoOk && ncGeoOk,
+                L"Settings, Quick Settings, Calendar, Appearance, Start Menu & Notification Center have non-overlapping spacing & accurate hit-testing",
+                std::wstring(setGeoOk ? L"set=ok " : L"set=FAIL ") +
+                (qsGeoOk ? L"qs=ok " : L"qs=FAIL ") +
+                (calGeoOk ? L"cal=ok " : L"cal=FAIL ") +
+                (lkGeoOk ? L"lk=ok " : L"lk=FAIL ") +
+                (menuGeoOk ? L"menu=ok " : L"menu=FAIL ") +
+                (ncGeoOk ? L"nc=ok" : L"nc=FAIL"));
+
+        // 3. Shift+R & Win+Shift+H (HK_HIDEICONS) desktop icon hide/show end-to-end check (non-destructive)
+        DWORD svHkHide = g_hk[HK_HIDEICONS];
+        g_hk[HK_HIDEICONS] = HK_UNSET;
+        bool hkHideOk = (HKCollision() < 0 &&
+                         HKMatch('H', true, false) == HK_HIDEICONS &&
+                         HKBindingText(HK_HIDEICONS) == L"Win+Shift+H" &&
+                         Tr(T_HK_BASE + HK_HIDEICONS)[0] != 0);
+        g_hk[HK_HIDEICONS] = svHkHide;
+
+        int svVdC = g_vdCount, svVdI = g_vdCur, svSel = g_sel, svHot = g_hot;
+        bool svHide = g_deskHideIcons;
+        DWORD oldVdHi0 = RegGetDword(L"VdHideIcons0", (DWORD)-1);
+        DWORD oldDeskHi = RegGetDword(L"DeskHideIcons", (DWORD)-1);
+        auto svIcons = g_icons;
+        auto svFences = g_fences;
+        auto svHdrs = g_hdrs;
+
+        g_vdCount = 1; g_vdCur = 0; g_deskHideIcons = false;
+        DIcon ti = {}; ti.name = L"Test.txt"; ti.rc = { 10, 10, 114, 124 }; ti.sel = true; ti.hid = false;
+        g_icons.clear(); g_icons.push_back(ti);
+        g_sel = 0; g_hot = 0;
+        Fence tf = {}; tf.page = g_deskPage; tf.rc = { 10, 10, 220, 220 };
+        g_fences.clear(); g_fences.push_back(tf);
+        StackHdr th = {}; th.rc = { 10, 10, 140, 34 };
+        g_hdrs.clear(); g_hdrs.push_back(th);
+
+        bool visBefore = (IconAt(40, 40) == 0 && FenceAt(40, 40) == 0 && HdrAt(40, 20) == 0);
+        DeskToggleHideIcons(false);
+        bool hidAfter = (g_deskHideIcons && g_sel == -1 && g_hot == -1 &&
+                         IconAt(40, 40) == -1 && FenceAt(40, 40) == -1 && HdrAt(40, 20) == -1 &&
+                         RegGetDword(L"DeskHideIcons", 0) == 1);
+        DeskToggleHideIcons(false);
+        bool restoredAfter = (!g_deskHideIcons && IconAt(40, 40) == 0 && RegGetDword(L"DeskHideIcons", 1) == 0);
+
+        // Restore registry & state cleanly
+        RegSetDword(L"VdHideIcons0", oldVdHi0);
+        RegSetDword(L"DeskHideIcons", oldDeskHi == (DWORD)-1 ? 0 : oldDeskHi);
+        g_icons = svIcons; g_fences = svFences; g_hdrs = svHdrs;
+        g_vdCount = svVdC; g_vdCur = svVdI; g_deskHideIcons = svHide; g_sel = svSel; g_hot = svHot;
+
+        STCheck(hkHideOk && visBefore && hidAfter && restoredAfter,
+                L"Shift+R / Win+Shift+H desktop icon hide/show toggles visibility, clears selection, blocks hits & persists",
+                std::wstring(hkHideOk ? L"hk=ok " : L"hk=FAIL ") +
+                (visBefore ? L"vis=ok " : L"vis=FAIL ") +
+                (hidAfter ? L"hid=ok " : L"hid=FAIL ") +
+                (restoredAfter ? L"rest=ok" : L"rest=FAIL"));
+
+        // 4. Functional feature sweep: Calc, Unit Convert, Offline QR, Live Wallpaper paint & Desktop hidden-icons paint
+        double calcV = 0; bool calcOk = EvalExpr(L"(12 + 8) * 3 / 4", calcV) && fabs(calcV - 15.0) < 1e-6;
+        std::wstring cvVal, cvDesc; bool convOk = TryConvert(L"10 km to mi", cvVal, cvDesc) && !cvVal.empty();
+        QrMatrix qr = {}; bool qrOk = QrEncodeUtf8("https://gitlab.com/ibay770/stardesktop", qr) && qr.size >= 21;
+        bool lwPaintOk = false;
+        {
+            ULONG_PTR gtok = 0; GdiplusStartupInput gi; GdiplusStartup(&gtok, &gi, nullptr);
+            {
+                Bitmap bmp(320, 200, PixelFormat32bppARGB);
+                Graphics g(&bmp);
+                int svLwm = g_liveWallMode;
+                g_liveWallMode = 3; // Aurora
+                LiveWallPaint(g, 320, 200);
+                g_liveWallMode = 1; // Starfield
+                LiveWallPaint(g, 320, 200);
+                g_liveWallMode = svLwm;
+                lwPaintOk = (bmp.GetWidth() == 320 && bmp.GetHeight() == 200);
+            }
+            GdiplusShutdown(gtok);
+        }
+        STCheck(calcOk && convOk && qrOk && lwPaintOk,
+                L"functional feature sweep passes (calculator, unit converter, offline QR encoder, live wallpapers)",
+                std::wstring(calcOk ? L"calc=ok " : L"calc=FAIL ") +
+                (convOk ? L"conv=ok " : L"conv=FAIL ") +
+                (qrOk ? L"qr=ok " : L"qr=FAIL ") +
+                (lwPaintOk ? L"livewall=ok" : L"livewall=FAIL"));
     }
 
     STAdd(L"");

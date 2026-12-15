@@ -45,6 +45,7 @@ static void VdClearCustomWallpaper(int i) {
 
 static void VdSetHideIcons(int i, bool hide) {
     RegSetDword((L"VdHideIcons" + std::to_wstring(i)).c_str(), hide ? 1u : 0u);
+    if (g_vdCount < 2) RegSetDword(L"DeskHideIcons", hide ? 1u : 0u);
     if (i == g_vdCur) {
         g_deskHideIcons = hide;
         if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);

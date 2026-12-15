@@ -1,5 +1,21 @@
 # StarDesktop changelog
 
+## 4.73.0
+- **UI Typography & Spacing Polish (Desktop Icons, Flyouts & Settings):**
+  - **Desktop Icons:** Fixed the 10 px icon-over-label overlap (`48 px` icon ended at `y+56` while labels started at `y+46`), added full Per-Monitor DPI scaling (`Sc()`) to `CellW()`, `CellH()`, `CellMargin()`, `DeskIconPx()`, `DeskIconTop()`, `DeskLabelTop()`, `DeskLabelH()`, and inline rename boxes so desktop icon text has crisp breathing room at 100%, 125%, 150%, and 200% DPI.
+  - **Settings Window (`SetProcImpl`):** Raised row height (`36 -> 48 px`), widened default canvas (`860 × 640`) & sidebar (`168 px`), moved and enlarged the search box (`32 px` tall in header), separated setting labels from sub-hints cleanly (eliminating direct text collision on every row with a hint), and enlarged toggle/choice/keybind/About buttons.
+  - **Flyouts (`Quick Settings`, `Notification Center`, `Calendar`, `Appearance`, `Tray Overflow`, `Start Menu Results`, `Tooltips`):**
+    - **Quick Settings:** Widened default flyout (`420 -> 464 px`), raised tile height (`56 -> 64 px`), fixed Media title vs. artist overlap, and enlarged Wi-Fi rows and power buttons (`"Shut down"` / `"Sign out"` no longer clip).
+    - **Notification Center:** Raised row height (`68 -> 80 px`) with non-overlapping title/meta/body bands AND fixed a hit-testing bug where row count was passed to `NotifHit()` instead of window pixel height.
+    - **Calendar Flyout:** Dynamically measures `HH:MM` clock width so `:ss` never overlaps the hours/minutes at high DPI, lowered the date line below the clock, and split the footer into non-overlapping left/right timezone zones.
+    - **Appearance Flyout (`BarLookProcImpl`):** Fixed the shortcut-hint overlap over the Aero Glass row, separated `"Start menu layout"` from `"Win+Shift+U cycles"`, and enlarged the layout pills (`16 -> 22 px`).
+    - **Start Menu / Launcher Results, Tray Overflow & Tooltips:** Raised result row height (`38 -> 44 px`), enlarged Tray Overflow cells/header, and added vertical/horizontal padding to balloon tooltips.
+- **Hide / Show All Desktop Icons Shortcut (`Shift+R` & `Win+Shift+H`):**
+  - Press **`Shift+R`** on the desktop (primary or secondary monitor) to instantly hide or restore all desktop icons, fences, and stack headers (clears selection/hover/rename and blocks clicks on hidden icons without interfering with typing capital `R` in any app).
+  - Added global rebindable hotkey **`Win+Shift+H`** (`HK_HIDEICONS`, rebindable in Settings -> Keys & `:hotkey`), `:icons` / `:hideicons` launcher commands, always-visible desktop right-click menu item (`"Show desktop icons\tShift+R"`), and persistence across restarts in both single-desktop and multi-desktop modes.
+- **Workspace Cleanup & Full Functional Test Suite:**
+  - Deleted 59 legacy versioned binaries, installers, portable ZIPs, and probe folders (`~199 MB` freed) and expanded `--self-test` with `4.73.0` typography, non-overlap, hit-testing, `Shift+R`/`Win+Shift+H` toggle, and cross-feature functional verification checks.
+
 ## 4.72.0
 - **macOS-Style Smooth Virtual Desktops (Spaces) Overhaul (`feat_v472_spaces.h`):**
   - **60 FPS Horizontal Slide Transition (`CLS_VDSLIDE`):** Switching Spaces (`Win+Ctrl+Left/Right/1..9`, trackpad/horizontal wheel swipe, taskbar Space pill, or `:space`) freezes the outgoing Space frame before swapping underneath (eliminating window/wallpaper flicker), then glides the incoming Space in at 60 FPS (`240 ms` cubic ease-out) separated by a dark 24 px macOS Space gutter while keeping the taskbar rock-solid.
