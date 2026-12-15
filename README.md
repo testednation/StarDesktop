@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.73.0"><img src="https://img.shields.io/badge/release-v4.73.0-blue?style=flat-square" alt="Release v4.73.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0"><img src="https://img.shields.io/badge/release-v4.74.0-blue?style=flat-square" alt="Release v4.74.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.73.0`)
+## Download (`v4.74.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.73.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.73.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.73.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `f2f5eec40cf49cb9a84e64ae37590cecdb60a4e6ccc936276b02ce09543bfcc6` |
-| [`StarDesktop-Portable-4.73.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.73.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `a9ec154d3128fa38a5f3d228e60d4fed3a216b88cc128a036fc80228cc04aa75` |
+| [`StarDesktop-Setup-4.74.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `9debda6d75cf2dca2d28e480b705cd83b482562c12a01d45d2efe82d9dc994ac` |
+| [`StarDesktop-Portable-4.74.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `91300c484eb9e92871d580e67fc60236741c7a2b7aa619a08614856943942f4d` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -34,7 +34,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 
 ## Highlights
 
-- **Single Executable, Zero Runtime:** Pure Win32 + GDI+ with no .NET, Electron, WebView2, or third-party DLLs. Settings live in `HKCU\Software\StarDesktop`; logs and caches in `%LOCALAPPDATA%\StarDesktop`.
+- **Single Executable, Zero Runtime & Instant Logon (`4.74`):** Pure Win32 + GDI+ with no .NET, Electron, WebView2, or third-party DLLs. Signals Windows `ShellDesktopSwitchEvent` / `ShellReadyEvent`, satisfies `userinit.exe`'s `WaitForInputIdle()` in `< 1 ms`, uses non-blocking work-area broadcasts, and defers heavy I/O/COM startup so the desktop appears immediately on logon with zero 30-second delay. Settings live in `HKCU\Software\StarDesktop`; logs and caches in `%LOCALAPPDATA%\StarDesktop`.
 - **Crisp Per-Monitor DPI Typography & Instant Clean Desktop (`4.73`):**
   - Spacious non-overlapping layouts across Desktop Icons (DPI-scaled cells with clean icon-to-label separation), Settings (`48 px` rows, `32 px` header search bar, separated label/hint lines), Quick Settings (`464 px` tiles, media, Wi-Fi & power rows), Notification Center (`80 px` rows + fixed row hit-testing), Calendar (measured `HH:MM` + `:ss` clock & split footer), Appearance flyout, Tray Overflow, and Start Menu results.
   - Press **`Shift+R`** on the desktop (or **`Win+Shift+H`** globally / `:icons`) to hide or restore all desktop icons, fences, and stack headers cleanly with persistence across restarts.

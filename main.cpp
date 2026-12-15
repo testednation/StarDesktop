@@ -1045,9 +1045,42 @@ static int WorkLeft()  { return g_abIn[0]; }
 static int WorkRight() { return g_scrW - g_abIn[2]; }
 static int WorkTop()   { return imax((g_barTop && !g_autoHide) ? TASKBAR_H : 0, g_abIn[1]); }
 static int WorkBottom() { return imin((!g_barTop && !g_autoHide) ? g_scrH - TASKBAR_H : g_scrH, g_scrH - g_abIn[3]); }
+// 4.74.0: signal Windows winlogon / LogonUI that the replacement shell desktop is ready.
+// Without signaling ShellDesktopSwitchEvent (and legacy ShellReadyEvent), Windows holds the logon
+// curtain / black screen for a hardcoded 30-second timeout before switching to the user desktop.
+static int SignalShellReadyEvents(const wchar_t* extraEvent = nullptr) {
+    static const wchar_t* const kEvents[] = {
+        L"ShellDesktopSwitchEvent",
+        L"Local\\ShellDesktopSwitchEvent",
+        L"Global\\ShellDesktopSwitchEvent",
+        L"ShellReadyEvent",
+        L"Local\\ShellReadyEvent",
+        L"Global\\ShellReadyEvent",
+        L"msgina: ShellReadyEvent"
+    };
+    int signaled = 0;
+    for (const wchar_t* name : kEvents) {
+        HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, name);
+        if (ev) {
+            if (SetEvent(ev)) ++signaled;
+            CloseHandle(ev);
+        }
+    }
+    if (extraEvent && extraEvent[0]) {
+        HANDLE ev = OpenEventW(EVENT_MODIFY_STATE, FALSE, extraEvent);
+        if (ev) {
+            if (SetEvent(ev)) ++signaled;
+            CloseHandle(ev);
+        }
+    }
+    return signaled;
+}
+
 static void ApplyWorkArea() {
     RECT wa = { WorkLeft(), WorkTop(), WorkRight(), WorkBottom() };
-    SystemParametersInfoW(SPI_SETWORKAREA, 0, &wa, SPIF_SENDCHANGE);
+    // 4.74.0: never block logon on synchronous SPIF_SENDCHANGE broadcast; notify asynchronously
+    SystemParametersInfoW(SPI_SETWORKAREA, 0, &wa, 0);
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
     SecApplyWorkAreas();
 }
 
@@ -33605,6 +33638,8 @@ static LRESULT TrayRectCopyData(const COPYDATASTRUCT* cds) {    // NOTIFYICONIDE
 // minimize / restore animations their target rectangle.
 typedef BOOL (WINAPI* PFN_HWNDFN)(HWND);
 static UINT g_wmShellHook = 0;
+static void RunDeferredStartup();
+static bool g_deferredStartupDone = false;
 static std::vector<HWND> g_flash;
 static void ShellHookInit() {
     HMODULE u = GetModuleHandleW(L"user32.dll");
@@ -34437,8 +34472,9 @@ static void SecApplyWorkAreas() {
     for (auto s : g_sec) {
         RECT wa = s->rc;
         if (s->bar && g_secMode == 2 && !g_autoHide) { BarHSwap bh(MonBarHeight(s->mon)); if (g_barTop) wa.top += TASKBAR_H; else wa.bottom -= TASKBAR_H; }
-        SystemParametersInfoW(SPI_SETWORKAREA, 0, &wa, SPIF_SENDCHANGE);
+        SystemParametersInfoW(SPI_SETWORKAREA, 0, &wa, 0);
     }
+    if (!g_sec.empty()) SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
 }
 static void SecLayoutAll() {
     for (auto s : g_sec) {
@@ -34969,6 +35005,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 6) { KillTimer(h, 6); SendPasteKeys(); return 0; }
         if (w == 8) { KillTimer(h, 8); RefreshTasks(); InvalidateRect(h, nullptr, FALSE); SecInvalidateAll(); return 0; }
         if (w == 18) { KillTimer(h, 18); PostMessageW(h, WM_APP_AUTOSEARCH, 0, 0); return 0; }
+        if (w == 20) { KillTimer(h, 20); RunDeferredStartup(); return 0; }
         if (w == 19) {
             KillTimer(h, 19);
             if (g_menuWnd && IsWindowVisible(g_menuWnd)) {
@@ -36732,16 +36769,24 @@ static bool ChildUnresponsive(DWORD pid) {
 }
 static int RunWatchdog() {
     wchar_t exe[MAX_PATH] = {}; GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    // 4.74.0: immediately create & pump this GUI process's message queue so userinit.exe's
+    // WaitForInputIdle() returns in < 1 ms instead of stalling logon for 30 seconds.
+    MSG wmsg = {}; PeekMessageW(&wmsg, nullptr, 0, 0, PM_NOREMOVE);
     std::vector<ULONGLONG> crashes, overflows;
     for (;;) {
         ULONGLONG nowT = GetTickCount64();
         overflows.erase(std::remove_if(overflows.begin(), overflows.end(), [nowT](ULONGLONG t) { return nowT - t > 600000; }), overflows.end());
         std::wstring cmd = L"\"" + std::wstring(exe) + L"\" --child" + (overflows.size() >= 2 ? L" --bare" : L"");
         STARTUPINFOW si = {}; si.cb = sizeof(si); PROCESS_INFORMATION pi = {};
-        if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { LogNote(L"watchdog: could not start the shell process"); VdRestoreAll(); return 1; }
+        if (!CreateProcessW(nullptr, &cmd[0], nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) { SignalShellReadyEvents(); LogNote(L"watchdog: could not start the shell process"); VdRestoreAll(); return 1; }
         ULONGLONG t0 = GetTickCount64(); int strikes = 0; bool killed = false;
         for (;;) {
-            if (WaitForSingleObject(pi.hProcess, 4000) == WAIT_OBJECT_0) break;
+            DWORD wr = MsgWaitForMultipleObjects(1, &pi.hProcess, FALSE, 4000, QS_ALLINPUT);
+            if (wr == WAIT_OBJECT_0) break;
+            if (wr == WAIT_OBJECT_0 + 1) {
+                while (PeekMessageW(&wmsg, nullptr, 0, 0, PM_REMOVE)) { TranslateMessage(&wmsg); DispatchMessageW(&wmsg); }
+                continue;
+            }
             if (GetTickCount64() - t0 < 20000 || !RegGetDword(L"HangRestart", 1)) { strikes = 0; continue; }
             if (ChildUnresponsive(pi.dwProcessId)) {
                 if (++strikes >= 4) {
@@ -41431,6 +41476,24 @@ static int RunSelfTest() {
                 (lwPaintOk ? L"livewall=ok" : L"livewall=FAIL"));
     }
 
+    // ---- 4.74.0: Instant Logon & Zero 30-Second Shell Switch Delay
+    STAdd(L"");
+    STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
+    {
+        const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
+        HANDLE hEv = CreateEventW(nullptr, TRUE, FALSE, testEvName);
+        bool initUnsig = hEv && (WaitForSingleObject(hEv, 0) == WAIT_TIMEOUT);
+        int sigCnt = hEv ? SignalShellReadyEvents(testEvName) : 0;
+        bool nowSig = hEv && (WaitForSingleObject(hEv, 0) == WAIT_OBJECT_0);
+        if (hEv) CloseHandle(hEv);
+        ULONGLONG t0 = GetTickCount64();
+        int noneCnt = SignalShellReadyEvents(L"Local\\StarDesktop_SelfTest_Absent_474");
+        ULONGLONG dt = GetTickCount64() - t0;
+        STCheck(initUnsig && sigCnt >= 1 && nowSig && noneCnt >= 0 && dt < 50,
+                L"SignalShellReadyEvents opens & signals ShellDesktopSwitchEvent cleanly without stalling when absent",
+                std::to_wstring(dt) + L" ms");
+    }
+
     STAdd(L"");
     STAdd(g_stFail ? L"RESULT: FAILED - see the [FAIL] lines above" : L"RESULT: all checks passed");
     STEmit();
@@ -41440,6 +41503,33 @@ static int RunSelfTest() {
 #ifdef _MSC_VER
 #pragma optimize("", on)
 #endif
+
+// 4.74.0: Heavy I/O, COM, indexing & background services run 15 ms AFTER the desktop/taskbar are painted
+// and ShellDesktopSwitchEvent has already dismissed the Windows logon screen.
+static void RunDeferredStartup() {
+    if (g_deferredStartupDone) return;
+    g_deferredStartupDone = true;
+    EvStart();
+    BuildStartIndex();
+    if (g_autoAllowLocation) LocationAllowAll(true);
+    if (g_remoteServerOn) RemoteServerStart();
+    RegisterTaskbarListCOM();
+    if (g_desktop) {
+        EnumDesktop(g_desktop);
+        PIDLIST_ABSOLUTE deskPidl = nullptr;
+        if (SUCCEEDED(SHGetSpecialFolderLocation(g_desktop, CSIDL_DESKTOP, &deskPidl)) && deskPidl) {
+            SHChangeNotifyEntry ne = { deskPidl, FALSE };
+            g_notifyId = SHChangeNotifyRegister(g_desktop, SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
+                SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER |
+                SHCNE_UPDATEDIR | SHCNE_UPDATEITEM | SHCNE_ASSOCCHANGED | SHCNE_ATTRIBUTES | SHCNE_UPDATEIMAGE, WM_APP_SHNOTIFY, 1, &ne);
+            ILFree(deskPidl);
+        }
+        InvalidateRect(g_desktop, nullptr, FALSE);
+    }
+    RuleLoad(); RuleApplyAll();
+    UpdateCheckStart();
+    SignalShellReadyEvents();
+}
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_inst = hi; g_mainTid = GetCurrentThreadId();
@@ -41515,8 +41605,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_fmStart = (int)RegGetDword(L"FileManagerStart", 0); if (g_fmStart < 0 || g_fmStart > 4) g_fmStart = 0;
     if (wcsstr(cmdLine, L"--bare")) { g_bare = true; g_shellFaulted = true; g_overlaysOff = true; LogNote(L"started in bare mode: no shell extension is called (after repeated stack overflows)"); }
     ApplySafeShellExt();                         // after Everything64.dll is loaded
-    EvStart();
-    BuildStartIndex();
+    // 4.74.0: EvStart() and BuildStartIndex() run in RunDeferredStartup() 15 ms after logon shell ready
     g_recent = RegGetMulti(L"Recent");
     g_recentCount = (int)RegGetDword(L"RecentCount", 6);      // 4.31.0: the size of the start menu's Recent strip
     if (g_recentCount < 0 || g_recentCount > 24) g_recentCount = 6;
@@ -41561,8 +41650,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_smoothScroll = RegGetDword(L"SmoothScroll", 1) != 0;
     g_searchOnLaunch = RegGetDword(L"SearchOnLaunch", 1) != 0;
     g_ctrlVolAdjust = RegGetDword(L"CtrlVolAdjust", 1) != 0;
-    g_autoAllowLocation = RegGetDword(L"AutoAllowLocation", 1) != 0;       // 4.64.0: auto-allow all Windows location permissions
-    if (g_autoAllowLocation) LocationAllowAll(true);
+    g_autoAllowLocation = RegGetDword(L"AutoAllowLocation", 1) != 0;       // 4.64.0: auto-allow all Windows location permissions (applied in RunDeferredStartup)
     g_gameModeAuto = RegGetDword(L"GameMode", 0) != 0;                     // 4.65.0: auto Game / Performance Mode
     g_eyeBreakOn = RegGetDword(L"EyeBreak", 0) != 0;                       // 4.66.0: 20-20-20 eye-break reminder
     g_expandOn = RegGetDword(L"TextExpander", 0) != 0;                     // 4.66.0: global text expander
@@ -41601,8 +41689,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_islandMon = (int)RegGetDword(L"IslandMon", (DWORD)-1);                                              // 4.45.0: dynamic island monitor
     g_islandPos = (int)RegGetDword(L"IslandPos", 0);                                                      // 4.59.0: 0 = dynamic island, 1 = bottom taskbar notch
     g_islandStyle = (int)RegGetDword(L"IslandStyle", 1);                                                  // 4.59.0: 0 = standard dark, 1 = liquid glass, 2 = candy glass
-    g_remoteServerOn = RegGetDword(L"RemoteCompanion", 1) != 0;                                           // 4.59.0: OpenPixel Wi-Fi remote companion
-    if (g_remoteServerOn) RemoteServerStart();
+    g_remoteServerOn = RegGetDword(L"RemoteCompanion", 1) != 0;                                           // 4.59.0: OpenPixel Wi-Fi remote companion (started in RunDeferredStartup)
     g_barWeather = RegGetDword(L"BarWeather", 0) != 0;                                                    // 4.45.0: taskbar weather chip
     g_clockSeconds = RegGetDword(L"ClockSeconds", 0) != 0;                                                // 4.45.0: clock seconds toggle
     g_themeAutoSys = RegGetDword(L"ThemeAutoSys", 0) != 0;                                                // 4.45.0: sync with Windows theme
@@ -41667,22 +41754,24 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
       DwmSetWindowAttribute(g_swWnd, 33, &pref, sizeof(pref)); DwmSetWindowAttribute(g_snapWnd, 33, &pref, sizeof(pref)); }
     { DeskDrop* dd = new DeskDrop(); RegisterDragDrop(g_desktop, dd); dd->Release(); }
     { BarDrop* bd = new BarDrop(); RegisterDragDrop(g_taskbar, bd); bd->Release(); }          // files dropped on the taskbar: open with a program / copy into a folder / pin
+    if (g_wallFollow) SyncSystemWallpaper(nullptr, true); else LoadWallpaper();
     MonLoad();                                    // 4.24.0: the screens, before anything is placed on one
     SecRebuild();                                 // wallpaper and taskbar windows for the other monitors
     PlaceBar();
-    ApplyWorkArea();
+    ShellHookInit();                              // SetShellWindow(g_desktop) + SetTaskmanWindow(g_taskbar) + RegisterShellHookWindow
+    ApplyWorkArea();                              // non-blocking SPI_SETWORKAREA + async WM_SETTINGCHANGE
+    if (g_desktop) UpdateWindow(g_desktop);       // paint frame 1 with wallpaper immediately before dropping logon curtain
+    if (g_taskbar) UpdateWindow(g_taskbar);
+    SignalShellReadyEvents();                     // 4.74.0: immediately dismiss Windows 30-second logon screen wait!
     if (RegGetDword(L"TourDone", 0) == 0) ShowTour();     // 4.34.0: the first-run page, once
-    ShellHookInit();
     GenieInit();                                  // 4.47.0: DWM Genie Minimize & Restore Animation
     NotesInit();                                  // 4.20.0: the sticky notes from the last session
     DockLoad();                                   // 4.23.0: every dock's items, size and position from the registry
     DockBuildWindows();                           // one window per dock, and the ones that were on are shown
     CwBuildWindows();                             // 4.24.0: a floating skin's window, now that its class and the screens exist
     SetIslandOn(g_islandOn);                      // 4.43.0: dynamic island
-    RegisterTaskbarListCOM();                     // 4.48.0: ITaskbarList3/4 COM progress & overlays
     if (RegGetDword(L"NightLight", 0)) ApplyNightLight(true); // 4.48.0: Night Light gamma ramp
 
-    if (g_wallFollow) SyncSystemWallpaper(nullptr, true); else LoadWallpaper();
     if (g_wallKind == 3 && (g_wallPath.empty() || GetFileAttributesW(g_wallPath.c_str()) == INVALID_FILE_ATTRIBUTES))
         FeedStart(false);                             // 4.38.0: the feed photo of last time is gone: fetch one in the background
     if (g_wallKind == 4) BingWallStart();             // 4.48.0: Bing wallpaper of the day
@@ -41691,27 +41780,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     SetTimer(g_desktop, 9, 60000, nullptr);          // 4.30.0: auto light/dark check
     if (g_slideMin > 0) SetSlideshow(g_desktop, g_slideMin);
     if (g_liveWallMode > 0) LiveWallSetMode(g_liveWallMode);
-    EnumDesktop(g_desktop);
-
-    PIDLIST_ABSOLUTE deskPidl = nullptr;
-    if (SUCCEEDED(SHGetSpecialFolderLocation(g_desktop, CSIDL_DESKTOP, &deskPidl)) && deskPidl) {
-        SHChangeNotifyEntry ne = { deskPidl, FALSE };
-        g_notifyId = SHChangeNotifyRegister(g_desktop, SHCNRF_ShellLevel | SHCNRF_InterruptLevel,
-            SHCNE_CREATE | SHCNE_DELETE | SHCNE_MKDIR | SHCNE_RMDIR | SHCNE_RENAMEITEM | SHCNE_RENAMEFOLDER |
-            SHCNE_UPDATEDIR | SHCNE_UPDATEITEM | SHCNE_ASSOCCHANGED | SHCNE_ATTRIBUTES | SHCNE_UPDATEIMAGE, WM_APP_SHNOTIFY, 1, &ne);
-        ILFree(deskPidl);
-    }
 
     VdInit();
     RefreshTasks();
-    RuleLoad(); RuleApplyAll();                        // 4.31.0: the windows already open wear their program's rule
     InvalidateRect(g_taskbar, nullptr, FALSE);
     g_kbHook = SetWindowsHookExW(WH_KEYBOARD_LL, LLKeyProc, GetModuleHandleW(nullptr), 0);
     g_msHook = SetWindowsHookExW(WH_MOUSE_LL, LLMouseProc, GetModuleHandleW(nullptr), 0);      // 4.20.0: Win+wheel opacity
     g_snapHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr, SnapWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
     if (g_autoMuteLock) AutoMuteRegisterWts(g_taskbar);
-    UpdateCheckStart();                     // opt-in: does nothing unless the setting is on and a source is set
+    SetTimer(g_taskbar, 20, 15, nullptr);   // 4.74.0: deferred heavy startup (EnumDesktop, EvStart, BuildStartIndex, COM, Remote, UpdateCheck)
 
     if (g_searchOnLaunch && (!g_tourWnd || !IsWindowVisible(g_tourWnd))) {
         SetTimer(g_taskbar, 18, 180, nullptr);

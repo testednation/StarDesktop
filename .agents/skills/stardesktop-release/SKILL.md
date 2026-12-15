@@ -1,7 +1,7 @@
 ---
 name: stardesktop-release
 description: >-
-  Clean legacy version artifacts, build x64 + x86, run the full 459-check functional self-test suite, package Inno Setup installer + portable ZIP, update README/latest.txt, push to GitLab via SSH, and publish versioned StarDesktop GitLab Releases using C:\BuildTools and the dedicated Helium MCP server. Use when the user asks to build, test, clean old versions, version, package, or publish a StarDesktop release.
+  Clean legacy version artifacts, build x64 + x86, run the full 460-check functional self-test suite, package Inno Setup installer + portable ZIP, update README/latest.txt, push to GitLab via SSH, and publish versioned StarDesktop GitLab Releases using C:\BuildTools and the dedicated Helium MCP server. Use when the user asks to build, test, clean old versions, version, package, or publish a StarDesktop release.
 ---
 
 # StarDesktop Build, Functional Self-Test & GitLab Release Runbook
@@ -24,6 +24,10 @@ description: >-
 - **GDI+ lifetime rule**: always destroy `Gdiplus::Bitmap` / `Gdiplus::Graphics` inside an inner `{ ... }` scope *before* calling `GdiplusShutdown(tok)` (destroying GDI+ objects after shutdown deadlocks/hangs `--self-test`).
 - **Floating widgets (`CLS_SKIN`) & Space HUD (`CLS_VDHUD`) use `WS_EX_LAYERED` + `UpdateLayeredWindow(ULW_ALPHA)`**: keep the 32-bit DIB selected in `mdc` during `UpdateLayeredWindow` with `Graphics::Flush(FlushIntentionSync)`, and never `SetWindowPos(..., HWND_BOTTOM)` on floating widgets (keep `g_desktop` / `SecWall` pinned to `HWND_BOTTOM` via `WM_WINDOWPOSCHANGING` instead).
 - **Per-Monitor DPI typography**: `DrawTextC` uses `UnitPoint` (auto-scales with DPI), so desktop icons (`CellW`, `CellH`, `DeskLabelTop`, `DeskLabelH`), Settings (`ST_ROWH >= 48`), and flyouts must maintain non-overlapping bounds and generous padding.
+- **Zero-delay Windows logon shell rules (critical for `Winlogon\Shell`)**:
+  - Always call `SignalShellReadyEvents()` (`ShellDesktopSwitchEvent`, `ShellReadyEvent`, `msgina: ShellReadyEvent`) immediately after frame 1 of `g_desktop` + `g_taskbar` is painted so `winlogon`/`LogonUI` never stalls on its 30-second timeout.
+  - Keep `RunWatchdog()` pumping its queue via `PeekMessageW` + `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` so `userinit.exe`'s `WaitForInputIdle()` returns in `< 1 ms`.
+  - Keep `ApplyWorkArea()` / `SecApplyWorkAreas()` non-blocking (`SPI_SETWORKAREA` with `0` flags + `SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0)`), and keep heavy I/O/COM/network startup inside `RunDeferredStartup()` (one-shot `WM_TIMER` id `20` on `g_taskbar`, `15 ms` after the message loop starts).
 
 ## 1. Clean Old Versions & Build Clutter (Optional / On Request)
 Remove legacy versioned EXEs, old `dist/` packages, and untracked scratch probe folders (`gen/`, `gentest/`, legacy `*.log`, `Everything*.dll`) while preserving git-tracked `tmplib/` (used by `build.bat` as `uuid.lib` fallback):
@@ -70,7 +74,7 @@ $fail32 = (Get-Content selftest.log | Select-String '\[FAIL\]').Count
 Write-Output "x64=$($p64.ExitCode) ($ok64 ok, $fail64 failed) | x86=$($p32.ExitCode) ($ok32 ok, $fail32 failed)"
 Get-Content selftest.log | Select-String -Pattern 'render passes \(all\)|RESULT:|\[FAIL\]'
 ```
-Confirm both exit codes are `0`, `0 failed` (459+ ok), `48 ok, 0 failed` render passes, and `RESULT: all checks passed`.
+Confirm both exit codes are `0`, `0 failed` (460+ ok), `48 ok, 0 failed` render passes, and `RESULT: all checks passed`.
 
 ## 4. Package Installer & Portable ZIP + Compute SHA-256
 ```powershell

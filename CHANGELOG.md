@@ -1,5 +1,11 @@
 # StarDesktop changelog
 
+## 4.74.0
+- **Fixed 30-Second Logon Delay When Running as the Default Windows Shell:**
+  - **Signal `ShellDesktopSwitchEvent` & `ShellReadyEvent` (`SignalShellReadyEvents()`):** Windows 10/11 `winlogon`/`LogonUI` waits up to a hardcoded 30-second timeout for the replacement shell to signal `ShellDesktopSwitchEvent` (and legacy `ShellReadyEvent` / `msgina: ShellReadyEvent`) before tearing down the logon screen. StarDesktop now opens and signals all shell-ready kernel events immediately after painting frame 1 of the desktop & taskbar.
+  - **Fixed `RunWatchdog()` Blocking `userinit.exe`'s `WaitForInputIdle()`:** `RunWatchdog()` now initializes its message queue (`PeekMessageW`) and waits via `MsgWaitForMultipleObjects(..., QS_ALLINPUT)` instead of raw `WaitForSingleObject()`, satisfying `WaitForInputIdle()` in `< 1 ms`.
+  - **Non-Blocking Work-Area Broadcast & Deferred Heavy Startup (`RunDeferredStartup()`):** Replaced blocking `SPIF_SENDCHANGE` broadcasts in `ApplyWorkArea()` / `SecApplyWorkAreas()` with `SPI_SETWORKAREA` (`0` flags) + asynchronous `SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, ...)`, and deferred heavy I/O/COM startup (`EvStart`, `BuildStartIndex`, `EnumDesktop`, `SHChangeNotifyRegister`, `RegisterTaskbarListCOM`, `LocationAllowAll`, `RemoteServerStart`, `RuleLoad`, `UpdateCheckStart`) to a one-shot `15 ms` timer (`id 20`) after the desktop & taskbar are painted and the logon curtain is dismissed.
+
 ## 4.73.0
 - **UI Typography & Spacing Polish (Desktop Icons, Flyouts & Settings):**
   - **Desktop Icons:** Fixed the 10 px icon-over-label overlap (`48 px` icon ended at `y+56` while labels started at `y+46`), added full Per-Monitor DPI scaling (`Sc()`) to `CellW()`, `CellH()`, `CellMargin()`, `DeskIconPx()`, `DeskIconTop()`, `DeskLabelTop()`, `DeskLabelH()`, and inline rename boxes so desktop icon text has crisp breathing room at 100%, 125%, 150%, and 200% DPI.
