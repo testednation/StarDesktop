@@ -46,6 +46,7 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #include <urlmon.h>       // launcher: exchange rates download
 #include <wininet.h>
 #include <winioctl.h>     // native direct NTFS MFT / USN journal file search
+#include <dbt.h>          // 4.75.0: WM_DEVICECHANGE volume hot-plug
 #include <winsvc.h>       // 4.64.0: Geolocation service (lfsvc) auto-allow location
 #include <intrin.h>       // 4.66.0: __cpuid hardware report
 #include <cstdio>
@@ -2809,7 +2810,7 @@ static void DoAeroShake(HWND active) {
     if (!g_shakeHidden.empty()) {
         ShakeRestore();
     } else {
-        EnumWindows([](HWND w, LPARAM l) -> BOOL {
+        EnumWindows([](HWND w, LPARAM l) CALLBACK -> BOOL {
             HWND active = (HWND)l;
             if (w == active || !IsWindowVisible(w) || IsIconic(w)) return TRUE;
             if (w == g_taskbar || w == g_desktop || w == g_menuWnd || w == g_pvWnd) return TRUE;
@@ -3853,7 +3854,11 @@ static inline uint64_t MftBloomSig(const wchar_t* lower, size_t len) {
 }
 
 struct MftVol {
-    wchar_t letter = 0;
+    wchar_t letter = 0;                 // 0 for UNC roots
+    std::wstring rootPath;              // 4.75.0: "C:\\" or "\\\\server\\share\\"
+    UINT driveType = DRIVE_FIXED;       // 4.75.0: DRIVE_FIXED/REMOVABLE/REMOTE/CDROM/RAMDISK
+    DWORD volumeSerial = 0;             // 4.75.0: detects a swapped removable volume
+    bool stale = false;                 // 4.75.0: cached copy that still needs a rescan
     bool fromMft = false;
     DWORDLONG journalId = 0;
     USN nextUsn = 0;
@@ -3869,8 +3874,8 @@ struct EvJob  { int gen; std::wstring q; };
 struct EvDone { int gen; int st; std::vector<Hit> hits; bool indexing; std::wstring ver; };
 
 static CRITICAL_SECTION g_evCs;
-static CRITICAL_SECTION g_mftCs;
-static bool g_mftCsReady = false;
+static SRWLOCK g_mftCs = SRWLOCK_INIT;   // 4.75.0: shared for searches, exclusive for publish/USN
+static bool g_mftCsReady = true;
 static HANDLE g_evEvent = nullptr, g_evThread = nullptr, g_mftThread = nullptr;
 static bool g_evHaveJob = false;
 static volatile LONG g_evQuit = 0;
@@ -3891,10 +3896,16 @@ static bool  g_mftFromCache = false;   // 4.70.0: true when loaded from persiste
 static ULONGLONG g_mftLastUsnPoll = 0;
 static std::unordered_map<std::wstring, DWORD> g_mftRuns;
 static bool g_mftRunsLoaded = false;
+static volatile LONG g_mftForceFull = 0;      // 4.75.0: :reindex forces rescanning every volume
+static volatile LONG g_mftVolGen = 0;         // 4.75.0: bumped on hot-plug reconcile
+static std::vector<std::wstring> g_mftPendingRoots;  // roots with a worker in flight (under g_mftCs)
+static volatile LONG g_mftWorkersActive = 0;
 
-static void MftEnsureCs() {
-    if (!g_mftCsReady) { InitializeCriticalSection(&g_mftCs); g_mftCsReady = true; }
-}
+static void MftEnsureCs() { /* SRWLOCK_INIT: nothing to initialize */ }
+static inline void MftLockShared()    { AcquireSRWLockShared(&g_mftCs); }
+static inline void MftUnlockShared()  { ReleaseSRWLockShared(&g_mftCs); }
+static inline void MftLockExcl()      { AcquireSRWLockExclusive(&g_mftCs); }
+static inline void MftUnlockExcl()    { ReleaseSRWLockExclusive(&g_mftCs); }
 
 static void MftEnablePriv(const wchar_t* priv) {
     HANDLE tok = nullptr;
@@ -3975,6 +3986,8 @@ static bool MftEnumVolume(wchar_t letter, MftVol& vol) {
 
     std::vector<BYTE> buf(65536);
     vol.letter = letter;
+    vol.rootPath = std::wstring(1, letter) + L":\\";
+    vol.stale = false;
     vol.fromMft = true;
     vol.journalId = haveJournal ? jd.UsnJournalID : 0;
     vol.nextUsn = haveJournal ? jd.NextUsn : 0;
@@ -4036,42 +4049,194 @@ static bool MftEnumVolume(wchar_t letter, MftVol& vol) {
     return true;
 }
 
-static bool MftSkipFallbackDir(const wchar_t* name) {
-    return _wcsicmp(name, L"$Recycle.Bin") == 0 || _wcsicmp(name, L"System Volume Information") == 0 ||
-           _wcsicmp(name, L"WinSxS") == 0 || _wcsicmp(name, L"node_modules") == 0 ||
-           _wcsicmp(name, L".git") == 0 || _wcsicmp(name, L"Temp") == 0 ||
-           _wcsicmp(name, L"Cache") == 0 || _wcsicmp(name, L"Code Cache") == 0;
+// 4.75.0: search covers every file on every included drive. The old hardcoded
+// skip list (WinSxS/node_modules/.git/Temp/caches) and the depth/entry caps are
+// gone; exclusions are opt-in only (HKCU SearchExcludeDirs, ';'-separated names
+// or path prefixes, empty by default = include everything). Reparse-point
+// directories are indexed as entries but not descended (cycle safety; on NTFS
+// the MFT path covers their targets anyway).
+static bool MftDriveTypeIncluded(UINT t) {
+    return t == DRIVE_FIXED || t == DRIVE_REMOVABLE || t == DRIVE_REMOTE ||
+           t == DRIVE_CDROM || t == DRIVE_RAMDISK;
+}
+static std::vector<std::wstring> MftExcludeList() {
+    std::vector<std::wstring> out;
+    std::wstring raw = RegGetStr(L"SearchExcludeDirs");
+    size_t at = 0;
+    while (at < raw.size()) {
+        size_t sc = raw.find(L';', at);
+        if (sc == std::wstring::npos) sc = raw.size();
+        std::wstring e = Lower(Trim(raw.substr(at, sc - at)));
+        if (!e.empty()) out.push_back(e);
+        at = sc + 1;
+    }
+    return out;
+}
+static bool MftIsExcluded(const std::vector<std::wstring>& excl,
+                          const std::wstring& nameLower, const std::wstring& pathLower) {
+    for (const auto& e : excl) {
+        if (e.find(L'\\') != std::wstring::npos) {
+            if (pathLower.compare(0, e.size(), e) == 0) return true;
+        } else if (nameLower == e) return true;
+    }
+    return false;
+}
+static std::wstring MftLongPath(const std::wstring& p) {
+    if (p.compare(0, 4, L"\\\\?\\") == 0) return p;
+    if (p.compare(0, 2, L"\\\\") == 0) return L"\\\\?\\UNC\\" + p.substr(2);
+    return L"\\\\?\\" + p;
 }
 
-static void MftScanDirRec(MftVol& vol, const std::wstring& dirPath, int32_t parentIdx, int depth, uint64_t& synthFrn, size_t maxEntries) {
-    if (g_evQuit || depth > 7 || vol.entries.size() >= maxEntries) return;
+struct MftRoot {
+    std::wstring rootPath;   // "C:\" or "\\server\share\"
+    wchar_t letter = 0;
+    UINT driveType = DRIVE_FIXED;
+};
+static std::wstring MftRootKey(const std::wstring& rootPath) { return Lower(rootPath); }
+static std::vector<MftRoot> MftEnumerateRoots() {
+    std::vector<MftRoot> roots;
+    wchar_t drives[512] = {};
+    DWORD dn = GetLogicalDriveStringsW(512, drives);
+    for (wchar_t* d = drives; dn && *d; d += wcslen(d) + 1) {
+        UINT t = GetDriveTypeW(d);
+        if (!MftDriveTypeIncluded(t)) continue;
+        MftRoot r;
+        r.rootPath = d;                       // "C:\"
+        r.letter = (wchar_t)towupper(d[0]);
+        r.driveType = t;
+        roots.push_back(r);
+    }
+    // Optional UNC roots (HKCU SearchUncRoots, ';'-separated, e.g. \\nas\media;\\srv\docs)
+    std::wstring raw = RegGetStr(L"SearchUncRoots");
+    size_t at = 0;
+    while (at < raw.size()) {
+        size_t sc = raw.find(L';', at);
+        if (sc == std::wstring::npos) sc = raw.size();
+        std::wstring u = Trim(raw.substr(at, sc - at));
+        at = sc + 1;
+        if (u.size() < 5 || u.compare(0, 2, L"\\\\") != 0) continue;
+        if (u.back() != L'\\') u.push_back(L'\\');
+        bool dup = false;
+        for (const auto& r : roots) if (MftRootKey(r.rootPath) == MftRootKey(u)) dup = true;
+        if (!dup) { MftRoot r; r.rootPath = u; r.letter = 0; r.driveType = DRIVE_REMOTE; roots.push_back(r); }
+    }
+    return roots;
+}
+
+// Parallel directory walk: a shared stack of directories, N worker threads,
+// entries appended under a walk-local lock. No depth limit, no entry cap
+// (only a memory safety ceiling), hidden/system included, long-path aware.
+struct MftWalkCtx {
+    MftVol* vol = nullptr;
+    CRITICAL_SECTION cs;
+    CONDITION_VARIABLE cv;
+    std::vector<std::pair<std::wstring, int32_t>> stack;  // (dirPath, parentIdx)
+    int active = 0;
+    bool done = false;
+    uint64_t synthFrn = 100;
+    std::vector<std::wstring> excl;
+};
+static void MftWalkOneDir(MftWalkCtx& ctx, const std::wstring& dirPath, int32_t parentIdx) {
+    std::wstring pat = MftLongPath(dirPath) + L"*";
     WIN32_FIND_DATAW fd = {};
-    std::wstring pat = dirPath + L"\\*";
-    HANDLE hf = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    HANDLE hf = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd,
+                                 FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (hf == INVALID_HANDLE_VALUE) return;
-    std::vector<std::pair<std::wstring, int32_t>> subdirs;
+    struct Found { std::wstring name; bool isDir; bool isReparse; };
+    std::vector<Found> found;
     do {
-        if (g_evQuit || vol.entries.size() >= maxEntries) break;
         const wchar_t* nm = fd.cFileName;
         if (nm[0] == L'.' && (nm[1] == 0 || (nm[1] == L'.' && nm[2] == 0))) continue;
-        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-        bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        uint64_t id = ++synthFrn;
-        uint64_t pfrn = parentIdx < 0 ? 5ULL : vol.entries[(size_t)parentIdx].frn;
-        int32_t idx = MftAddEntry(vol, id, pfrn, parentIdx, nm, wcslen(nm), isDir);
-        if (isDir && !isReparse && idx >= 0 && !MftSkipFallbackDir(nm)) {
-            subdirs.push_back(std::make_pair(dirPath + L"\\" + nm, idx));
-        }
-    } while (FindNextFileW(hf, &fd));
+        found.push_back({ nm,
+                          (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                          (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 });
+    } while (!g_evQuit && FindNextFileW(hf, &fd));
     FindClose(hf);
-    for (auto& sd : subdirs) {
-        if (g_evQuit || vol.entries.size() >= maxEntries) break;
-        MftScanDirRec(vol, sd.first, sd.second, depth + 1, synthFrn, maxEntries);
+    std::vector<std::pair<std::wstring, int32_t>> subdirs;
+    EnterCriticalSection(&ctx.cs);
+    for (const auto& f : found) {
+        if (ctx.vol->entries.size() >= 16000000) break;   // memory safety ceiling only
+        uint64_t id = ++ctx.synthFrn;
+        uint64_t pfrn = parentIdx < 0 ? 5ULL : ctx.vol->entries[(size_t)parentIdx].frn;
+        int32_t idx = MftAddEntry(*ctx.vol, id, pfrn, parentIdx,
+                                  f.name.c_str(), f.name.size(), f.isDir);
+        if (f.isDir && !f.isReparse && idx >= 0) {
+            std::wstring child = dirPath + f.name + L"\\";
+            if (!MftIsExcluded(ctx.excl, Lower(f.name), Lower(child)))
+                subdirs.push_back({ child, idx });
+        }
     }
+    for (auto& sd : subdirs) ctx.stack.push_back(std::move(sd));
+    LeaveCriticalSection(&ctx.cs);
+    if (!subdirs.empty()) WakeAllConditionVariable(&ctx.cv);
+}
+static DWORD WINAPI MftWalkThreadProc(LPVOID p) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    MftWalkCtx& ctx = *(MftWalkCtx*)p;
+    for (;;) {
+        std::pair<std::wstring, int32_t> job;
+        EnterCriticalSection(&ctx.cs);
+        while (ctx.stack.empty() && !ctx.done && !g_evQuit)
+            SleepConditionVariableCS(&ctx.cv, &ctx.cs, 500);
+        if (g_evQuit || (ctx.stack.empty() && ctx.active == 0)) {
+            ctx.done = true;
+            LeaveCriticalSection(&ctx.cs);
+            WakeAllConditionVariable(&ctx.cv);
+            return 0;
+        }
+        if (ctx.stack.empty()) { LeaveCriticalSection(&ctx.cs); continue; }
+        job = std::move(ctx.stack.back());
+        ctx.stack.pop_back();
+        ++ctx.active;
+        LeaveCriticalSection(&ctx.cs);
+        MftWalkOneDir(ctx, job.first, job.second);
+        EnterCriticalSection(&ctx.cs);
+        --ctx.active;
+        if (ctx.stack.empty() && ctx.active == 0) ctx.done = true;
+        LeaveCriticalSection(&ctx.cs);
+        WakeAllConditionVariable(&ctx.cv);
+    }
+}
+// Walk a whole root (drive or UNC). Returns false only when the root itself is
+// unreachable (offline network drive, empty card reader, ...); an empty but
+// reachable volume returns true with zero entries so stale data is dropped.
+static bool MftScanWalkVolume(const MftRoot& root, MftVol& vol) {
+    vol.letter = root.letter;
+    vol.rootPath = root.rootPath;
+    vol.driveType = root.driveType;
+    vol.fromMft = false;
+    vol.journalId = 0;
+    vol.nextUsn = 0;
+    vol.stale = false;
+    if (GetFileAttributesW(MftLongPath(root.rootPath).c_str()) == INVALID_FILE_ATTRIBUTES)
+        return false;
+    MftWalkCtx ctx;
+    ctx.vol = &vol;
+    ctx.excl = MftExcludeList();
+    InitializeCriticalSection(&ctx.cs);
+    InitializeConditionVariable(&ctx.cv);
+    ctx.stack.push_back({ root.rootPath, -1 });
+    int nThreads = root.driveType == DRIVE_REMOTE ? 6 : 4;
+    std::vector<HANDLE> threads;
+    for (int i = 0; i < nThreads; ++i) {
+        HANDLE th = CreateThread(nullptr, 0, MftWalkThreadProc, &ctx, 0, nullptr);
+        if (th) threads.push_back(th);
+    }
+    if (threads.empty()) {
+        // No threads: walk inline with the same stack discipline.
+        while (!ctx.stack.empty() && !g_evQuit) {
+            auto job = std::move(ctx.stack.back());
+            ctx.stack.pop_back();
+            MftWalkOneDir(ctx, job.first, job.second);
+        }
+    } else {
+        for (HANDLE th : threads) { WaitForSingleObject(th, INFINITE); CloseHandle(th); }
+    }
+    DeleteCriticalSection(&ctx.cs);
+    return true;
 }
 
 static int32_t MftEnsureChain(MftVol& vol, const std::wstring& fullDir, uint64_t& synthFrn) {
-    // fullDir like "C:\Users\Name" -> create parent nodes from volume root
     if (fullDir.size() < 3 || fullDir[1] != L':') return -1;
     int32_t cur = -1;
     size_t pos = 3;
@@ -4080,7 +4245,6 @@ static int32_t MftEnsureChain(MftVol& vol, const std::wstring& fullDir, uint64_t
         if (sl == std::wstring::npos) sl = fullDir.size();
         if (sl > pos) {
             std::wstring seg = fullDir.substr(pos, sl - pos);
-            // Reuse existing child under cur if already added
             int32_t found = -1;
             for (size_t i = 0; i < vol.entries.size(); ++i) {
                 const MftEntry& e = vol.entries[i];
@@ -4100,36 +4264,32 @@ static int32_t MftEnsureChain(MftVol& vol, const std::wstring& fullDir, uint64_t
     return cur;
 }
 
-static bool MftScanFallbackVolume(wchar_t letter, MftVol& vol) {
-    vol.letter = letter;
-    vol.fromMft = false;
-    vol.journalId = 0;
-    vol.nextUsn = 0;
-    uint64_t synthFrn = 100ULL;
-    const size_t kCap = 200000;
-    wchar_t sysDrive = L'C';
-    wchar_t winDir[MAX_PATH] = {};
-    if (GetWindowsDirectoryW(winDir, MAX_PATH) && winDir[0]) sysDrive = (wchar_t)towupper(winDir[0]);
-
-    if (towupper(letter) == sysDrive) {
-        std::vector<std::wstring> roots;
-        wchar_t up[MAX_PATH] = {};
-        if (GetEnvironmentVariableW(L"USERPROFILE", up, MAX_PATH) && up[0]) roots.push_back(up);
-        roots.push_back(std::wstring(1, letter) + L":\\Users\\Public");
-        roots.push_back(std::wstring(1, letter) + L":\\Program Files");
-        roots.push_back(std::wstring(1, letter) + L":\\Program Files (x86)");
-        roots.push_back(std::wstring(1, letter) + L":\\ProgramData\\Microsoft\\Windows\\Start Menu");
-        for (auto& rt : roots) {
-            if (g_evQuit || vol.entries.size() >= kCap) break;
-            if (GetFileAttributesW(rt.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-            int32_t pidx = MftEnsureChain(vol, rt, synthFrn);
-            MftScanDirRec(vol, rt, pidx, 0, synthFrn, kCap);
-        }
-    } else {
-        std::wstring root(1, letter); root += L":";
-        MftScanDirRec(vol, root, -1, 0, synthFrn, kCap);
+// Seed scan only (first run, no cache): shallow, capped, so Desktop/Documents
+// are searchable within milliseconds while the full index builds behind it.
+static void MftScanDirRec(MftVol& vol, const std::wstring& dirPath, int32_t parentIdx, int depth, uint64_t& synthFrn, size_t maxEntries) {
+    if (g_evQuit || depth > 7 || vol.entries.size() >= maxEntries) return;
+    WIN32_FIND_DATAW fd = {};
+    std::wstring pat = dirPath + L"\\*";
+    HANDLE hf = FindFirstFileExW(pat.c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (hf == INVALID_HANDLE_VALUE) return;
+    std::vector<std::pair<std::wstring, int32_t>> subdirs;
+    do {
+        if (g_evQuit || vol.entries.size() >= maxEntries) break;
+        const wchar_t* nm = fd.cFileName;
+        if (nm[0] == L'.' && (nm[1] == 0 || (nm[1] == L'.' && nm[2] == 0))) continue;
+        bool isDir = (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
+        bool isReparse = (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+        uint64_t id = ++synthFrn;
+        uint64_t pfrn = parentIdx < 0 ? 5ULL : vol.entries[(size_t)parentIdx].frn;
+        int32_t idx = MftAddEntry(vol, id, pfrn, parentIdx, nm, wcslen(nm), isDir);
+        if (isDir && !isReparse && idx >= 0)
+            subdirs.push_back(std::make_pair(dirPath + L"\\" + nm, idx));
+    } while (FindNextFileW(hf, &fd));
+    FindClose(hf);
+    for (auto& sd : subdirs) {
+        if (g_evQuit || vol.entries.size() >= maxEntries) break;
+        MftScanDirRec(vol, sd.first, sd.second, depth + 1, synthFrn, maxEntries);
     }
-    return !vol.entries.empty();
 }
 
 static void MftPollUsnVolume(MftVol& vol) {
@@ -4194,24 +4354,25 @@ static void MftPollUsnVolume(MftVol& vol) {
 
 static bool MftBuildPath(const MftVol& vol, int32_t idx, std::wstring& out) {
     if (idx < 0 || idx >= (int32_t)vol.entries.size()) return false;
-    int32_t chain[64];
-    int n = 0;
+    std::vector<int32_t> chain;
     int32_t cur = idx;
-    while (cur >= 0 && n < 64) {
+    while (cur >= 0 && chain.size() < 512) {
         const MftEntry& e = vol.entries[(size_t)cur];
         if (e.deleted) return false;
-        chain[n++] = cur;
+        chain.push_back(cur);
         if (e.parentIdx == -2) return false; // orphan / metadata subtree
         cur = e.parentIdx;
     }
     if (cur != -1) return false; // cycle or too deep
-    size_t totalLen = 2;
-    for (int i = 0; i < n; ++i) totalLen += 1 + vol.entries[(size_t)chain[i]].nameLen;
+    std::wstring root = vol.rootPath;
+    if (root.empty() && vol.letter) root = std::wstring(1, vol.letter) + L":\\";
+    size_t totalLen = root.size();
+    for (int32_t ci : chain) totalLen += 1 + vol.entries[(size_t)ci].nameLen;
     out.clear();
     out.reserve(totalLen);
-    out.push_back(vol.letter);
-    out.push_back(L':');
-    for (int i = n - 1; i >= 0; --i) {
+    out += root;
+    if (!out.empty() && out.back() == L'\\') out.pop_back();
+    for (size_t i = chain.size(); i-- > 0;) {
         const MftEntry& e = vol.entries[(size_t)chain[i]];
         out.push_back(L'\\');
         out.append(vol.namePool.c_str() + e.nameOff, e.nameLen);
@@ -4313,14 +4474,22 @@ static bool MftWriteAll(HANDLE f, const void* data, size_t bytes) {
     return true;
 }
 
+// Cache format SDMFT3 (4.75.0): per volume also rootPath, driveType and volume
+// serial, so removable/network/UNC volumes reconcile against what is actually
+// present. SDMFT2 caches from older versions are still read (rootPath derived
+// from the letter, marked stale so they rescan in the background).
 static bool MftWriteVolToCache(HANDLE f, const MftVol& v) {
     uint32_t letter = (uint32_t)v.letter, fromMft = v.fromMft ? 1u : 0u;
     uint64_t jid = (uint64_t)v.journalId, usn = (uint64_t)v.nextUsn;
     uint32_t nEnt = (uint32_t)v.entries.size();
     uint32_t nName = (uint32_t)v.namePool.size();
     uint32_t nLow  = (uint32_t)v.lowerPool.size();
+    uint32_t driveType = (uint32_t)v.driveType, serial = (uint32_t)v.volumeSerial;
+    uint32_t nRoot = (uint32_t)v.rootPath.size();
     return MftWriteAll(f, &letter, 4) && MftWriteAll(f, &fromMft, 4) && MftWriteAll(f, &jid, 8) && MftWriteAll(f, &usn, 8) &&
            MftWriteAll(f, &nEnt, 4) && MftWriteAll(f, &nName, 4) && MftWriteAll(f, &nLow, 4) &&
+           MftWriteAll(f, &driveType, 4) && MftWriteAll(f, &serial, 4) && MftWriteAll(f, &nRoot, 4) &&
+           (!nRoot || MftWriteAll(f, v.rootPath.data(), (size_t)nRoot * sizeof(wchar_t))) &&
            (!nEnt  || MftWriteAll(f, v.entries.data(), (size_t)nEnt * sizeof(MftEntry))) &&
            (!nName || MftWriteAll(f, v.namePool.data(), (size_t)nName * sizeof(wchar_t))) &&
            (!nLow  || MftWriteAll(f, v.lowerPool.data(), (size_t)nLow * sizeof(wchar_t)));
@@ -4331,7 +4500,7 @@ static bool MftSaveCacheToPath(const std::wstring& path, const std::vector<MftVo
     std::wstring tmp = path + L".tmp";
     HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
-    const char magic[8] = { 'S','D','M','F','T','2',0,0 };
+    const char magic[8] = { 'S','D','M','F','T','3',0,0 };
     uint32_t vCount = (uint32_t)vols.size();
     bool ok = MftWriteAll(f, magic, 8) && MftWriteAll(f, &vCount, sizeof(vCount));
     for (const auto& v : vols) {
@@ -4359,17 +4528,32 @@ static bool MftLoadCacheFromPath(const std::wstring& path, std::vector<MftVol>& 
         return true;
     };
     char magic[8] = {}; uint32_t vCount = 0;
-    bool ok = readAll(magic, 8) && memcmp(magic, "SDMFT2\0\0", 8) == 0 && readAll(&vCount, 4) && vCount > 0 && vCount <= 26;
+    bool ok = readAll(magic, 8);
+    int ver = 0;
+    if (ok && memcmp(magic, "SDMFT3\0\0", 8) == 0) ver = 3;
+    else if (ok && memcmp(magic, "SDMFT2\0\0", 8) == 0) ver = 2;
+    ok = ok && ver != 0 && readAll(&vCount, 4) && vCount > 0 && vCount <= 64;
     for (uint32_t vi = 0; ok && vi < vCount; ++vi) {
         uint32_t letter = 0, fromMft = 0, nEnt = 0, nName = 0, nLow = 0;
+        uint32_t driveType = DRIVE_FIXED, serial = 0, nRoot = 0;
         uint64_t jid = 0, usn = 0;
         ok = readAll(&letter, 4) && readAll(&fromMft, 4) && readAll(&jid, 8) && readAll(&usn, 8) &&
              readAll(&nEnt, 4) && readAll(&nName, 4) && readAll(&nLow, 4) &&
-             nEnt <= 10000000u && nName <= 250000000u && nLow <= 250000000u;
-        if (!ok) break;
+             nEnt <= 20000000u && nName <= 400000000u && nLow <= 400000000u;
         MftVol v;
+        if (ok && ver >= 3) {
+            ok = readAll(&driveType, 4) && readAll(&serial, 4) && readAll(&nRoot, 4) && nRoot <= 1024;
+            if (ok && nRoot) {
+                v.rootPath.resize(nRoot);
+                ok = readAll(&v.rootPath[0], (size_t)nRoot * sizeof(wchar_t));
+            }
+        }
+        if (!ok) break;
         v.letter = (wchar_t)letter; v.fromMft = (fromMft != 0);
         v.journalId = (DWORDLONG)jid; v.nextUsn = (USN)usn;
+        v.driveType = driveType; v.volumeSerial = serial;
+        if (v.rootPath.empty() && v.letter) v.rootPath = std::wstring(1, v.letter) + L":\\";
+        v.stale = !v.fromMft;   // walk volumes always refresh in the background
         v.entries.resize(nEnt); v.namePool.resize(nName); v.lowerPool.resize(nLow);
         ok = (!nEnt  || readAll(v.entries.data(), (size_t)nEnt * sizeof(MftEntry))) &&
              (!nName || readAll(&v.namePool[0], (size_t)nName * sizeof(wchar_t))) &&
@@ -4392,65 +4576,269 @@ static bool MftLoadCacheFromPath(const std::wstring& path, std::vector<MftVol>& 
     return true;
 }
 
+// Pure reconcile decision (self-tested): which cached volumes survive, which
+// present roots still need scanning. A cached volume survives only if its root
+// is still present; walk (non-MFT) volumes and serial-changed volumes rescan.
+struct MftReconcilePlan {
+    std::vector<std::wstring> keepRoots;    // cached roots still present
+    std::vector<std::wstring> dropRoots;    // cached roots gone
+    std::vector<std::wstring> scanRoots;    // present roots needing a (re)scan
+};
+static MftReconcilePlan MftReconcile(const std::vector<MftVol>& cached,
+                                     const std::vector<MftRoot>& present,
+                                     bool forceFull) {
+    MftReconcilePlan plan;
+    for (const auto& v : cached) {
+        bool stillThere = false;
+        for (const auto& r : present)
+            if (MftRootKey(r.rootPath) == MftRootKey(v.rootPath)) stillThere = true;
+        if (stillThere) plan.keepRoots.push_back(v.rootPath);
+        else plan.dropRoots.push_back(v.rootPath);
+    }
+    for (const auto& r : present) {
+        const MftVol* hit = nullptr;
+        for (const auto& v : cached)
+            if (MftRootKey(v.rootPath) == MftRootKey(r.rootPath)) hit = &v;
+        bool need = forceFull || !hit || hit->stale || !hit->fromMft;
+        if (need) plan.scanRoots.push_back(r.rootPath);
+    }
+    return plan;
+}
+
+// 4.75.0 index coordinator. Search is usable from the cache (or seed) the
+// moment it publishes; USN catch-up and per-volume rescans happen afterwards
+// on below-normal-priority workers, one per root, publishing incrementally.
+// A slow or offline network/removable volume only stalls its own worker.
+static void MftRecountLocked() {
+    size_t tot = 0; int nd = 0, nf = 0;
+    for (const auto& v : g_mftVols) {
+        tot += v.entries.size();
+        if (v.fromMft) ++nd; else ++nf;
+    }
+    g_mftTotalCount = tot;
+    g_mftDirectVols = nd;
+    g_mftFallbackVols = nf;
+}
+static void MftPublishVol(MftVol&& vol) {
+    std::vector<MftVol> dropOld;
+    MftLockExcl();
+    std::wstring key = MftRootKey(vol.rootPath);
+    for (size_t i = 0; i < g_mftVols.size(); ++i) {
+        if (MftRootKey(g_mftVols[i].rootPath) == key) {
+            dropOld.push_back(std::move(g_mftVols[i]));
+            g_mftVols.erase(g_mftVols.begin() + (ptrdiff_t)i);
+            break;
+        }
+    }
+    g_mftVols.push_back(std::move(vol));
+    g_mftPendingRoots.erase(std::remove_if(g_mftPendingRoots.begin(), g_mftPendingRoots.end(),
+        [&](const std::wstring& r) { return MftRootKey(r) == key; }), g_mftPendingRoots.end());
+    MftRecountLocked();
+    MftUnlockExcl();
+    InterlockedExchange(&g_mftReady, 1);
+    if (g_evEvent && !g_evQuit) SetEvent(g_evEvent);   // refresh any open search
+}
+static void MftDropVol(const std::wstring& rootPath) {
+    std::vector<MftVol> dropOld;
+    MftLockExcl();
+    std::wstring key = MftRootKey(rootPath);
+    for (size_t i = 0; i < g_mftVols.size(); ++i) {
+        if (MftRootKey(g_mftVols[i].rootPath) == key) {
+            dropOld.push_back(std::move(g_mftVols[i]));
+            g_mftVols.erase(g_mftVols.begin() + (ptrdiff_t)i);
+            break;
+        }
+    }
+    g_mftPendingRoots.erase(std::remove_if(g_mftPendingRoots.begin(), g_mftPendingRoots.end(),
+        [&](const std::wstring& r) { return MftRootKey(r) == key; }), g_mftPendingRoots.end());
+    MftRecountLocked();
+    MftUnlockExcl();
+}
+static void MftSaveCacheSnapshot() {
+    std::wstring path = MftCacheFilePath();
+    if (path.empty()) return;
+    MftLockShared();   // searches keep running while the cache is written
+    if (!g_mftVols.empty()) MftSaveCacheToPath(path, g_mftVols);
+    MftUnlockShared();
+}
+// Scan one root into vol. Runs on a per-volume worker: probing an offline
+// network drive may block here, never on the UI/search path.
+static bool MftScanOneRoot(const MftRoot& root, MftVol& vol) {
+    wchar_t fs[32] = {};
+    DWORD serial = 0;
+    bool haveInfo = GetVolumeInformationW(root.rootPath.c_str(), nullptr, 0, &serial,
+                                          nullptr, nullptr, fs, 32) != FALSE;
+    bool isNtfs = haveInfo && _wcsicmp(fs, L"NTFS") == 0;
+    bool ok = false;
+    if (isNtfs && root.letter && root.driveType != DRIVE_REMOTE) {
+        ok = MftEnumVolume(root.letter, vol);
+        if (ok) {
+            vol.driveType = root.driveType;
+            vol.volumeSerial = serial;
+            vol.rootPath = root.rootPath;
+        }
+    }
+    if (!ok && !g_evQuit) {
+        vol = MftVol();
+        ok = MftScanWalkVolume(root, vol);
+        if (ok) vol.volumeSerial = serial;
+    }
+    return ok;
+}
+struct MftWorkerJob { MftRoot root; };
+static DWORD WINAPI MftRootWorkerProc(LPVOID p) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    MftWorkerJob* job = (MftWorkerJob*)p;
+    MftVol vol;
+    bool ok = !g_evQuit && MftScanOneRoot(job->root, vol);
+    if (ok && !g_evQuit) {
+        MftPublishVol(std::move(vol));
+    } else {
+        // Unreachable root: drop any stale copy if the root is really gone,
+        // otherwise keep serving the cached copy and just clear pending.
+        bool present = false;
+        for (const auto& r : MftEnumerateRoots())
+            if (MftRootKey(r.rootPath) == MftRootKey(job->root.rootPath)) present = true;
+        if (!present) MftDropVol(job->root.rootPath);
+        else {
+            MftLockExcl();
+            std::wstring key = MftRootKey(job->root.rootPath);
+            g_mftPendingRoots.erase(std::remove_if(g_mftPendingRoots.begin(), g_mftPendingRoots.end(),
+                [&](const std::wstring& r) { return MftRootKey(r) == key; }), g_mftPendingRoots.end());
+            MftUnlockExcl();
+        }
+    }
+    delete job;
+    if (InterlockedDecrement(&g_mftWorkersActive) == 0 && !g_evQuit)
+        MftSaveCacheSnapshot();
+    return 0;
+}
+// Spawn a worker for root unless one is already in flight. Returns the thread
+// handle (caller closes) or nullptr when deduped/failed.
+static HANDLE MftSpawnRootWorker(const MftRoot& root) {
+    MftLockExcl();
+    std::wstring key = MftRootKey(root.rootPath);
+    for (const auto& r : g_mftPendingRoots) {
+        if (MftRootKey(r) == key) { MftUnlockExcl(); return nullptr; }
+    }
+    g_mftPendingRoots.push_back(root.rootPath);
+    MftUnlockExcl();
+    InterlockedIncrement(&g_mftWorkersActive);
+    auto* job = new MftWorkerJob{ root };
+    HANDLE th = CreateThread(nullptr, 0, MftRootWorkerProc, job, 0, nullptr);
+    if (!th) {
+        delete job;
+        InterlockedDecrement(&g_mftWorkersActive);
+        MftLockExcl();
+        g_mftPendingRoots.erase(std::remove_if(g_mftPendingRoots.begin(), g_mftPendingRoots.end(),
+            [&](const std::wstring& r) { return MftRootKey(r) == key; }), g_mftPendingRoots.end());
+        MftUnlockExcl();
+    }
+    return th;
+}
+// Hot-plug reconcile (UI thread, debounced by the caller): drop vanished
+// volumes, start workers for newly arrived ones. No full reindex.
+static void MftOnVolumesChanged() {
+    InterlockedIncrement(&g_mftVolGen);
+    std::vector<MftRoot> present = MftEnumerateRoots();
+    std::vector<MftRoot> toScan;
+    {
+        std::vector<std::wstring> drop;
+        MftLockShared();
+        for (const auto& v : g_mftVols) {
+            bool there = false;
+            for (const auto& r : present)
+                if (MftRootKey(r.rootPath) == MftRootKey(v.rootPath)) there = true;
+            if (!there) drop.push_back(v.rootPath);
+        }
+        for (const auto& r : present) {
+            bool have = false;
+            for (const auto& v : g_mftVols)
+                if (MftRootKey(v.rootPath) == MftRootKey(r.rootPath)) have = true;
+            if (!have) toScan.push_back(r);
+        }
+        MftUnlockShared();
+        for (const auto& d : drop) MftDropVol(d);
+    }
+    for (const auto& r : toScan) {
+        HANDLE th = MftSpawnRootWorker(r);
+        if (th) CloseHandle(th);
+    }
+    if (g_evEvent && !g_evQuit) SetEvent(g_evEvent);
+}
+// WM_DEVICECHANGE filter: true when a volume arrived/was removed.
+static bool MftIsVolumeDeviceChange(WPARAM w, LPARAM l) {
+    if (w != DBT_DEVICEARRIVAL && w != DBT_DEVICEREMOVECOMPLETE) return false;
+    if (!l) return true;
+    const DEV_BROADCAST_HDR* hdr = (const DEV_BROADCAST_HDR*)l;
+    return hdr->dbch_devicetype == DBT_DEVTYP_VOLUME;
+}
+
 static void MftBuildIndexAll() {
     InterlockedExchange(&g_mftIndexing, 1);
     MftEnablePriv(SE_BACKUP_NAME);
     MftEnablePriv(SE_MANAGE_VOLUME_NAME);
     DWORD t0 = GetTickCount();
-
-    // 4.70.0 Fast Cold-Boot Cache: load persistent mft.cache in ~30 ms + incremental USN journal catch-up!
+    bool forceFull = InterlockedExchange(&g_mftForceFull, 0) != 0;
     MftEnsureCs();
+    std::vector<MftRoot> present = MftEnumerateRoots();
+    bool servedFromCacheOrSeed = false;
+
+    // 1) Publish the cache immediately, reconciled against present drives.
     bool hadIndex = false;
-    EnterCriticalSection(&g_mftCs);
+    MftLockShared();
     hadIndex = !g_mftVols.empty();
-    LeaveCriticalSection(&g_mftCs);
+    MftUnlockShared();
     if (!hadIndex && !g_evQuit) {
         std::vector<MftVol> cached;
         int cd = 0, cf = 0; size_t ctot = 0;
         if (MftLoadCacheFromPath(MftCacheFilePath(), cached, cd, cf, ctot)) {
-            bool usnValid = true;
+            MftReconcilePlan plan = MftReconcile(cached, present, forceFull);
+            std::vector<MftVol> keep;
             for (auto& v : cached) {
-                if (v.fromMft) {
-                    wchar_t vp[16] = {}; swprintf_s(vp, L"\\\\.\\%c:", v.letter);
-                    HANDLE hv = CreateFileW(vp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
-                    if (hv != INVALID_HANDLE_VALUE) {
-                        USN_JOURNAL_DATA_V0 jd = {}; DWORD br = 0;
-                        if (DeviceIoControl(hv, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) && jd.UsnJournalID == v.journalId) {
-                            CloseHandle(hv);
-                            MftPollUsnVolume(v);
-                        } else { CloseHandle(hv); usnValid = false; break; }
-                    }
-                }
+                bool keepIt = false;
+                for (const auto& k : plan.keepRoots)
+                    if (MftRootKey(k) == MftRootKey(v.rootPath)) keepIt = true;
+                if (keepIt) keep.push_back(std::move(v));
             }
-            if (usnValid && ctot > 0) {
-                DWORD el = GetTickCount() - t0;
-                EnterCriticalSection(&g_mftCs);
-                g_mftVols.swap(cached);
-                g_mftTotalCount = ctot;
-                g_mftDirectVols = cd;
-                g_mftFallbackVols = cf;
-                g_mftBuildMs = el;
-                g_mftFromCache = true;
-                g_mftLastUsnPoll = GetTickCount64();
-                LeaveCriticalSection(&g_mftCs);
-                InterlockedExchange(&g_mftReady, 1);
-                InterlockedExchange(&g_mftIndexing, 0);
-                return;
+            if (!keep.empty()) {
+                MftLockExcl();
+                if (g_mftVols.empty()) {
+                    g_mftVols.swap(keep);
+                    MftRecountLocked();
+                    g_mftFromCache = true;
+                }
+                MftUnlockExcl();
+                InterlockedExchange(&g_mftReady, 1);   // search works right now
+                servedFromCacheOrSeed = true;
             }
         }
+    } else {
+        // Drop volumes whose drives vanished since the last build.
+        std::vector<std::wstring> drop;
+        MftLockShared();
+        for (const auto& v : g_mftVols) {
+            bool there = false;
+            for (const auto& r : present)
+                if (MftRootKey(r.rootPath) == MftRootKey(v.rootPath)) there = true;
+            if (!there) drop.push_back(v.rootPath);
+        }
+        MftUnlockShared();
+        for (const auto& d : drop) MftDropVol(d);
+        servedFromCacheOrSeed = true;
     }
 
-    // 4.69.0 Phase 0 (< 80 ms): Seed high-priority user folders immediately if the index is still empty,
-    // so files on Desktop/Documents/Downloads/Start Menu are searchable right away on launch!
+    // 2) First run with no cache: seed user folders so search answers instantly.
     bool needSeed = false;
-    EnterCriticalSection(&g_mftCs);
+    MftLockShared();
     needSeed = g_mftVols.empty();
-    LeaveCriticalSection(&g_mftCs);
+    MftUnlockShared();
     if (needSeed && !g_evQuit) {
         wchar_t winDir[MAX_PATH] = {};
         wchar_t sysL = (GetWindowsDirectoryW(winDir, MAX_PATH) && winDir[0]) ? (wchar_t)towupper(winDir[0]) : L'C';
         MftVol seed;
-        seed.letter = sysL; seed.fromMft = false;
+        seed.letter = sysL; seed.fromMft = false; seed.stale = true;
+        seed.rootPath = std::wstring(1, sysL) + L":\\";
         uint64_t sfrn = 100ULL;
         const size_t kSeedCap = 8000;
         std::vector<std::wstring> quickRoots;
@@ -4468,108 +4856,118 @@ static void MftBuildIndexAll() {
             if (g_evQuit || seed.entries.size() >= kSeedCap) break;
             if (GetFileAttributesW(qr.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
             int32_t pidx = MftEnsureChain(seed, qr, sfrn);
-            MftScanDirRec(seed, qr, pidx, 4, sfrn, kSeedCap); // depth 4..7 -> fast 3-level shallow scan
+            MftScanDirRec(seed, qr, pidx, 4, sfrn, kSeedCap);
         }
         if (!seed.entries.empty() && !g_evQuit) {
-            EnterCriticalSection(&g_mftCs);
+            MftLockExcl();
             if (g_mftVols.empty()) {
-                g_mftTotalCount = seed.entries.size();
                 g_mftVols.push_back(std::move(seed));
+                MftRecountLocked();
             }
-            LeaveCriticalSection(&g_mftCs);
+            MftUnlockExcl();
+            InterlockedExchange(&g_mftReady, 1);
+            servedFromCacheOrSeed = true;
         }
     }
 
-    // 4.71.0: Zero-lock-contention incremental publish + lock-free disk cache streaming.
-    // Never deep-copy MftVol or write mft.cache while holding g_mftCs!
-    int nDirect = 0, nFallback = 0;
-    size_t total = 0;
-    uint32_t publishedVols = 0;
-    std::wstring cachePath = MftCacheFilePath();
-    std::wstring cacheTmp = cachePath.empty() ? L"" : (cachePath + L".tmp");
-    HANDLE cf = INVALID_HANDLE_VALUE;
-    bool cacheOk = false;
-    if (!cacheTmp.empty()) {
-        cf = CreateFileW(cacheTmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (cf != INVALID_HANDLE_VALUE) {
-            const char magic[8] = { 'S','D','M','F','T','2',0,0 };
-            uint32_t zeroCnt = 0;
-            cacheOk = MftWriteAll(cf, magic, 8) && MftWriteAll(cf, &zeroCnt, sizeof(zeroCnt));
+    // 3) USN catch-up for kept MFT volumes, after publish (never blocks open).
+    //    A journal-id mismatch marks the volume for a full rescan instead.
+    std::vector<std::wstring> journalBad;
+    if (!forceFull && !g_evQuit) {
+        MftLockExcl();
+        for (auto& v : g_mftVols) {
+            if (!v.fromMft || !v.letter || v.stale) continue;
+            wchar_t vp[16] = {}; swprintf_s(vp, L"\\\\.\\%c:", v.letter);
+            HANDLE hv = CreateFileW(vp, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+            bool valid = false;
+            if (hv != INVALID_HANDLE_VALUE) {
+                USN_JOURNAL_DATA_V0 jd = {}; DWORD br = 0;
+                valid = DeviceIoControl(hv, FSCTL_QUERY_USN_JOURNAL, nullptr, 0, &jd, sizeof(jd), &br, nullptr) &&
+                        jd.UsnJournalID == v.journalId;
+                CloseHandle(hv);
+            }
+            if (valid) MftPollUsnVolume(v);
+            else { v.stale = true; journalBad.push_back(v.rootPath); }
         }
-    }
-
-    wchar_t drives[512] = {};
-    DWORD dn = GetLogicalDriveStringsW(512, drives);
-    for (wchar_t* p = drives; dn && *p && !g_evQuit; p += wcslen(p) + 1) {
-        if (GetDriveTypeW(p) != DRIVE_FIXED) continue;
-        wchar_t letter = (wchar_t)towupper(p[0]);
-        wchar_t fs[32] = {};
-        bool isNtfs = GetVolumeInformationW(p, nullptr, 0, nullptr, nullptr, nullptr, fs, 32) && _wcsicmp(fs, L"NTFS") == 0;
-        MftVol vol;
-        bool ok = false;
-        if (isNtfs) ok = MftEnumVolume(letter, vol);
-        if (ok) { ++nDirect; total += vol.entries.size(); }
-        else if (!g_evQuit) {
-            vol = MftVol();
-            ok = MftScanFallbackVolume(letter, vol);
-            if (ok) { ++nFallback; total += vol.entries.size(); }
-        }
-        if (!ok || g_evQuit) continue;
-
-        // Stream this volume to mft.cache.tmp BEFORE acquiring g_mftCs (zero lock held during disk I/O!)
-        if (cacheOk && cf != INVALID_HANDLE_VALUE) {
-            if (!MftWriteVolToCache(cf, vol)) cacheOk = false;
-        }
-
-        // Publish immediately in O(1) via std::move (microseconds, zero deep-copy)
-        std::vector<MftVol> dropOld;
-        EnterCriticalSection(&g_mftCs);
-        if (publishedVols == 0) g_mftVols.swap(dropOld);
-        g_mftVols.push_back(std::move(vol));
-        ++publishedVols;
-        g_mftTotalCount = total;
-        g_mftDirectVols = nDirect;
-        g_mftFallbackVols = nFallback;
         g_mftLastUsnPoll = GetTickCount64();
-        LeaveCriticalSection(&g_mftCs);
-        // dropOld is destroyed OUTSIDE g_mftCs!
+        MftUnlockExcl();
     }
 
-    if (cf != INVALID_HANDLE_VALUE) {
-        if (cacheOk && !g_evQuit && publishedVols > 0) {
-            LARGE_INTEGER li = {}; li.QuadPart = 8;
-            if (!SetFilePointerEx(cf, li, nullptr, FILE_BEGIN) || !MftWriteAll(cf, &publishedVols, sizeof(publishedVols))) cacheOk = false;
-        } else {
-            cacheOk = false;
+    // 4) Decide which roots need a (re)scan: new, stale/walk, journal-bad,
+    //    serial-changed (swapped removable), or everything on :reindex.
+    std::vector<MftRoot> toScan;
+    {
+        MftLockShared();
+        MftReconcilePlan plan = MftReconcile(g_mftVols, present, forceFull);
+        MftUnlockShared();
+        for (const auto& r : present) {
+            bool need = false;
+            for (const auto& k : plan.scanRoots)
+                if (MftRootKey(k) == MftRootKey(r.rootPath)) need = true;
+            for (const auto& k : journalBad)
+                if (MftRootKey(k) == MftRootKey(r.rootPath)) need = true;
+            if (!need && r.letter && r.driveType != DRIVE_REMOTE) {
+                DWORD serial = 0;
+                if (GetVolumeInformationW(r.rootPath.c_str(), nullptr, 0, &serial, nullptr, nullptr, nullptr, 0) && serial) {
+                    MftLockShared();
+                    for (const auto& v : g_mftVols)
+                        if (MftRootKey(v.rootPath) == MftRootKey(r.rootPath) &&
+                            v.volumeSerial && v.volumeSerial != serial) need = true;
+                    MftUnlockShared();
+                }
+            }
+            if (need) toScan.push_back(r);
         }
-        CloseHandle(cf);
-        if (cacheOk) MoveFileExW(cacheTmp.c_str(), cachePath.c_str(), MOVEFILE_REPLACE_EXISTING);
-        else DeleteFileW(cacheTmp.c_str());
     }
 
-    DWORD elapsed = GetTickCount() - t0;
-    EnterCriticalSection(&g_mftCs);
-    g_mftBuildMs = elapsed;
-    g_mftFromCache = false;
-    g_mftLastUsnPoll = GetTickCount64();
-    LeaveCriticalSection(&g_mftCs);
+    // 5) Let the desktop paint and search serve from cache/seed before the
+    //    heavy scan starts (skipped for a user-requested :reindex).
+    if (!toScan.empty() && servedFromCacheOrSeed && !forceFull) {
+        for (int i = 0; i < 25 && !g_evQuit; ++i) Sleep(100);   // ~2.5 s
+    }
 
+    // 6) One worker per root, in parallel; publish incrementally as each lands.
+    std::vector<HANDLE> workers;
+    for (const auto& r : toScan) {
+        if (g_evQuit) break;
+        HANDLE th = MftSpawnRootWorker(r);
+        if (th) workers.push_back(th);
+    }
+    // Join with a ceiling: an offline network worker may block in the OS for
+    // minutes; abandon the join (it still publishes when it returns) rather
+    // than holding the coordinator — and the "indexing" state — hostage.
+    ULONGLONG joinDeadline = GetTickCount64() + 180000;
+    for (HANDLE th : workers) {
+        ULONGLONG now = GetTickCount64();
+        DWORD wait = now >= joinDeadline ? 0 : (DWORD)imin((long long)(joinDeadline - now), 180000LL);
+        WaitForSingleObject(th, wait);
+        CloseHandle(th);
+    }
+
+    if (!g_evQuit) MftSaveCacheSnapshot();
+    DWORD elapsed = GetTickCount() - t0;
+    MftLockExcl();
+    g_mftBuildMs = elapsed;
+    if (!toScan.empty()) g_mftFromCache = false;
+    MftUnlockExcl();
     InterlockedExchange(&g_mftReady, 1);
     InterlockedExchange(&g_mftIndexing, 0);
+    if (g_evEvent && !g_evQuit) SetEvent(g_evEvent);
 }
 
 static std::wstring MftModeLabel() {
     MftEnsureCs();
     size_t tot = g_mftTotalCount;
     int dv = g_mftDirectVols, fv = g_mftFallbackVols;
-    if (TryEnterCriticalSection(&g_mftCs)) {
+    if (TryAcquireSRWLockShared(&g_mftCs)) {
         tot = g_mftTotalCount;
         dv = g_mftDirectVols;
         fv = g_mftFallbackVols;
-        LeaveCriticalSection(&g_mftCs);
+        MftUnlockShared();
     }
     wchar_t num[32]; swprintf_s(num, L"%zu", tot);
-    if (g_mftIndexing && !g_mftReady) return L"indexing NTFS MFT...";
+    if (g_mftIndexing && !g_mftReady) return L"indexing all drives...";
     if (dv > 0 && fv == 0) return L"NTFS MFT direct (" + std::wstring(num) + L" items)";
     if (dv > 0) return L"NTFS MFT + scan (" + std::wstring(num) + L" items)";
     return L"Fast Scan (" + std::wstring(num) + L" items; run as admin for full MFT)";
@@ -4731,8 +5129,8 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out, in
     };
 
     MftEnsureCs();
-    EnterCriticalSection(&g_mftCs);
-    if (isCancelled()) { LeaveCriticalSection(&g_mftCs); return 2; }
+    MftLockExcl();
+    if (isCancelled()) { MftUnlockExcl(); return 2; }
 
     // Keep live NTFS MFT volumes fresh via incremental USN journal read (throttled to >= 5 s, 15 ms cap)
     ULONGLONG now = GetTickCount64();
@@ -4742,6 +5140,10 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out, in
     }
 
     MftLoadRuns();
+    // 4.75.0: downgrade to a shared lock for the scan itself, so searches run
+    // concurrently and only the brief USN/runs update above was exclusive.
+    MftUnlockExcl();
+    MftLockShared();
     const bool needPathInLoop = !pathToks.empty() || !negToks.empty() || meta.hasSize || meta.hasDate || !contentNeedle.empty();
     const size_t kExactCap  = imax((size_t)maxN, (size_t)64);
     const size_t kPrefixCap = imax((size_t)maxN * 2, (size_t)160);
@@ -4865,7 +5267,7 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out, in
         }
     }
 
-    if (isCancelled()) { LeaveCriticalSection(&g_mftCs); return 2; }
+    if (isCancelled()) { MftUnlockShared(); return 2; }
 
     // Materialize paths ONLY for the compact bounded rawCands set (at most ~380 items instead of 300,000!)
     if (!rawCands.empty()) {
@@ -4913,7 +5315,7 @@ static int EvSearch(const std::wstring& q, DWORD maxN, std::vector<Hit>& out, in
             if (fzStop) break;
         }
     }
-    LeaveCriticalSection(&g_mftCs);
+    MftUnlockShared();
 
     if (isCancelled()) return 2;
 
@@ -4959,7 +5361,8 @@ static DWORD WINAPI MftIndexThreadProc(LPVOID) {
     return 0;
 }
 
-static void MftTriggerReindex() {
+static void MftTriggerReindex(bool forceFull = false) {
+    if (forceFull) InterlockedExchange(&g_mftForceFull, 1);
     if (g_mftIndexing) { InterlockedExchange(&g_mftReindexReq, 1); return; }
     if (g_mftThread) { WaitForSingleObject(g_mftThread, 0); CloseHandle(g_mftThread); g_mftThread = nullptr; }
     g_mftThread = CreateThread(nullptr, 0, MftIndexThreadProc, nullptr, 0, nullptr);
@@ -4977,11 +5380,11 @@ static DWORD WINAPI EvThreadProc(LPVOID) {
         if (quit) break;
         if (!incs.empty()) {
             MftEnsureCs();
-            EnterCriticalSection(&g_mftCs);
+            MftLockExcl();
             MftLoadRuns();
             for (auto& p : incs) g_mftRuns[Lower(p)]++;
             MftSaveRuns();
-            LeaveCriticalSection(&g_mftCs);
+            MftUnlockExcl();
         }
         if (!have) continue;
         if (InterlockedCompareExchange(&g_evLatestGen, 0, 0) != job.gen) continue; // superseded before starting
@@ -5029,7 +5432,7 @@ static void EvStop() {
         if (!done) { if (g_evEvent) { CloseHandle(g_evEvent); g_evEvent = nullptr; } return; }   // thread still running: leak the lock rather than crash the exit/restart
     }
     if (g_evEvent) { CloseHandle(g_evEvent); g_evEvent = nullptr; }
-    if (g_mftCsReady) { DeleteCriticalSection(&g_mftCs); g_mftCsReady = false; }
+    /* SRW lock needs no teardown */
 }
 
 // ------------------------------------------------------------------ start-menu program index (fast local apps)
@@ -6486,6 +6889,9 @@ interface __declspec(uuid("f8679f50-850a-41cf-9c72-430f290290c8")) ISDPolicyConf
     virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
     virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
 };
+#ifndef _MSC_VER
+__CRT_UUID_DECL(ISDPolicyConfig, 0xf8679f50, 0x850a, 0x41cf, 0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8)
+#endif
 
 struct AudioDevInfo { std::wstring id, name; bool isDefault = false; };
 
@@ -8292,7 +8698,7 @@ static std::vector<DdcMonitor> MonDdcEnum() {
     auto pDst = (FnDst)GetProcAddress(dx, "DestroyPhysicalMonitors");
     if (pCnt && pGet && pDst) {
         std::vector<HMONITOR> hms;
-        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) CALLBACK -> BOOL {
             ((std::vector<HMONITOR>*)lp)->push_back(hm); return TRUE;
         }, (LPARAM)&hms);
         int idx = 0;
@@ -8331,7 +8737,7 @@ static bool MonDdcApply(int targetIdx, int briPct, DWORD vcpInput) {
     bool anyOk = false;
     if (pCnt && pGet && pDst) {
         std::vector<HMONITOR> hms;
-        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) -> BOOL {
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR hm, HDC, LPRECT, LPARAM lp) CALLBACK -> BOOL {
             ((std::vector<HMONITOR>*)lp)->push_back(hm); return TRUE;
         }, (LPARAM)&hms);
         int idx = 0;
@@ -8364,7 +8770,7 @@ static bool MonDdcApply(int targetIdx, int briPct, DWORD vcpInput) {
 static bool g_cursorLocked = false;
 static bool MonTeleportNext() {
     std::vector<RECT> rects;
-    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT rc, LPARAM lp) -> BOOL {
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, LPRECT rc, LPARAM lp) CALLBACK -> BOOL {
         ((std::vector<RECT>*)lp)->push_back(*rc); return TRUE;
     }, (LPARAM)&rects);
     if (rects.size() < 2) return false;
@@ -9128,7 +9534,9 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v468_auto.h"
 #include "feat_v468_sys.h"
 #include "feat_v468_drop.h"
+#include "feat_v475_search.h"   // 4.75.0: boolean/content/duplicate parity helpers (before UltraSearch window)
 #include "feat_v470_perf.h"
+#include "feat_v475_dim.h"      // 4.75.0: dim inactive windows immediately (configurable)
 #include "feat_v472_spaces.h"
 
 static void ReadClipboardHistory(HWND owner) {
@@ -9357,16 +9765,17 @@ static void PushRow(int kind, const std::wstring& name, const std::wstring& deta
 static void RefreshSearch(bool force);
 static void EvSetupRows() {             // ":mft" / ":everything"
     MftEnsureCs();
-    EnterCriticalSection(&g_mftCs);
+    MftLockShared();
     size_t tot = g_mftTotalCount;
     DWORD ms = g_mftBuildMs;
     std::wstring vols;
     for (size_t i = 0; i < g_mftVols.size(); ++i) {
         if (i) vols += L", ";
-        vols.push_back(g_mftVols[i].letter);
-        vols += g_mftVols[i].fromMft ? L": (MFT)" : L": (scan)";
+        vols += g_mftVols[i].rootPath.empty() ? std::wstring(1, g_mftVols[i].letter) + L":\\" : g_mftVols[i].rootPath;
+        vols += g_mftVols[i].fromMft ? L" (MFT)" : L" (scan)";
+        if (g_mftVols[i].stale) vols += L" [refreshing]";
     }
-    LeaveCriticalSection(&g_mftCs);
+    MftUnlockShared();
     wchar_t detail[256];
     if (g_mftIndexing && !g_mftReady) {
         swprintf_s(detail, L"Scanning fixed NTFS drives directly in the background...");
@@ -9895,6 +10304,9 @@ static const LCmd g_lcmds[] = {
     { L"mon", L"[next|lock|unlock]", L"Teleport cursor to next monitor or lock cursor to active monitor", LC_ACT },
     { L"dim", L"[0-80]", L"Click-through screen dimmer overlay (0 disables)", LC_ACT },
     { L"spotlight", L"[on|off]", L"Focus spotlight: dim everything behind the active foreground window", LC_ACT },
+    { L"dimwindows", L"[on|off|0s|3s|60%]", L"Dim inactive windows immediately to 75% opacity (configurable delay/opacity)", LC_ACT },
+    { L"searchroots", L"[\\server\\share;...]", L"Extra UNC roots for all-drives file search (empty = list current)", LC_ACT },
+    { L"searchexclude", L"[name;path;...]", L"Opt-in search exclusions (default: none, every file is indexed)", LC_ACT },
     { L"eyebreak", L"[on|off]", L"Toggle 20-20-20 eye-break reminder every 20 active minutes", LC_ACT },
     { L"plain", L"", L"Strip rich formatting from clipboard and paste plain text", LC_ACT },
     { L"expand", L"[on|off|add <trig> <text>]", L"Manage lightweight global text-expander abbreviations", LC_LIST },
@@ -9934,7 +10346,7 @@ static const LCmd g_lcmds[] = {
     { L"perf", L"", L"Open live Performance Profiler HUD (search ms, paint us, RAM, handles, compact)", LC_ACT },
     { L"eco", L"[on|off]", L"Toggle Idle Power-Saver Mode (slows background polling when idle / on battery)", LC_ACT },
     { L"proclimit", L"[app|pid]", L"Throttle noisy background app with Windows 11 EcoQoS Efficiency Mode", LC_LIST },
-    { L"ultrasearch", L"[query]", L"Open UltraSearch visual multi-column NTFS MFT search window (filter chips, regex, CSV)", LC_ACT },
+    { L"ultrasearch", L"[query]", L"Open UltraSearch all-drives search (boolean, chips, regex, content in ZIP/Office/PDF, duplicates, export)", LC_ACT },
     { L"ultrafind", L"[text]", L"Open UltraFind full-file content grep window with line numbers & match snippets", LC_ACT },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
@@ -9993,6 +10405,8 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"ram" || w == L"mem") return L"top";
     if (w == L"ddc" || w == L"display") return L"monitor";
     if (w == L"focusdim") return L"spotlight";
+    if (w == L"diminactive" || w == L"dimwin" || w == L"inactive") return L"dimwindows";
+    if (w == L"uncroots") return L"searchroots";
     if (w == L"worldclock" || w == L"timezone") return L"tz";
     if (w == L"bigfiles" || w == L"storage") return L"disk";
     if (w == L"duplicates") return L"dupes";
@@ -10686,9 +11100,9 @@ static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
     else if (n == L"frequent") {
         MftEnsureCs();
         std::vector<std::pair<DWORD, std::wstring>> v;
-        EnterCriticalSection(&g_mftCs); MftLoadRuns();
+        MftLockExcl(); MftLoadRuns();
         for (auto& kv : g_mftRuns) v.push_back({ kv.second, kv.first });
-        LeaveCriticalSection(&g_mftCs);
+        MftUnlockExcl();
         std::sort(v.begin(), v.end(), [](const std::pair<DWORD, std::wstring>& a, const std::pair<DWORD, std::wstring>& b) { return a.first > b.first; });
         int shown = 0;
         for (auto& p : v) {
@@ -12160,6 +12574,42 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         TipShow(L"Focus Spotlight", g_spotFocusMode ? L"Dimming everything behind the active foreground window." : L"Focus Spotlight turned off.", 0, false, nullptr, 0, nullptr);
         return;
     }
+    if (n == L"dimwindows") {
+        int value = 0;
+        int act = DimWinParseArg(a, value);
+        DimWinLoadSettings();
+        if (act == 1) DimWinSetOn(true);
+        else if (act == 0) DimWinSetOn(false);
+        else if (act == 2) DimWinSetOn(!g_dimWinOn);
+        else if (act == 4) { g_dimWinDelayMs = value; DimWinSaveSettings(); if (g_dimWinOn) DimWinSweep(); }
+        else if (act == 5) { g_dimWinOpacityPct = value; DimWinSaveSettings(); if (g_dimWinOn) DimWinSweep(); }
+        TipShow(L"Dim inactive windows",
+                act < 0 ? L"Use :dimwindows on|off|0s (immediate)|3s|60% (opacity)." : DimWinStatusText(),
+                0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"searchroots") {
+        std::wstring v = Trim(a);
+        if (v == L"clear" || v == L"off") { RegSetStr(L"SearchUncRoots", L""); MftOnVolumesChanged(); }
+        else if (!v.empty()) { RegSetStr(L"SearchUncRoots", v); MftOnVolumesChanged(); }
+        std::wstring cur = RegGetStr(L"SearchUncRoots");
+        TipShow(L"Search roots (UNC)", cur.empty()
+            ? L"No extra UNC roots. All fixed, removable and mapped network drives are searched automatically. Add e.g. :searchroots \\\\nas\\media"
+            : L"Extra UNC roots: " + cur + L" (:searchroots clear to remove)",
+            0, false, nullptr, 0, nullptr);
+        return;
+    }
+    if (n == L"searchexclude") {
+        std::wstring v = Trim(a);
+        if (v == L"clear" || v == L"off") { RegSetStr(L"SearchExcludeDirs", L""); MftTriggerReindex(true); }
+        else if (!v.empty()) { RegSetStr(L"SearchExcludeDirs", v); MftTriggerReindex(true); }
+        std::wstring cur = RegGetStr(L"SearchExcludeDirs");
+        TipShow(L"Search exclusions", cur.empty()
+            ? L"None - every file on every drive is indexed. Set e.g. :searchexclude node_modules;.git"
+            : L"Excluded from walk indexing: " + cur + L" (:searchexclude clear to index everything)",
+            0, false, nullptr, 0, nullptr);
+        return;
+    }
     if (n == L"eyebreak") {
         std::wstring v = Lower(Trim(a));
         if (v == L"on" || v == L"1") g_eyeBreakOn = true;
@@ -12477,7 +12927,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     else if (n == L"widgets") ToggleWidgetPanel();
     else if (n == L"notch") ToggleNotchPlacement();
     else if (n == L"remote") OpenRemoteCompanion();
-    else if (n == L"reindex") { MftTriggerReindex(); TipShow(L"Reindexing NTFS MFT", L"Rebuilding the native file search index in the background...", 0, false, nullptr, 0, nullptr); }
+    else if (n == L"reindex") { MftTriggerReindex(true); TipShow(L"Reindexing NTFS MFT", L"Rebuilding the native file search index in the background...", 0, false, nullptr, 0, nullptr); }
     else if (n == L"autostart" || n == L"startup") { AutoStartSet(!AutoStartEnabled()); }
     else if (n == L"tutorial" || n == L"tour" || n == L"guide") { ShowTour(); }
     else if (n == L"hotkey") ShowSettings(3);
@@ -13008,6 +13458,7 @@ enum {
     T_D_ISLAND_POS, T_D_ISLAND_POS_H, T_D_ISLAND_STYLE, T_D_ISLAND_STYLE_H, T_D_REMOTE, T_D_REMOTE_H,         // 4.59.0: OpenPixel
     T_D_DOCK_STYLE, T_D_DOCK_STYLE_H, T_D_DOCK_EDGE, T_D_DOCK_EDGE_H, T_D_DOCK_SPACE, T_D_DOCK_SPACE_H,       // 4.58.0: ExtraDock
     T_D_AUTOLOC, T_D_AUTOLOC_H, T_D_NETREPAIR, T_D_NETREPAIR_H,                                                 // 4.64.0: location & internet repair
+    T_D_DIMWIN, T_D_DIMWIN_H,                                                                                   // 4.75.0: dim inactive windows
     T_A_TOUR,
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 45
@@ -13176,6 +13627,8 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_AUTOLOC_H     */ { L"automatically allow Windows location access for all apps", L"\u81ea\u52a8\u4e3a\u6240\u6709\u5e94\u7528\u5141\u8bb8 Windows \u4f4d\u7f6e\u8bbf\u95ee" },
     /* T_D_NETREPAIR     */ { L"Repair internet connection", L"\u4fee\u590d\u7f51\u7edc\u8fde\u63a5" },
     /* T_D_NETREPAIR_H   */ { L"flush DNS, renew DHCP, reset Winsock/TCP-IP & check online", L"\u5237\u65b0 DNS\u3001\u7eed\u79df IP\u3001\u91cd\u7f6e\u7f51\u7edc\u6808\u5e76\u68c0\u6d4b\u8054\u7f51" },
+    /* T_D_DIMWIN        */ { L"Dim inactive windows", L"\u6697\u5316\u975e\u6d3b\u52a8\u7a97\u53e3" },
+    /* T_D_DIMWIN_H      */ { L"fade non-active windows to 75% opacity immediately (:dimwindows 3s / 60% to adjust)", L"\u7acb\u5373\u5c06\u975e\u6d3b\u52a8\u7a97\u53e3\u6de1\u5316\u5230 75% \u4e0d\u900f\u660e\u5ea6" },
     /* T_A_TOUR          */ { L"Open Tutorial & Walkthrough (F2)", L"\u6253\u5f00\u4ea4\u4e92\u5f0f\u6559\u7a0b (F2)" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
@@ -14938,6 +15391,7 @@ static HWND WinFxTarget() {
     return w;
 }
 static int WinFxAlpha(HWND w) { WinFx* f = WinFxFind(w); return f ? f->alpha : 255; }
+static bool WinFxHasOpacity(HWND w) { WinFx* f = WinFxFind(w); return f && f->alpha < 255; }   // 4.75.0: dim-windows must not fight rule/WinFx opacity
 static void WinFxSetAlpha(HWND w, int a) {
     if (!w) return;
     if (a > 255) a = 255;
@@ -15251,8 +15705,8 @@ static bool EnsureWindowOnScreen(HWND w) {
     int maxH = wa.bottom - wa.top;
     if (maxW <= 100 || maxH <= 100) return false;
 
-    int newW = min(wW, maxW);
-    int newH = min(wH, maxH);
+    int newW = wW < maxW ? wW : maxW;
+    int newH = wH < maxH ? wH : maxH;
     int newX = rc.left;
     int newY = rc.top;
 
@@ -15271,8 +15725,8 @@ static bool EnsureWindowOnScreen(HWND w) {
         if (GetMonitorInfoW(curHm, &curMi)) wa = curMi.rcWork;
         maxW = wa.right - wa.left;
         maxH = wa.bottom - wa.top;
-        newW = min(wW, maxW);
-        newH = min(wH, maxH);
+        newW = wW < maxW ? wW : (int)maxW;
+        newH = wH < maxH ? wH : (int)maxH;
         newX = wa.left + (maxW - newW) / 2;
         newY = wa.top + (maxH - newH) / 2;
         needsClamp = true;
@@ -15285,7 +15739,7 @@ static bool EnsureWindowOnScreen(HWND w) {
             newY = wa.top;
             needsClamp = true;
         }
-        if (newY > wa.bottom - min(36, newH)) {
+        if (newY > wa.bottom - (36 < newH ? 36 : newH)) {
             newY = wa.bottom - newH;
             needsClamp = true;
         }
@@ -15293,7 +15747,7 @@ static bool EnsureWindowOnScreen(HWND w) {
             newX = wa.left;
             needsClamp = true;
         }
-        if (newX + min(60, newW) > wa.right || newX > wa.right - 60) {
+        if (newX + (60 < newW ? 60 : newW) > wa.right || newX > wa.right - 60) {
             newX = wa.right - newW;
             needsClamp = true;
         }
@@ -17222,7 +17676,7 @@ static void DrawWidgets(Graphics& g) {
             swprintf_s(hex, L"#%02X%02X%02X", GetRValue(c), GetGValue(c), GetBValue(c));
             RECT sw = { x + Sc(12), card.top + Sc(10), x + Sc(12) + Sc(46), card.top + Sc(56) };
             FillRectC(g, c, sw.left, sw.top, sw.right - sw.left, sw.bottom - sw.top);
-            { Pen pp(ToColor(C_BORDER)); g.DrawRectangle(&pp, sw.left, sw.top, sw.right - sw.left - 1, sw.bottom - sw.top - 1); }
+            { Pen pp(ToColor(C_BORDER)); g.DrawRectangle(&pp, (INT)sw.left, (INT)sw.top, (INT)(sw.right - sw.left - 1), (INT)(sw.bottom - sw.top - 1)); }
             DrawTextC(g, hex, C_TEXT, RectF((REAL)(sw.right + Sc(10)), (REAL)(card.top + Sc(14)), (REAL)(x + w - sw.right - Sc(22)), Sc(24)), 15, true, StringAlignmentNear);
             DrawTextC(g, L"click to copy", C_MUTED, RectF((REAL)(sw.right + Sc(10)), (REAL)(card.top + Sc(38)), (REAL)(x + w - sw.right - Sc(22)), Sc(18)), 10, false, StringAlignmentNear);
         } else if (a == WA_IP) {
@@ -25134,7 +25588,7 @@ static LRESULT CALLBACK BarLookProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     DrawTextC(g, L"Win+Shift+L light/dark  \u00b7  Win+Shift+U layout  \u00b7  Win+Shift+B launchpad", C_MUTED, RectF(20.f, (REAL)(uy + LK_BOT_H + 22), (REAL)(LkW() - 40), 16.f), 8.f);
                 }
             }
-            { RECT q; if (g_lkKey >= 0 && LkRect(g_lkKey, q)) { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); } }
+            { RECT q; if (g_lkKey >= 0 && LkRect(g_lkKey, q)) { Pen p(ToColor(C_ACCENT), 1.f); g.DrawRectangle(&p, (INT)q.left, (INT)q.top, (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1)); } }
             DrawGrip(mem, r.right - GRIP, r.bottom - GRIP, GRIP, C_MUTED);
         }
         BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
@@ -25230,6 +25684,7 @@ static const SetRow ST_ROWS[3][28] = {
         { T_D_DOCK_SPACE,   T_D_DOCK_SPACE_H,   0, 0 }, // 4.58.0: ExtraDock space-aware Live Dock
         { T_D_AUTOLOC,      T_D_AUTOLOC_H,      0, 0 }, // 4.64.0: Auto-allow all Windows location permissions
         { T_D_NETREPAIR,    T_D_NETREPAIR_H,    1, 0 }, // 4.64.0: Internet repair button
+        { T_D_DIMWIN,       T_D_DIMWIN_H,       0, 0 }, // 4.75.0: dim inactive windows immediately
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
@@ -25358,6 +25813,7 @@ static int ST_Value(int tab, int row) {
         if (row == 22) return DockGetEdge();
         if (row == 23) return DockGetSpaceAware() ? 1 : 0;
         if (row == 24) return g_autoAllowLocation ? 1 : 0;
+        if (row == 26) { DimWinLoadSettings(); return g_dimWinOn ? 1 : 0; }   // 4.75.0
     }
     return 0;
 }
@@ -25395,6 +25851,7 @@ static void ST_ApplyToggle(int tab, int row) {
         case 20: g_remoteServerOn = !g_remoteServerOn; RegSetDword(L"RemoteCompanion", g_remoteServerOn ? 1 : 0); if (g_remoteServerOn) RemoteServerStart(); else RemoteServerStop(); break;
         case 23: DockSetSpaceAware(!DockGetSpaceAware()); break;
         case 24: LocationToggleAuto(true); break;
+        case 26: DimWinLoadSettings(); DimWinSetOn(!g_dimWinOn); break;   // 4.75.0
         }
     }
 }
@@ -26821,14 +27278,14 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             auto ring = [&](const RECT& q, int code) {                 // 4.20.0: where the keyboard is
                 if (g_qsKey != code) return;
                 Pen p(ToColor(C_ACCENT), 1.f);
-                g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); };
+                g.DrawRectangle(&p, (INT)q.left, (INT)q.top, (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1)); };
             FillRectC(g, C_PANEL, 0, 0, r.right, r.bottom);
             FillRectC(g, C_ACCENT, 0, 0, r.right, 3);
             { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, (INT)0, (INT)0, (INT)(r.right - 1), (INT)(r.bottom - 1)); }
             if (g_qsPwMode) {                              // 4.20.0: the compact "join this network" panel
                 DrawTextC(g, Tr(T_WIFI_PW), C_TEXT, RectF(20.f, 12.f, (REAL)(QsW() - 40), 24.f), 11.5f, true);
                 DrawTextC(g, g_qsPwSsid, C_MUTED, RectF(20.f, 34.f, (REAL)(QsW() - 40), 18.f), 9.f);
-                { RECT f = QsPwField(); Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, f.left - 1, f.top - 1, f.right - f.left + 1, f.bottom - f.top + 1); }
+                { RECT f = QsPwField(); Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, (INT)(f.left - 1), (INT)(f.top - 1), (INT)(f.right - f.left + 1), (INT)(f.bottom - f.top + 1)); }
                 const wchar_t* bl[2] = { Tr(T_WIFI_CONNECT), Tr(T_WIFI_CANCEL) };
                 for (int i = 0; i < 2; ++i) {
                     RECT br = QsPwBtn(i);
@@ -27290,7 +27747,7 @@ static LRESULT CALLBACK NotifPanelProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             auto ring = [&](const RECT& q, int code) {          // 4.20.0: where the keyboard is
                 if (g_ncKey != code) return;
                 Pen p(ToColor(C_ACCENT), 1.f);
-                g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); };
+                g.DrawRectangle(&p, (INT)q.left, (INT)q.top, (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1)); };
             FillRectC(g, C_PANEL, 0, 0, r.right, r.bottom);
             FillRectC(g, C_ACCENT, 0, 0, r.right, 3);
             { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, 0, 0, r.right - 1, r.bottom - 1); }
@@ -31127,7 +31584,7 @@ static void AeroPeekBegin() {
     if (g_peekActive) return;
     g_peekActive = true;
     g_peekRestores.clear();
-    EnumWindows([](HWND w, LPARAM) -> BOOL {
+    EnumWindows([](HWND w, LPARAM) CALLBACK -> BOOL {
         if (!IsWindowVisible(w) || IsIconic(w)) return TRUE;
         if (w == g_taskbar || w == g_desktop || w == g_menuWnd || w == g_snapWnd || w == g_pvWnd) return TRUE;
         DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
@@ -31733,7 +32190,7 @@ static void ImpPaint(HDC dc, int w, int h) {
             RECT r = ImpBtnRect(id, w, h);
             if (id == 1) FillRectC(g, C_ACCENT, r.left, r.top, r.right - r.left, r.bottom - r.top);
             else if (id == 3) FillRectC(g, C_CONTROL, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1); }
+            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, (INT)(r.left), (INT)(r.top), (INT)(r.right - r.left - 1), (INT)(r.bottom - r.top - 1)); }
             DrawTextC(g, lab[id], id == 3 ? C_TEXT : (id == 1 ? RGB(14, 16, 22) : C_ACCENT),
                       RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 9.5f, true, StringAlignmentCenter);
         }
@@ -31894,7 +32351,7 @@ static void TrPaint(HDC dc) {
             if (id == g_trBtn) FillRectC(g, C_HOVER, r.left, r.top, r.right - r.left, r.bottom - r.top);
             if (id == 1) FillRectC(g, C_ACCENT, r.left, r.top, r.right - r.left, r.bottom - r.top);
             else if (id == 3) FillRectC(g, C_CONTROL, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1); }
+            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, (INT)(r.left), (INT)(r.top), (INT)(r.right - r.left - 1), (INT)(r.bottom - r.top - 1)); }
             DrawTextC(g, lab[id], id == 3 ? C_TEXT : (id == 1 ? RGB(14, 16, 22) : C_ACCENT),
                       RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 9.5f, true, StringAlignmentCenter);
         }
@@ -32233,7 +32690,7 @@ static void SnipPaint(HDC dc) {
             if (id == g_snipBtn) FillRectC(g, C_HOVER, r.left, r.top, r.right - r.left, r.bottom - r.top);
             if (id == 1) FillRectC(g, C_ACCENT, r.left, r.top, r.right - r.left, r.bottom - r.top);
             else if (id == 3) FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1); }
+            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, (INT)(r.left), (INT)(r.top), (INT)(r.right - r.left - 1), (INT)(r.bottom - r.top - 1)); }
             DrawTextC(g, lab[id], id == 1 ? RGB(14, 16, 22) : (id == 3 ? RGB(0xE0, 0x8A, 0x84) : C_ACCENT),
                       RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 9.5f, true, StringAlignmentCenter);
         }
@@ -33145,7 +33602,7 @@ static void RulePaint(HDC dc) {
             bool dim = (id >= 2 && id <= 13) && !sel;
             if (id == g_ruleBtn) FillRectC(g, C_HOVER, r.left, r.top, r.right - r.left, r.bottom - r.top);
             if (id == 12) FillRectC(g, C_ACCENT, r.left, r.top, r.right - r.left, r.bottom - r.top);
-            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, r.left, r.top, r.right - r.left - 1, r.bottom - r.top - 1); }
+            else { FillRectC(g, C_PANEL, r.left, r.top, r.right - r.left, r.bottom - r.top); Pen be(ToColor(C_BORDER), 1.f); g.DrawRectangle(&be, (INT)(r.left), (INT)(r.top), (INT)(r.right - r.left - 1), (INT)(r.bottom - r.top - 1)); }
             DrawTextC(g, lab[id], dim ? C_MUTED : (id == 12 ? RGB(14, 16, 22) : C_ACCENT),
                       RectF((REAL)r.left, (REAL)r.top, (REAL)(r.right - r.left), (REAL)(r.bottom - r.top)), 9.f, true, StringAlignmentCenter);
         }
@@ -35006,6 +35463,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 8) { KillTimer(h, 8); RefreshTasks(); InvalidateRect(h, nullptr, FALSE); SecInvalidateAll(); return 0; }
         if (w == 18) { KillTimer(h, 18); PostMessageW(h, WM_APP_AUTOSEARCH, 0, 0); return 0; }
         if (w == 20) { KillTimer(h, 20); RunDeferredStartup(); return 0; }
+        if (w == 21) { KillTimer(h, 21); MftOnVolumesChanged(); return 0; }   // 4.75.0: hot-plug debounce
         if (w == 19) {
             KillTimer(h, 19);
             if (g_menuWnd && IsWindowVisible(g_menuWnd)) {
@@ -35025,6 +35483,9 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         for (auto it = g_winMon.begin(); it != g_winMon.end();) { if (!IsWindow(it->first)) it = g_winMon.erase(it); else ++it; }
         SecInvalidateAll();
         return 0;
+    case WM_DEVICECHANGE:   // 4.75.0: removable/network volume arrived or left
+        if (MftIsVolumeDeviceChange(w, l)) SetTimer(h, 21, 800, nullptr);
+        return TRUE;
     case WM_COPYDATA: {
         const COPYDATASTRUCT* cds = (const COPYDATASTRUCT*)l;
         if (!cds) return FALSE;
@@ -35799,7 +36260,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g.SetSmoothingMode(SmoothingModeAntiAlias);
                 LinearGradientBrush hd(Point(0, 0), Point(0, MenuHdrH()), ToColor(XP_HDR_TOP), ToColor(XP_HDR_BOT));
                 g.FillRectangle(&hd, 0, 0, W, MenuHdrH());
-                { RECT u = XpUserRect(); if (8200 == g_hotMenu) { SolidBrush hb(ToColor(Mix(XP_HDR_TOP, RGB(255, 255, 255), 35))); g.FillRectangle(&hb, u.left - 3, u.top - 3, u.right - u.left + 6, u.bottom - u.top + 6); } }
+                { RECT u = XpUserRect(); if (8200 == g_hotMenu) { SolidBrush hb(ToColor(Mix(XP_HDR_TOP, RGB(255, 255, 255), 35))); g.FillRectangle(&hb, (INT)(u.left - 3), (INT)(u.top - 3), (INT)(u.right - u.left + 6), (INT)(u.bottom - u.top + 6)); } }
                 FillRectC(g, XP_HDR_BOT, 0, MenuHdrH() - 1, W, 1);
                 LinearGradientBrush lc(Point(0, ColTop()), Point(0, ColTop() + XpBodyH()), ToColor(XP_L_TOP), ToColor(XP_L_BOT));
                 g.FillRectangle(&lc, 0, ColTop(), XpSplit(), XpBodyH());
@@ -35807,7 +36268,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g.FillRectangle(&rc, XpSplit(), ColTop(), W - XpSplit(), XpBodyH());
                 FillRectC(g, XP_LINE, XpSplit(), ColTop(), 1, XpBodyH());
                 auto hotRow = [&](RECT q, bool hot, bool sel) {
-                    if (sel) { FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top); Pen p(ToColor(RGB(255, 255, 255), 130), 1.f); g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); }
+                    if (sel) { FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top); Pen p(ToColor(RGB(255, 255, 255), 130), 1.f); g.DrawRectangle(&p, (INT)q.left, (INT)q.top, (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1)); }
                     else if (hot) FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 160);
                 };
                 if (g_win7AllProg) {
@@ -35829,9 +36290,9 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                       bool hot = 8100 == g_hotMenu;
                       RECT pill = { q.left + 4, q.top + 2, q.right - 4, q.bottom - 2 };
                       LinearGradientBrush pg(Point(0, pill.top), Point(0, pill.bottom), ToColor(hot ? Lighten(RGB(0x9B, 0xD1, 0x76)) : RGB(0x9B, 0xD1, 0x76)), ToColor(hot ? Lighten(RGB(0x54, 0x96, 0x3C)) : RGB(0x54, 0x96, 0x3C)));
-                      g.FillRectangle(&pg, pill.left, pill.top, pill.right - pill.left, pill.bottom - pill.top);
+                      g.FillRectangle(&pg, (INT)(pill.left), (INT)(pill.top), (INT)(pill.right - pill.left), (INT)(pill.bottom - pill.top));
                       Pen rim(ToColor(RGB(0x2E, 0x5C, 0x24)), 1.f);
-                      g.DrawRectangle(&rim, pill.left, pill.top, pill.right - pill.left - 1, pill.bottom - pill.top - 1); }
+                      g.DrawRectangle(&rim, (INT)(pill.left), (INT)(pill.top), (INT)(pill.right - pill.left - 1), (INT)(pill.bottom - pill.top - 1)); }
                 }
                 for (int i = 0; i < nJump; ++i) if (7500 + i == g_hotMenu) { RECT q = XpJumpRect(i); if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + XpBodyH() + 2) FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 160); }
                 LinearGradientBrush ft(Point(0, H - MenuFootH()), Point(0, H), ToColor(XP_L_BOT), ToColor(XP_R_BOT));
@@ -35843,7 +36304,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     bool hot = (i == 0 ? 2001 : 2003) == g_hotMenu;
                     FillRectC(g, hot ? (i == 0 ? RGB(0xF7, 0xC4, 0x74) : RGB(0xF0, 0xA0, 0x90)) : RGB(0xE9, 0xF1, 0xFB), q.left, q.top, q.right - q.left, q.bottom - q.top);
                     Pen pe(ToColor(hot ? (i == 0 ? RGB(0xB0, 0x74, 0x18) : RGB(0x9E, 0x3A, 0x28)) : XP_LINE), 1.f);
-                    g.DrawRectangle(&pe, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1);
+                    g.DrawRectangle(&pe, (INT)(q.left), (INT)(q.top), (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1));
                 }
             }
             // pass 2: icons (GDI)
@@ -35975,7 +36436,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     FillRectC(g, tc, qt.left, qt.top, qt.right - qt.left, qt.bottom - qt.top);
                     if (8500 + i == g_hotMenu) {
                         Pen hotPen(Color(180, 255, 255, 255), 2.f);
-                        g.DrawRectangle(&hotPen, qt.left, qt.top, qt.right - qt.left - 1, qt.bottom - qt.top - 1);
+                        g.DrawRectangle(&hotPen, (INT)(qt.left), (INT)(qt.top), (INT)(qt.right - qt.left - 1), (INT)(qt.bottom - qt.top - 1));
                     }
                 }
             }
@@ -36155,7 +36616,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     int vr = VistaFrom() + v; if (vr < 0 || vr >= (int)g_idleRows.size()) break;
                     RECT q = VistaIdleRect(v);
                     if (g_idleRows[vr].kind == IR_HEADER) { Pen p(ToColor(V_EDGE), 1.f); g.DrawLine(&p, (REAL)q.left + 4, (REAL)q.top, (REAL)q.right - 4, (REAL)q.top); }
-                    else if (5000 + vr == g_idleSel) { FillRectC(g, RGB(0x4A, 0x74, 0xB8), q.left, q.top, q.right - q.left, q.bottom - q.top); Pen p(ToColor(RGB(255, 255, 255), 130), 1.f); g.DrawRectangle(&p, q.left, q.top, q.right - q.left - 1, q.bottom - q.top - 1); }
+                    else if (5000 + vr == g_idleSel) { FillRectC(g, RGB(0x4A, 0x74, 0xB8), q.left, q.top, q.right - q.left, q.bottom - q.top); Pen p(ToColor(RGB(255, 255, 255), 130), 1.f); g.DrawRectangle(&p, (INT)q.left, (INT)q.top, (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1)); }
                     else if (5000 + vr == g_hotMenu) FillRectC(g, V_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top);
                 }
                 for (int i = 0; i < nJump; ++i) if (7500 + i == g_hotMenu) { RECT q = VistaJumpRect(i); if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + VistaBodyH() + 2) FillRectC(g, V_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top); }
@@ -37727,7 +38188,7 @@ static int RunSelfTest() {
 
         // 2. Deterministic unit test of MFT parent resolution, path reconstruction, query operators & live deletion
         MftEnsureCs();
-        EnterCriticalSection(&g_mftCs);
+        MftLockExcl();
         std::vector<MftVol> savedVols;
         savedVols.swap(g_mftVols);
         MftVol tv;
@@ -37748,7 +38209,7 @@ static int RunSelfTest() {
         bool pathOk = MftBuildPath(tv, fPdf, builtPath) && _wcsicmp(builtPath.c_str(), L"C:\\Users\\Documents\\Report_2026_Q4.pdf") == 0;
         (void)dUsers; (void)dDocs; (void)fTxt;
         g_mftVols.push_back(std::move(tv));
-        LeaveCriticalSection(&g_mftCs);
+        MftUnlockExcl();
 
         std::vector<Hit> h1, h2, h3, h4;
         EvSearch(L"ext:pdf report", 10, h1);
@@ -37756,9 +38217,9 @@ static int RunSelfTest() {
         EvSearch(L"report*2026*.pdf !draft", 10, h3);
         EvSearch(L"deleted_report", 10, h4);
 
-        EnterCriticalSection(&g_mftCs);
+        MftLockExcl();
         g_mftVols.swap(savedVols);
-        LeaveCriticalSection(&g_mftCs);
+        MftUnlockExcl();
 
         bool qOk = pathOk && h1.size() == 1 && h2.size() == 1 && h2[0].folder && h3.size() == 1 && h4.empty();
         STCheck(qOk, L"MFT parent-FRN path reconstruction, ext:/folder:/wildcards/!exclude & live USN deletion", builtPath);
@@ -40850,7 +41311,7 @@ static int RunSelfTest() {
         {
             MftEnsureCs();
             std::vector<MftVol> savedVols;
-            EnterCriticalSection(&g_mftCs);
+            MftLockExcl();
             savedVols.swap(g_mftVols);
             MftVol bv; bv.letter = L'C'; bv.fromMft = false;
             int32_t rootDir = MftAddEntry(bv, 10, 5, -1, L"Bench", 5, true);
@@ -40860,7 +41321,7 @@ static int RunSelfTest() {
             }
             MftAddEntry(bv, 999999, 10, rootDir, L"alpha_exact.txt", 15, false);
             g_mftVols.push_back(std::move(bv));
-            LeaveCriticalSection(&g_mftCs);
+            MftUnlockExcl();
 
             std::vector<Hit> hits;
             ULONGLONG t0 = GetTickCount64();
@@ -40875,9 +41336,9 @@ static int RunSelfTest() {
             HICON icExe = IconForPathFast(L"C:\\NonExistent\\demo.exe", false, pendExe);
             HICON icTxt = IconForPathFast(L"C:\\NonExistent\\demo.txt", false, pendTxt);
 
-            EnterCriticalSection(&g_mftCs);
+            MftLockExcl();
             g_mftVols.swap(savedVols);
-            LeaveCriticalSection(&g_mftCs);
+            MftUnlockExcl();
 
             STCheck(stOk == 0 && hits.size() == 80 && dtMs < 200 && stCancel == 2 && icExe != nullptr && icTxt != nullptr && pendExe,
                     L"4.69.0 Bounded top-K search scans 50k entries instantly, aborts superseded queries & uses zero-disk fast icons",
@@ -41478,6 +41939,141 @@ static int RunSelfTest() {
 
     // ---- 4.74.0: Instant Logon & Zero 30-Second Shell Switch Delay
     STAdd(L"");
+
+    STAdd(L"");
+    STAdd(L"4.75.0 All-Drives Search, UltraSearch/UltraFind Parity & Dim Inactive Windows");
+    {
+        bool driveOk = MftDriveTypeIncluded(DRIVE_FIXED) && MftDriveTypeIncluded(DRIVE_REMOVABLE) &&
+                       MftDriveTypeIncluded(DRIVE_REMOTE) && MftDriveTypeIncluded(DRIVE_CDROM) &&
+                       !MftDriveTypeIncluded(DRIVE_UNKNOWN) && !MftDriveTypeIncluded(DRIVE_NO_ROOT_DIR);
+        // Cache reconcile: vanished root dropped, walk volume rescans, MFT volume kept.
+        std::vector<MftVol> cached(3);
+        cached[0].rootPath = L"C:\\"; cached[0].fromMft = true; cached[0].stale = false;
+        cached[1].rootPath = L"E:\\"; cached[1].fromMft = false; cached[1].stale = true;
+        cached[2].rootPath = L"Z:\\"; cached[2].fromMft = false; cached[2].stale = true;
+        std::vector<MftRoot> present = {
+            { L"C:\\", L'C', DRIVE_FIXED },
+            { L"E:\\", L'E', DRIVE_REMOVABLE },
+            { L"\\\\nas\\media\\", 0, DRIVE_REMOTE },
+        };
+        MftReconcilePlan plan = MftReconcile(cached, present, false);
+        bool reconOk = plan.keepRoots.size() == 2 && plan.dropRoots.size() == 1 &&
+                       plan.dropRoots[0] == L"Z:\\" && plan.scanRoots.size() == 2;
+        MftReconcilePlan full = MftReconcile(cached, present, true);
+        reconOk = reconOk && full.scanRoots.size() == 3;
+        STCheck(driveOk && reconOk,
+                L"4.75.0 fixed/removable/network/CD drives included; cache reconcile drops vanished, rescans walk/new",
+                L"");
+    }
+    {
+        BoolNode tree;
+        bool parseOk = BoolParseQuery(L"report AND (2026 OR 2027) NOT draft", tree);
+        BoolLowerTerms(tree);
+        bool evalOk = parseOk &&
+            BoolEvalNode(tree, L"report_2026.pdf", false) &&
+            BoolEvalNode(tree, L"report_2027.pdf", false) &&
+            !BoolEvalNode(tree, L"report_2025.pdf", false) &&
+            !BoolEvalNode(tree, L"report_2026_draft.pdf", false) &&
+            !BoolEvalNode(tree, L"notes_2026.txt", false);
+        BoolNode quoted;
+        bool qOk = BoolParseQuery(L"\"annual report\" -old", quoted);
+        BoolLowerTerms(quoted);
+        qOk = qOk && BoolEvalNode(quoted, L"annual report 2026.pdf", false) &&
+              !BoolEvalNode(quoted, L"annual report old.pdf", false);
+        bool wordOk = UltraWholeWordFind(L"the cat sat", L"cat") &&
+                      !UltraWholeWordFind(L"concatenate", L"cat");
+        UltraQueryFilters f = UltraParseFilters(L"size:>10mb ext:pdf;docx drive:C,E attr:hidden dup:name report");
+        bool filtOk = f.meta.hasSize && f.exts.size() == 2 && f.drives.size() == 2 &&
+                      (f.attrWant & FILE_ATTRIBUTE_HIDDEN) && f.dupes && f.dupName &&
+                      Trim(f.rest) == L"report";
+        STCheck(evalOk && qOk && wordOk && filtOk,
+                L"4.75.0 boolean AND/OR/NOT/parentheses/quoted terms, whole-word, size/ext/drive/attr/dup filters",
+                L"");
+    }
+    {
+        // Inflate + ZIP/Office content extraction with embedded fixtures.
+        static const BYTE kDeflate[] = { 203,72,205,201,201,87,200,64,34,51,243,210,114,18,75,82,21,202,243,139,114,82,0 };
+        std::string inflated;
+        bool infOk = InflateRaw(kDeflate, sizeof(kDeflate), inflated, 1 << 20) &&
+                     inflated == "hello hello hello inflate world";
+        static const BYTE kZip[] = { 80,75,3,4,20,0,0,0,8,0,66,146,146,93,166,10,76,178,57,0,0,0,73,0,0,0,17,0,0,0,119,111,114,100,47,100,111,99,117,109,101,110,116,46,120,109,108,179,41,183,74,201,79,46,205,77,205,43,177,179,41,183,42,0,17,37,118,161,57,37,69,137,126,169,169,41,57,169,10,106,137,185,5,214,10,25,137,149,197,37,137,201,217,54,250,32,121,16,89,0,38,225,154,1,80,75,3,4,20,0,0,0,8,0,66,146,146,93,193,168,135,197,36,0,0,0,34,0,0,0,9,0,0,0,110,111,116,101,115,46,116,120,116,43,200,73,204,204,83,8,205,41,41,74,244,75,77,77,201,73,85,40,73,173,40,225,42,78,77,206,207,75,81,200,201,204,75,5,0,80,75,1,2,20,3,20,0,0,0,8,0,66,146,146,93,166,10,76,178,57,0,0,0,73,0,0,0,17,0,0,0,0,0,0,0,0,0,0,0,128,1,0,0,0,0,119,111,114,100,47,100,111,99,117,109,101,110,116,46,120,109,108,80,75,1,2,20,3,20,0,0,0,8,0,66,146,146,93,193,168,135,197,36,0,0,0,34,0,0,0,9,0,0,0,0,0,0,0,0,0,0,0,128,1,104,0,0,0,110,111,116,101,115,46,116,120,116,80,75,5,6,0,0,0,0,2,0,2,0,118,0,0,0,179,0,0,0,0,0 };
+        std::string zipData((const char*)kZip, sizeof(kZip));
+        std::vector<ZipEntryInfo> entries;
+        bool zipOk = ZipListEntries(zipData, entries) && entries.size() == 2;
+        std::string xml;
+        zipOk = zipOk && ZipExtractEntry(zipData, entries[0], xml, 1 << 20) &&
+                XmlToText(xml).find(L"UltraNeedle & haystack") != std::wstring::npos;
+        std::wstring pdf = PdfExtractText(
+            "%PDF-1.4\n1 0 obj<</Length 44>>stream\nBT (UltraNeedle in pdf) Tj ET\nendstream\nendobj\n%%EOF");
+        bool pdfOk = pdf.find(L"UltraNeedle in pdf") != std::wstring::npos;
+        // End-to-end content grep inside a .docx and a .zip on disk.
+        wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+        bool grepOk = false;
+        for (const wchar_t* ext : { L"docx", L"zip" }) {
+            std::wstring fp = std::wstring(td) + L"sd_selftest_475." + ext;
+            HANDLE fh = CreateFileW(fp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (fh != INVALID_HANDLE_VALUE) {
+                DWORD w = 0; WriteFile(fh, kZip, sizeof(kZip), &w, nullptr); CloseHandle(fh);
+            }
+            int ln = 0; std::wstring snip, where;
+            grepOk = UltraGrepFileEx(fp, L"ultraneedle", UltraGrepOpts(), ln, snip, where) &&
+                     !where.empty();
+            DeleteFileW(fp.c_str());
+            if (!grepOk) break;
+        }
+        STCheck(infOk && zipOk && pdfOk && grepOk,
+                L"4.75.0 inflate, ZIP/Office-XML and PDF content extraction + container grep with match location",
+                L"");
+    }
+    {
+        auto hist = UltraHistoryPush({}, L"alpha", L"");
+        hist = UltraHistoryPush(hist, L"beta", L"needle");
+        hist = UltraHistoryPush(hist, L"alpha", L"");
+        bool histOk = hist.size() == 2 && hist[0].first == L"alpha" && hist[1].first == L"beta";
+        uint64_t h1 = UltraFnv1a64((const BYTE*)"duplicate-content", 17);
+        uint64_t h2 = UltraFnv1a64((const BYTE*)"duplicate-content", 17);
+        uint64_t h3 = UltraFnv1a64((const BYTE*)"different-content", 17);
+        STCheck(histOk && h1 == h2 && h1 != h3,
+                L"4.75.0 search history dedupe/newest-first and duplicate content hashing", L"");
+    }
+    {
+        int v = -1;
+        bool parseOk = DimWinParseArg(L"on", v) == 1 && DimWinParseArg(L"off", v) == 0 &&
+                       DimWinParseArg(L"0s", v) == 4 && v == 0 &&
+                       DimWinParseArg(L"3s", v) == 4 && v == 3000 &&
+                       DimWinParseArg(L"60%", v) == 5 && v == 60 &&
+                       DimWinParseArg(L"bogus!", v) == -1;
+        bool decideOk = DimWinShouldDim(true, false, 1000, 1000, 0) &&        // immediate (default)
+                        !DimWinShouldDim(true, true, 0, 1000, 0) &&           // foreground never dimmed
+                        !DimWinShouldDim(false, false, 1000, 99999, 0) &&     // feature off
+                        !DimWinShouldDim(true, false, 1000, 3999, 3000) &&    // delay not reached
+                        DimWinShouldDim(true, false, 1000, 4000, 3000);       // delay reached
+        bool alphaOk = DimWinTargetAlpha(75) == 191 && DimWinClampOpacityPct(200) == 100 &&
+                       DimWinClampDelayMs(-5) == 0;
+        bool aliasOk = LcAlias(L"diminactive") == L"dimwindows";
+        STCheck(parseOk && decideOk && alphaOk && aliasOk,
+                L"4.75.0 dim-inactive-windows: immediate by default, delay/opacity parsing and decisions",
+                L"");
+    }
+    {
+        // Cache v3 round-trip keeps rootPath/driveType/serial (removable volume).
+        wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+        std::wstring cacheTmp = std::wstring(td) + L"sd_selftest_mft3.cache";
+        std::vector<MftVol> vOut(1), vIn;
+        vOut[0].letter = L'E'; vOut[0].rootPath = L"E:\\";
+        vOut[0].driveType = DRIVE_REMOVABLE; vOut[0].volumeSerial = 0x1234ABCD;
+        vOut[0].fromMft = false;
+        MftAddEntry(vOut[0], 10, 5, -1, L"Photos", 6, true);
+        int nd = 0, nf = 0; size_t tot = 0;
+        bool ok = MftSaveCacheToPath(cacheTmp, vOut) &&
+                  MftLoadCacheFromPath(cacheTmp, vIn, nd, nf, tot) &&
+                  vIn.size() == 1 && vIn[0].rootPath == L"E:\\" &&
+                  vIn[0].driveType == DRIVE_REMOVABLE && vIn[0].volumeSerial == 0x1234ABCD &&
+                  vIn[0].stale;
+        DeleteFileW(cacheTmp.c_str());
+        STCheck(ok, L"4.75.0 SDMFT3 cache round-trip preserves removable root/type/serial, marked stale", L"");
+    }
+
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -41510,6 +42106,7 @@ static void RunDeferredStartup() {
     if (g_deferredStartupDone) return;
     g_deferredStartupDone = true;
     EvStart();
+    DimWinStart();   // 4.75.0: dim inactive windows (default on, immediate, 75% opacity)
     BuildStartIndex();
     if (g_autoAllowLocation) LocationAllowAll(true);
     if (g_remoteServerOn) RemoteServerStart();
@@ -41800,6 +42397,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
 
     NoteShutDown();                                        // 4.20.0: the text of every open note goes to the registry
     VdSlideStop();                                         // 4.72.0: clean up Space slide overlay if active
+    DimWinStop(true);                                       // 4.75.0: no window stays dimmed after exit/restart
     if (!g_restart) WinFxRestoreAll();                     // 4.20.0: no window keeps a layer bit we added
     if (!g_restart) VdRestoreAll();                          // leaving the shell: every hidden window comes back (a restart keeps the desktops)
     if (g_kbHook) UnhookWindowsHookEx(g_kbHook);

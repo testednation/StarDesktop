@@ -10,7 +10,7 @@
 #include <regex>
 
 // Forward decls to main.cpp helpers defined after line 8660
-static void MftTriggerReindex();
+static void MftTriggerReindex(bool forceFull);
 
 // ============================================================================
 // 1. Reusable GDI Back-Buffer (zero per-frame CreateCompatibleBitmap churn)
@@ -383,15 +383,7 @@ static void ShowPerfHud() {
 // ============================================================================
 // 7. UltraSearch & UltraFind — Multi-Column NTFS MFT + Regex + Content Grep
 // ============================================================================
-struct UltraRow {
-    std::wstring name, dir, fullPath, ext, snippet;
-    ULONGLONG size = 0;
-    ULONGLONG mtime = 0;
-    bool isDir = false;
-    bool statLoaded = false;
-    int matchLine = 0;
-};
-
+// UltraRow / boolean parser / content extraction live in feat_v475_search.h.
 static bool UltraRegexMatch(const std::wstring& pattern, const std::wstring& text) {
     try {
         std::wregex re(pattern, std::regex_constants::icase | std::regex_constants::ECMAScript);
@@ -401,42 +393,10 @@ static bool UltraRegexMatch(const std::wstring& pattern, const std::wstring& tex
     }
 }
 
-// Fast text/code/log content grep supporting UTF-8/ASCII and UTF-16LE with line number + snippet extraction
+// Back-compat wrapper (self-test + old callers): full 4.75.0 content search.
 static bool UltraFindGrepFile(const std::wstring& path, const std::wstring& needle, int& outLine, std::wstring& outSnippet) {
-    outLine = 0; outSnippet.clear();
-    if (needle.empty()) return true;
-    HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (f == INVALID_HANDLE_VALUE) return false;
-    LARGE_INTEGER li = {};
-    if (!GetFileSizeEx(f, &li) || li.QuadPart <= 0 || li.QuadPart > 4 * 1024 * 1024) { CloseHandle(f); return false; }
-    std::string raw((size_t)li.QuadPart, '\0'); DWORD rd = 0;
-    bool ok = ReadFile(f, &raw[0], (DWORD)raw.size(), &rd, nullptr) && rd > 0;
-    CloseHandle(f);
-    if (!ok) return false;
-    raw.resize(rd);
-    std::wstring text;
-    if (rd >= 2 && (BYTE)raw[0] == 0xFF && (BYTE)raw[1] == 0xFE) {
-        size_t wn = (rd - 2) / 2;
-        text.assign((const wchar_t*)(raw.data() + 2), wn);
-    } else {
-        size_t chk = imin((size_t)rd, (size_t)512);
-        for (size_t i = 0; i < chk; ++i) if (raw[i] == '\0') return false; // binary file
-        text = StFromUtf8(raw);
-    }
-    std::wstring loText = Lower(text), loNeedle = Lower(needle);
-    size_t hit = loText.find(loNeedle);
-    if (hit == std::wstring::npos) return false;
-    int line = 1;
-    for (size_t i = 0; i < hit; ++i) if (text[i] == L'\n') ++line;
-    size_t ls = text.rfind(L'\n', hit);
-    ls = (ls == std::wstring::npos) ? 0 : ls + 1;
-    size_t le = text.find(L'\n', hit);
-    if (le == std::wstring::npos) le = text.size();
-    std::wstring sn = Trim(text.substr(ls, imin(le - ls, (size_t)160)));
-    outLine = line;
-    outSnippet = sn;
-    return true;
+    std::wstring where;
+    return UltraGrepFileEx(path, needle, UltraGrepOpts(), outLine, outSnippet, where);
 }
 
 static bool UltraFilterExtGroup(int chip, const std::wstring& extLower, bool isDir) {
@@ -475,51 +435,186 @@ static std::wstring UltraFmtFileTime(ULONGLONG ft64) {
 
 static volatile LONG g_usLatestGen = 0;
 
-static std::vector<UltraRow> UltraSearchRun(const std::wstring& nameQ, const std::wstring& contentQ,
-                                            int chip, wchar_t driveFilter, bool useRegex, DWORD& outMs, int cancelGen = 0) {
+struct UltraSearchOpts {
+    int chip = 0;
+    std::set<wchar_t> drives;      // empty = all drives (multi-select)
+    bool useRegex = false;
+    bool caseSensitive = false;
+    bool wholeWord = false;
+    bool dupes = false;
+};
+struct UltraResult {
+    std::vector<UltraRow> rows;
+    size_t total = 0;              // matches found (before the display cap)
+    bool truncated = false;        // candidate/content budget hit: total is a floor
+    DWORD ms = 0;
+};
+
+// Pull filter tokens out of the name query: size:>10mb dm:today ext:pdf;docx
+// drive:C,D attr:hidden|system|readonly|dir|file dup:name|date|content case:1 word:1
+struct UltraQueryFilters {
+    MftMetaFilter meta;
+    std::vector<std::wstring> exts;
+    std::set<wchar_t> drives;
+    DWORD attrMask = 0, attrWant = 0;
+    bool dupes = false, dupName = false, dupDate = false;
+    bool caseSensitive = false, wholeWord = false;
+    std::wstring rest;             // remaining boolean name query
+};
+static UltraQueryFilters UltraParseFilters(const std::wstring& q) {
+    UltraQueryFilters f;
+    size_t i = 0;
+    while (i < q.size()) {
+        while (i < q.size() && q[i] == L' ') ++i;
+        if (i >= q.size()) break;
+        size_t start = i;
+        bool quoted = q[i] == L'"';
+        if (quoted) { ++i; while (i < q.size() && q[i] != L'"') ++i; if (i < q.size()) ++i; }
+        else while (i < q.size() && q[i] != L' ') ++i;
+        std::wstring tok = q.substr(start, i - start);
+        std::wstring low = Lower(tok);
+        bool consumed = true;
+        if (!quoted && low.compare(0, 5, L"size:") == 0) { if (!MftParseSizeToken(low.substr(5), f.meta)) consumed = false; }
+        else if (!quoted && low.compare(0, 3, L"dm:") == 0) { if (!MftParseDateToken(low.substr(3), f.meta)) consumed = false; }
+        else if (!quoted && low.compare(0, 4, L"ext:") == 0) {
+            std::wstring list = low.substr(4);
+            size_t a = 0;
+            while (a < list.size()) {
+                size_t b = list.find_first_of(L";,", a);
+                if (b == std::wstring::npos) b = list.size();
+                std::wstring e = list.substr(a, b - a);
+                if (!e.empty() && e[0] == L'.') e.erase(0, 1);
+                if (!e.empty()) f.exts.push_back(e);
+                a = b + 1;
+            }
+        }
+        else if (!quoted && low.compare(0, 6, L"drive:") == 0) {
+            for (wchar_t c : low.substr(6)) if (iswalpha(c)) f.drives.insert((wchar_t)towupper(c));
+        }
+        else if (!quoted && low.compare(0, 5, L"attr:") == 0) {
+            std::wstring v = low.substr(5);
+            if (v == L"hidden") { f.attrMask |= FILE_ATTRIBUTE_HIDDEN; f.attrWant |= FILE_ATTRIBUTE_HIDDEN; }
+            else if (v == L"system") { f.attrMask |= FILE_ATTRIBUTE_SYSTEM; f.attrWant |= FILE_ATTRIBUTE_SYSTEM; }
+            else if (v == L"readonly") { f.attrMask |= FILE_ATTRIBUTE_READONLY; f.attrWant |= FILE_ATTRIBUTE_READONLY; }
+            else if (v == L"dir" || v == L"folder") { f.attrMask |= FILE_ATTRIBUTE_DIRECTORY; f.attrWant |= FILE_ATTRIBUTE_DIRECTORY; }
+            else if (v == L"file") { f.attrMask |= FILE_ATTRIBUTE_DIRECTORY; }
+            else consumed = false;
+        }
+        else if (!quoted && low.compare(0, 4, L"dup:") == 0) {
+            f.dupes = true;
+            if (low.substr(4) == L"name") f.dupName = true;
+            else if (low.substr(4) == L"date") f.dupDate = true;
+        }
+        else if (!quoted && low == L"case:1") f.caseSensitive = true;
+        else if (!quoted && low == L"word:1") f.wholeWord = true;
+        else consumed = false;
+        if (!consumed) {
+            if (!f.rest.empty()) f.rest.push_back(L' ');
+            f.rest += tok;
+        }
+    }
+    return f;
+}
+
+// Required terms for the bloom pre-filter: terms reachable through AND only.
+static void UltraRequiredTerms(const BoolNode& n, std::vector<std::wstring>& out) {
+    if (n.type == BoolNode::TERM) {
+        if (!n.term.empty() && n.term.find(L'*') == std::wstring::npos &&
+            n.term.find(L'?') == std::wstring::npos) out.push_back(n.term);
+        return;
+    }
+    if (n.type == BoolNode::AND)
+        for (const auto& k : n.kids) UltraRequiredTerms(k, out);
+}
+
+// 4.75.0 two-phase search: phase 1 collects name candidates under a SHARED
+// index lock (no stat/grep/regex-compile inside, regex compiled once);
+// phase 2 stats/greps/hashes with no lock held. Totals are honest: the
+// display cap and any budget stop set truncated instead of silently cutting.
+static UltraResult UltraSearchRun2(const std::wstring& nameQ, const std::wstring& contentQ,
+                                   const UltraSearchOpts& optsIn, int cancelGen = 0) {
     ULONGLONG t0 = GetTickCount64();
-    std::vector<UltraRow> out;
+    UltraResult res;
     auto cancelled = [&]() -> bool {
         return cancelGen != 0 && InterlockedCompareExchange(&g_usLatestGen, 0, 0) != cancelGen;
     };
-    std::wstring nq = Trim(nameQ), cq = Trim(contentQ);
-    std::wstring nql = Lower(nq);
-    bool wantLarge = (chip == 9);
-    bool wantToday = (chip == 10);
+    UltraSearchOpts opts = optsIn;
+    UltraQueryFilters filt = UltraParseFilters(Trim(nameQ));
+    if (filt.caseSensitive) opts.caseSensitive = true;
+    if (filt.wholeWord) opts.wholeWord = true;
+    if (filt.dupes) opts.dupes = true;
+    if (!filt.drives.empty() && opts.drives.empty()) opts.drives = filt.drives;
+    std::wstring cq = Trim(contentQ);
+    bool wantLarge = (opts.chip == 9);
+    bool wantToday = (opts.chip == 10);
     ULONGLONG todayStart = wantToday ? MftLocalDayStart(0, 0) : 0;
-    const size_t kCap = cq.empty() ? 250 : 120;
-    uint64_t qSig = (!useRegex && !nql.empty() && nql.find(L'*') == std::wstring::npos && nql.find(L'?') == std::wstring::npos)
-                    ? MftBloomSig(nql.c_str(), nql.size()) : 0;
+
+    BoolNode boolTree;
+    bool haveBool = !opts.useRegex && BoolParseQuery(filt.rest, boolTree);
+    if (haveBool && !opts.caseSensitive) BoolLowerTerms(boolTree);
+    uint64_t qSig = 0;
+    if (haveBool && !opts.caseSensitive) {
+        std::vector<std::wstring> req;
+        UltraRequiredTerms(boolTree, req);
+        for (const auto& t : req) qSig |= MftBloomSig(t.c_str(), t.size());
+    }
+    std::wregex regex;
+    bool regexOk = false;
+    if (opts.useRegex && !Trim(filt.rest).empty()) {
+        try {
+            regex = std::wregex(Trim(filt.rest),
+                std::regex_constants::ECMAScript |
+                (opts.caseSensitive ? std::regex_constants::syntax_option_type(0)
+                                    : std::regex_constants::icase));
+            regexOk = true;
+        } catch (...) { regexOk = false; }
+    }
+
+    const size_t kCandCap = 50000;
+    const size_t kRowCap = 2000;
+    std::vector<UltraRow> cands;
+    size_t nameMatches = 0;
 
     MftEnsureCs();
-    EnterCriticalSection(&g_mftCs);
-    ULONGLONG budget = cq.empty() ? 220ULL : 1200ULL;
-    bool stop = false;
+    MftLockShared();
     for (const auto& vol : g_mftVols) {
-        if (stop || cancelled()) break;
-        if (driveFilter && towupper(vol.letter) != towupper(driveFilter)) continue;
+        if (cancelled()) break;
+        if (!opts.drives.empty() && vol.letter &&
+            opts.drives.find((wchar_t)towupper(vol.letter)) == opts.drives.end()) continue;
         const wchar_t* lpool = vol.lowerPool.c_str();
+        const wchar_t* npool = vol.namePool.c_str();
         for (size_t ei = 0; ei < vol.entries.size(); ++ei) {
-            if ((ei & 4095) == 0 && (cancelled() || (GetTickCount64() - t0) >= budget)) { stop = true; break; }
+            if ((ei & 8191) == 0 && cancelled()) break;
             const MftEntry& e = vol.entries[ei];
             if (e.deleted || e.parentIdx == -2) continue;
             if (qSig && (e.sig & qSig) != qSig) continue;
             const wchar_t* nm = lpool + e.lowerOff;
-            // Extension check
             std::wstring ext;
             if (!e.isDir) {
-                for (size_t k = e.nameLen; k > 0; --k) if (nm[k - 1] == L'.') { ext.assign(nm + k, e.nameLen - k); break; }
+                for (size_t k = e.nameLen; k > 0; --k)
+                    if (nm[k - 1] == L'.') { ext.assign(nm + k, e.nameLen - k); break; }
             }
-            if (chip >= 1 && chip <= 8 && !UltraFilterExtGroup(chip, ext, e.isDir != 0)) continue;
-            if ((wantLarge || !cq.empty()) && e.isDir) continue;
-            if (!nql.empty()) {
-                if (useRegex) { if (!UltraRegexMatch(nq, std::wstring(nm, e.nameLen))) continue; }
-                else if (nql.find(L'*') != std::wstring::npos || nql.find(L'?') != std::wstring::npos) {
-                    if (!MftWildMatch(nql.c_str(), nm)) continue;
+            if (opts.chip >= 1 && opts.chip <= 8 && !UltraFilterExtGroup(opts.chip, ext, e.isDir != 0)) continue;
+            if ((wantLarge || !cq.empty() || opts.dupes) && e.isDir) continue;
+            if (!filt.exts.empty() && (e.isDir || !MftExtMatches(nm, e.nameLen, filt.exts))) continue;
+            bool nameOk = true;
+            if (opts.useRegex) {
+                if (regexOk) {
+                    std::wstring orig(npool + e.nameOff, e.nameLen);
+                    try { nameOk = std::regex_search(orig, regex); }
+                    catch (...) { nameOk = false; }
+                } else nameOk = Trim(filt.rest).empty();
+            } else if (haveBool && !filt.rest.empty()) {
+                if (opts.caseSensitive) {
+                    std::wstring orig(npool + e.nameOff, e.nameLen);
+                    nameOk = BoolEvalNode(boolTree, orig, opts.wholeWord);
                 } else {
-                    if (!wcsstr(nm, nql.c_str())) continue;
+                    nameOk = BoolEvalNode(boolTree, std::wstring(nm, e.nameLen), opts.wholeWord);
                 }
             }
+            if (!nameOk) continue;
+            ++nameMatches;
+            if (cands.size() >= kCandCap) { res.truncated = true; continue; }
             std::wstring fp;
             if (!MftBuildPath(vol, (int32_t)ei, fp)) continue;
             UltraRow row;
@@ -528,44 +623,191 @@ static std::vector<UltraRow> UltraSearchRun(const std::wstring& nameQ, const std
             row.dir = DirOf(fp);
             row.ext = e.isDir ? L"<DIR>" : ext;
             row.isDir = (e.isDir != 0);
-            if (wantLarge || wantToday || !cq.empty() || out.size() < 80) {
-                WIN32_FILE_ATTRIBUTE_DATA fa = {};
-                if (GetFileAttributesExW(fp.c_str(), GetFileExInfoStandard, &fa)) {
-                    row.size = ((ULONGLONG)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
-                    row.mtime = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
-                    row.statLoaded = true;
-                }
-            }
-            if (wantLarge && (!row.statLoaded || row.size < 50ULL * 1024 * 1024)) continue;
-            if (wantToday && (!row.statLoaded || row.mtime < todayStart)) continue;
-            if (!cq.empty()) {
-                if (!UltraFindGrepFile(fp, cq, row.matchLine, row.snippet)) continue;
-            }
-            out.push_back(std::move(row));
-            if (out.size() >= kCap) { stop = true; break; }
+            cands.push_back(std::move(row));
         }
     }
-    LeaveCriticalSection(&g_mftCs);
-    outMs = (DWORD)(GetTickCount64() - t0);
-    return out;
+    MftUnlockShared();
+    if (cancelled()) { res.ms = (DWORD)(GetTickCount64() - t0); return res; }
+
+    // Phase 2 (no lock): stat / filter / content / duplicates.
+    bool needStat = wantLarge || wantToday || filt.meta.hasSize || filt.meta.hasDate ||
+                    filt.attrMask != 0 || opts.dupes || !cq.empty();
+    UltraGrepOpts grepOpts{ opts.caseSensitive, opts.wholeWord };
+    std::vector<UltraRow> matched;
+    const ULONGLONG kContentBudgetMs = 60000;
+    for (auto& row : cands) {
+        if (cancelled()) break;
+        if (needStat || matched.size() < kRowCap) {
+            WIN32_FILE_ATTRIBUTE_DATA fa = {};
+            if (GetFileAttributesExW(row.fullPath.c_str(), GetFileExInfoStandard, &fa)) {
+                row.size = ((ULONGLONG)fa.nFileSizeHigh << 32) | fa.nFileSizeLow;
+                row.mtime = ((ULONGLONG)fa.ftLastWriteTime.dwHighDateTime << 32) | fa.ftLastWriteTime.dwLowDateTime;
+                row.attrs = fa.dwFileAttributes;
+                row.statLoaded = true;
+            }
+        }
+        if (wantLarge && (!row.statLoaded || row.size < 50ULL * 1024 * 1024)) continue;
+        if (wantToday && (!row.statLoaded || row.mtime < todayStart)) continue;
+        if (filt.meta.hasSize) {
+            if (!row.statLoaded) continue;
+            ULONGLONG sz = row.size, v = filt.meta.sizeVal;
+            bool pass = filt.meta.sizeOp == 0 ? sz > v : (filt.meta.sizeOp == 1 ? sz < v : (sz >= v && sz <= v + v / 20));
+            if (!pass) continue;
+        }
+        if (filt.meta.hasDate && (!row.statLoaded || row.mtime < filt.meta.dmFrom || row.mtime > filt.meta.dmTo)) continue;
+        if (filt.attrMask && (!row.statLoaded || (row.attrs & filt.attrMask) != filt.attrWant)) continue;
+        if (!cq.empty()) {
+            if (GetTickCount64() - t0 > kContentBudgetMs) { res.truncated = true; break; }
+            if (!UltraGrepFileEx(row.fullPath, cq, grepOpts, row.matchLine, row.snippet, row.matchWhere))
+                continue;
+        }
+        matched.push_back(std::move(row));
+        if (!opts.dupes && matched.size() >= kRowCap && cq.empty() && !needStat) {
+            // keep counting name matches for an honest total
+            res.total = nameMatches;
+            res.truncated = res.truncated || nameMatches > matched.size();
+            res.rows = std::move(matched);
+            res.ms = (DWORD)(GetTickCount64() - t0);
+            return res;
+        }
+    }
+
+    if (opts.dupes && !cancelled()) {
+        // Group by size (+ optional name/date), then full-content FNV-1a-64.
+        std::map<std::wstring, std::vector<size_t>> byKey;
+        for (size_t i = 0; i < matched.size(); ++i) {
+            const auto& r = matched[i];
+            if (r.isDir || !r.statLoaded || r.size == 0) continue;
+            std::wstring key = std::to_wstring(r.size);
+            if (filt.dupName) key += L"|" + Lower(r.name);
+            if (filt.dupDate) key += L"|" + std::to_wstring(r.mtime / 864000000000ULL);
+            byKey[key].push_back(i);
+        }
+        std::map<uint64_t, std::vector<size_t>> byHash;
+        size_t hashed = 0;
+        for (auto& kv : byKey) {
+            if (kv.second.size() < 2) continue;
+            for (size_t idx : kv.second) {
+                if (cancelled() || hashed >= 5000) { res.truncated = true; break; }
+                uint64_t h = 0;
+                if (UltraHashFile(matched[idx].fullPath, h)) {
+                    byHash[h ^ (matched[idx].size * 1099511628211ULL)].push_back(idx);
+                    ++hashed;
+                }
+            }
+        }
+        std::vector<UltraRow> dupRows;
+        int group = 0;
+        for (auto& kv : byHash) {
+            if (kv.second.size() < 2) continue;
+            ++group;
+            for (size_t idx : kv.second) {
+                matched[idx].dupGroup = group;
+                dupRows.push_back(std::move(matched[idx]));
+            }
+        }
+        matched = std::move(dupRows);
+    }
+
+    res.total = matched.size();
+    if (matched.size() > kRowCap) {
+        res.truncated = true;
+        matched.resize(kRowCap);
+    }
+    if (nameMatches > cands.size()) res.truncated = true;
+    res.rows = std::move(matched);
+    res.ms = (DWORD)(GetTickCount64() - t0);
+    return res;
 }
 
-static std::wstring UltraExportCsv(const std::vector<UltraRow>& rows) {
-    std::wstring dst = HomeDirW() + L"\\Desktop\\UltraSearch-Export-" + std::to_wstring(GetTickCount64() % 100000) + L".csv";
-    std::string csv = "Name,Folder,SizeBytes,Modified,Type,MatchLine,Snippet\n";
-    auto esc = [](const std::wstring& s) {
+// Export: 0 CSV, 1 TSV, 2 HTML, 3 JSON.
+static std::wstring UltraExportRows(const std::vector<UltraRow>& rows, int fmt) {
+    static const wchar_t* kExts[4] = { L"csv", L"tsv", L"html", L"json" };
+    if (fmt < 0 || fmt > 3) fmt = 0;
+    std::wstring dst = HomeDirW() + L"\\Desktop\\UltraSearch-Export-" +
+                       std::to_wstring(GetTickCount64() % 100000) + L"." + kExts[fmt];
+    std::string out;
+    auto escCsv = [](const std::wstring& s) {
         std::string u = StToUtf8(s), o = "\"";
         for (char c : u) { if (c == '"') o += "\"\""; else if (c != '\r' && c != '\n') o.push_back(c); }
         return o + "\"";
     };
-    for (const auto& r : rows) {
-        csv += esc(r.name) + "," + esc(r.dir) + "," + std::to_string(r.size) + "," +
-               esc(UltraFmtFileTime(r.mtime)) + "," + esc(r.ext) + "," + std::to_string(r.matchLine) + "," + esc(r.snippet) + "\n";
+    auto escHtml = [](const std::wstring& s) {
+        std::string u = StToUtf8(s), o;
+        for (char c : u) {
+            if (c == '&') o += "&amp;";
+            else if (c == '<') o += "&lt;";
+            else if (c == '>') o += "&gt;";
+            else if (c == '"') o += "&quot;";
+            else o.push_back(c);
+        }
+        return o;
+    };
+    auto escJson = [](const std::wstring& s) {
+        std::string u = StToUtf8(s), o = "\"";
+        for (BYTE c : u) {
+            if (c == '"') o += "\\\"";
+            else if (c == '\\') o += "\\\\";
+            else if (c == '\n') o += "\\n";
+            else if (c == '\r') o += "\\r";
+            else if (c == '\t') o += "\\t";
+            else if (c < 0x20) { char b[8]; sprintf_s(b, "\\u%04x", c); o += b; }
+            else o.push_back((char)c);
+        }
+        return o + "\"";
+    };
+    if (fmt == 0 || fmt == 1) {
+        char sep = fmt == 0 ? ',' : '\t';
+        auto field = [&](const std::wstring& s) {
+            if (fmt == 0) return escCsv(s);
+            std::string u = StToUtf8(s);
+            for (char& c : u) if (c == '\t' || c == '\r' || c == '\n') c = ' ';
+            return u;
+        };
+        out = std::string("Name") + sep + "Folder" + sep + "SizeBytes" + sep + "Modified" + sep +
+              "Type" + sep + "MatchLine" + sep + "MatchWhere" + sep + "DupGroup" + sep + "Snippet\n";
+        for (const auto& r : rows) {
+            out += field(r.name) + sep + field(r.dir) + sep + std::to_string(r.size) + sep +
+                   field(UltraFmtFileTime(r.mtime)) + sep + field(r.ext) + sep +
+                   std::to_string(r.matchLine) + sep + field(r.matchWhere) + sep +
+                   std::to_string(r.dupGroup) + sep + field(r.snippet) + "\n";
+        }
+    } else if (fmt == 2) {
+        out = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>UltraSearch export</title>"
+              "<style>body{font-family:Segoe UI,sans-serif}table{border-collapse:collapse}"
+              "td,th{border:1px solid #ccc;padding:4px 8px;text-align:left}</style></head><body>"
+              "<h1>UltraSearch export</h1><table><tr><th>Name</th><th>Folder</th><th>Size</th>"
+              "<th>Modified</th><th>Type</th><th>Match</th></tr>\n";
+        for (const auto& r : rows) {
+            out += "<tr><td>" + escHtml(r.name) + "</td><td>" + escHtml(r.dir) + "</td><td>" +
+                   std::to_string(r.size) + "</td><td>" + escHtml(UltraFmtFileTime(r.mtime)) +
+                   "</td><td>" + escHtml(r.ext) + "</td><td>" + escHtml(r.snippet) + "</td></tr>\n";
+        }
+        out += "</table></body></html>\n";
+    } else {
+        out = "[\n";
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& r = rows[i];
+            out += "  {\"name\": " + escJson(r.name) + ", \"folder\": " + escJson(r.dir) +
+                   ", \"path\": " + escJson(r.fullPath) + ", \"size\": " + std::to_string(r.size) +
+                   ", \"modified\": " + escJson(UltraFmtFileTime(r.mtime)) +
+                   ", \"type\": " + escJson(r.ext) + ", \"matchLine\": " + std::to_string(r.matchLine) +
+                   ", \"matchWhere\": " + escJson(r.matchWhere) +
+                   ", \"dupGroup\": " + std::to_string(r.dupGroup) +
+                   ", \"snippet\": " + escJson(r.snippet) + "}";
+            out += (i + 1 < rows.size() ? ",\n" : "\n");
+        }
+        out += "]\n";
     }
     HANDLE f = CreateFileW(dst.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (f == INVALID_HANDLE_VALUE) return L"";
-    DWORD bw = 0; WriteFile(f, csv.data(), (DWORD)csv.size(), &bw, nullptr); CloseHandle(f);
-    return dst;
+    DWORD bw = 0;
+    bool ok = WriteFile(f, out.data(), (DWORD)out.size(), &bw, nullptr) && bw == out.size();
+    CloseHandle(f);
+    return ok ? dst : std::wstring();
+}
+static std::wstring UltraExportCsv(const std::vector<UltraRow>& rows) {
+    return UltraExportRows(rows, 0);
 }
 
 static const wchar_t* CLS_ULTRASEARCH = L"StarDesktopUltraSearch";
@@ -575,8 +817,15 @@ static HBRUSH g_usBrush = nullptr;
 static std::vector<UltraRow> g_usRows;
 static int g_usChip = 0, g_usSel = 0, g_usScroll = 0, g_usSortCol = 0;
 static bool g_usSortAsc = true, g_usRegex = false, g_usDrag = false;
+static bool g_usCase = false, g_usWord = false, g_usDupes = false;   // 4.75.0 toggles
 static POINT g_usDragPt = { 0, 0 };
-static wchar_t g_usDrive = 0; // 0 = All Drives
+static std::set<wchar_t> g_usDrives;   // 4.75.0: empty = all drives; Shift-click drive button multi-selects
+static int g_usExportFmt = 0;          // 0 CSV 1 TSV 2 HTML 3 JSON (Shift-click Export cycles)
+static size_t g_usTotal = 0;
+static bool g_usTruncated = false;
+static std::wstring g_usLastContentQ;
+static std::vector<std::pair<std::wstring, std::wstring>> g_usHistory;
+static int g_usHistIdx = -1;
 static DWORD g_usLastMs = 0;
 static const wchar_t* kUsChips[11] = { L"All", L"Docs", L"Images", L"Video", L"Audio", L"Code", L"Archives", L"Apps", L"Folders", L">50MB", L"Today" };
 
@@ -595,14 +844,11 @@ static void UltraSortRows() {
 struct UltraJob {
     int gen;
     std::wstring nameQ, contentQ;
-    int chip;
-    wchar_t drive;
-    bool useRegex;
+    UltraSearchOpts opts;
 };
 struct UltraDone {
     int gen;
-    DWORD ms;
-    std::vector<UltraRow> rows;
+    UltraResult result;
 };
 static bool g_usBusy = false;
 
@@ -612,7 +858,7 @@ static DWORD WINAPI UltraWorkerProc(LPVOID p) {
     if (InterlockedCompareExchange(&g_usLatestGen, 0, 0) == job->gen) {
         auto* done = new UltraDone();
         done->gen = job->gen;
-        done->rows = UltraSearchRun(job->nameQ, job->contentQ, job->chip, job->drive, job->useRegex, done->ms, job->gen);
+        done->result = UltraSearchRun2(job->nameQ, job->contentQ, job->opts, job->gen);
         HWND w = g_usWnd;
         if (!w || !IsWindow(w) || InterlockedCompareExchange(&g_usLatestGen, 0, 0) != job->gen ||
             !PostMessageW(w, WM_APP_ULTRASEARCH, 0, (LPARAM)done)) {
@@ -630,7 +876,20 @@ static void UltraRunQueryNow() {
     if (g_usContEdit) GetWindowTextW(g_usContEdit, cb, 256);
     int gen = (int)InterlockedIncrement(&g_usLatestGen);
     g_usBusy = true;
-    auto* job = new UltraJob{ gen, nb, cb, g_usChip, g_usDrive, g_usRegex };
+    g_usLastContentQ = cb;
+    if (Trim(std::wstring(nb)).size() + Trim(std::wstring(cb)).size() > 0) {
+        g_usHistory = UltraHistoryPush(g_usHistory, nb, cb);
+        UltraHistorySave(g_usHistory);
+        g_usHistIdx = -1;
+    }
+    UltraSearchOpts opts;
+    opts.chip = g_usChip;
+    opts.drives = g_usDrives;
+    opts.useRegex = g_usRegex;
+    opts.caseSensitive = g_usCase;
+    opts.wholeWord = g_usWord;
+    opts.dupes = g_usDupes;
+    auto* job = new UltraJob{ gen, nb, cb, opts };
     HANDLE th = CreateThread(nullptr, 0, UltraWorkerProc, job, 0, nullptr);
     if (th) CloseHandle(th);
     else { delete job; g_usBusy = false; }
@@ -644,6 +903,16 @@ static LRESULT CALLBACK UltraEditSubProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == VK_RETURN) {
             if (g_usSel >= 0 && g_usSel < (int)g_usRows.size())
                 ShellExecuteW(nullptr, L"open", g_usRows[(size_t)g_usSel].fullPath.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+            return 0;
+        }
+        if ((w == VK_UP || w == VK_DOWN) && (GetKeyState(VK_CONTROL) & 0x8000) && !g_usHistory.empty()) {
+            // Ctrl+Up/Down: saved search history (newest first)
+            g_usHistIdx += (w == VK_UP) ? 1 : -1;
+            if (g_usHistIdx < 0) g_usHistIdx = 0;
+            if (g_usHistIdx >= (int)g_usHistory.size()) g_usHistIdx = (int)g_usHistory.size() - 1;
+            const auto& e = g_usHistory[(size_t)g_usHistIdx];
+            if (g_usNameEdit) SetWindowTextW(g_usNameEdit, e.first.c_str());
+            if (g_usContEdit) SetWindowTextW(g_usContEdit, e.second.c_str());
             return 0;
         }
         if (w == VK_DOWN && !g_usRows.empty()) {
@@ -674,8 +943,8 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                                        438, 42, 260, 26, h, (HMENU)202, g_inst, nullptr);
         SendMessageW(g_usNameEdit, WM_SETFONT, (WPARAM)g_usFont, TRUE);
         SendMessageW(g_usContEdit, WM_SETFONT, (WPARAM)g_usFont, TRUE);
-        SendMessageW(g_usNameEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, (LPARAM)L"UltraSearch: filename, wildcard (*), or regex...");
-        SendMessageW(g_usContEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, (LPARAM)L"UltraFind: text inside files (optional)...");
+        SendMessageW(g_usNameEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, (LPARAM)L"Name: boolean AND/OR/NOT, wildcard, size:/dm:/ext:/drive:/attr:/dup: ...");
+        SendMessageW(g_usContEdit, 0x1501 /* EM_SETCUEBANNER */, TRUE, (LPARAM)L"Text inside files, ZIP, Office, PDF...");
         g_usEditOrig = (WNDPROC)SetWindowLongPtrW(g_usNameEdit, GWLP_WNDPROC, (LONG_PTR)UltraEditSubProc);
         SetWindowLongPtrW(g_usContEdit, GWLP_WNDPROC, (LONG_PTR)UltraEditSubProc);
         return 0; }
@@ -695,8 +964,17 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (d) {
             if (d->gen == InterlockedCompareExchange(&g_usLatestGen, 0, 0)) {
                 g_usBusy = false;
-                g_usLastMs = d->ms;
-                g_usRows.swap(d->rows);
+                g_usLastMs = d->result.ms;
+                g_usTotal = d->result.total;
+                g_usTruncated = d->result.truncated;
+                g_usRows.swap(d->result.rows);
+                if (g_usDupes) {
+                    std::stable_sort(g_usRows.begin(), g_usRows.end(),
+                        [](const UltraRow& a, const UltraRow& b) {
+                            if (a.dupGroup != b.dupGroup) return a.dupGroup < b.dupGroup;
+                            return _wcsicmp(a.fullPath.c_str(), b.fullPath.c_str()) < 0;
+                        });
+                }
                 UltraSortRows();
                 g_usSel = 0; g_usScroll = 0;
                 InvalidateRect(h, nullptr, FALSE);
@@ -748,16 +1026,52 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         RECT rc; GetClientRect(h, &rc);
         if (my < 34) {
             if (mx >= rc.right - 34) { DestroyWindow(h); return 0; }
+            // 4.75.0 toggles: Aa (case) / Word / Dupes
+            if (mx >= rc.right - 250 && mx < rc.right - 190) { g_usCase = !g_usCase; UltraRunQueryNow(); return 0; }
+            if (mx >= rc.right - 184 && mx < rc.right - 116) { g_usWord = !g_usWord; UltraRunQueryNow(); return 0; }
+            if (mx >= rc.right - 110 && mx < rc.right - 40) { g_usDupes = !g_usDupes; UltraRunQueryNow(); return 0; }
             g_usDrag = true; g_usDragPt = { mx, my }; SetCapture(h);
             return 0;
         }
         // Top-right toolbar toggles: Regex, Drive cycle, Export CSV
         if (my >= 40 && my <= 70 && mx >= 710) {
             if (mx < 782) { g_usRegex = !g_usRegex; UltraRunQueryNow(); }
-            else if (mx < 862) { g_usDrive = (g_usDrive == 0) ? L'C' : (g_usDrive == L'C' ? L'D' : 0); UltraRunQueryNow(); }
+            else if (mx < 862) {
+                // Cycle All -> each present drive -> All; Shift-click toggles
+                // that drive in a multi-select set instead.
+                std::vector<wchar_t> letters;
+                for (const auto& r : MftEnumerateRoots()) if (r.letter) letters.push_back(r.letter);
+                bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                if (shift && !letters.empty()) {
+                    wchar_t cur = g_usDrives.empty() ? letters[0] : *g_usDrives.rbegin();
+                    size_t at = 0;
+                    for (size_t i = 0; i < letters.size(); ++i) if (letters[i] == cur) at = i;
+                    wchar_t nxt = letters[(at + 1) % letters.size()];
+                    if (g_usDrives.count(nxt)) g_usDrives.erase(nxt);
+                    else g_usDrives.insert(nxt);
+                } else if (g_usDrives.empty()) {
+                    if (!letters.empty()) g_usDrives.insert(letters[0]);
+                } else if (g_usDrives.size() == 1) {
+                    wchar_t cur = *g_usDrives.begin();
+                    size_t at = letters.size();
+                    for (size_t i = 0; i < letters.size(); ++i) if (letters[i] == cur) at = i;
+                    g_usDrives.clear();
+                    if (at + 1 < letters.size()) g_usDrives.insert(letters[at + 1]);
+                } else {
+                    g_usDrives.clear();
+                }
+                UltraRunQueryNow();
+            }
             else {
-                std::wstring csv = UltraExportCsv(g_usRows);
-                TipShow(csv.empty() ? L"Export failed" : L"UltraSearch CSV exported", csv.empty() ? L"Could not write CSV." : csv, 0, false, nullptr, 0, nullptr);
+                if (GetKeyState(VK_SHIFT) & 0x8000) {
+                    g_usExportFmt = (g_usExportFmt + 1) % 4;
+                    InvalidateRect(h, nullptr, FALSE);
+                } else {
+                    std::wstring out = UltraExportRows(g_usRows, g_usExportFmt);
+                    TipShow(out.empty() ? L"Export failed" : L"UltraSearch exported",
+                            out.empty() ? L"Could not write export file." : out,
+                            0, false, nullptr, 0, nullptr);
+                }
             }
             return 0;
         }
@@ -801,16 +1115,35 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             FillRectC(g, C_PANEL, 0, 0, rc.right, rc.bottom);
             FillRectC(g, C_ACCENT, 0, 0, rc.right, 3);
             Pen bp(ToColor(C_BORDER), 1.f); g.DrawRectangle(&bp, 0, 0, rc.right - 1, rc.bottom - 1);
-            DrawTextC(g, L"UltraSearch & UltraFind  ·  Instant NTFS MFT + Content Grep", C_TEXT, RectF(14.f, 8.f, (REAL)rc.right - 56.f, 22.f), 10.5f, true);
+            DrawTextC(g, L"UltraSearch & UltraFind  ·  All drives + content (ZIP/Office/PDF)", C_TEXT, RectF(14.f, 8.f, (REAL)rc.right - 300.f, 22.f), 10.5f, true);
             DrawTextC(g, L"\u2715", C_MUTED, RectF((REAL)(rc.right - 32), 6.f, 24.f, 22.f), 10.f, false, StringAlignmentCenter);
+            // 4.75.0 toggles in the title row: Aa / Word / Dupes
+            {
+                struct Tog { const wchar_t* label; bool on; int x0, x1; };
+                Tog togs[3] = { { L"Aa", g_usCase, rc.right - 250, rc.right - 190 },
+                                { L"Word", g_usWord, rc.right - 184, rc.right - 116 },
+                                { L"Dupes", g_usDupes, rc.right - 110, rc.right - 40 } };
+                for (const auto& t : togs) {
+                    FillRectC(g, t.on ? C_ACCENT : C_CONTROL, t.x0, 6, t.x1 - t.x0, 22);
+                    DrawTextC(g, t.label, t.on ? RGB(16, 20, 28) : C_TEXT,
+                              RectF((REAL)t.x0, 8.f, (REAL)(t.x1 - t.x0), 18.f), 8.5f, true, StringAlignmentCenter);
+                }
+            }
             // Toolbar buttons right of edit boxes
             FillRectC(g, g_usRegex ? C_ACCENT : C_CONTROL, 710, 42, 68, 26);
             DrawTextC(g, L"Regex", g_usRegex ? RGB(16, 20, 28) : C_TEXT, RectF(710.f, 42.f, 68.f, 26.f), 8.5f, true, StringAlignmentCenter);
-            std::wstring dlbl = g_usDrive ? (std::wstring(L"Drive ") + g_usDrive + L":") : L"All Drives";
+            std::wstring dlbl = L"All Drives";
+            if (!g_usDrives.empty()) {
+                dlbl.clear();
+                for (wchar_t c : g_usDrives) { if (!dlbl.empty()) dlbl += L" "; dlbl.push_back(c); dlbl += L":"; }
+            }
             FillRectC(g, C_CONTROL, 784, 42, 74, 26);
             DrawTextC(g, dlbl, C_TEXT, RectF(784.f, 42.f, 74.f, 26.f), 8.5f, true, StringAlignmentCenter);
             FillRectC(g, C_CONTROL, 864, 42, 82, 26);
-            DrawTextC(g, L"Export CSV", C_TEXT, RectF(864.f, 42.f, 82.f, 26.f), 8.5f, true, StringAlignmentCenter);
+            {
+                static const wchar_t* kFmt[4] = { L"Export CSV", L"Export TSV", L"Export HTML", L"Export JSON" };
+                DrawTextC(g, kFmt[g_usExportFmt], C_TEXT, RectF(864.f, 42.f, 82.f, 26.f), 8.5f, true, StringAlignmentCenter);
+            }
             // Filter chips
             int cx = 14;
             for (int i = 0; i < 11; ++i) {
@@ -851,15 +1184,43 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 const auto& r = g_usRows[(size_t)g_usSel];
                 std::wstring pv = r.name + L"\n" + r.dir + L"\n\nSize: " + (r.isDir ? L"Folder" : CleanFmtSize(r.size)) +
                                   L"\nModified: " + UltraFmtFileTime(r.mtime);
-                if (!r.snippet.empty()) pv += L"\n\nMatch (Line " + std::to_wstring(r.matchLine) + L"):\n" + r.snippet;
-                DrawTextC(g, pv, C_TEXT, RectF((REAL)(px + 8), 162.f, (REAL)(pw - 16), (REAL)(ph - 30)), 8.f, false, StringAlignmentNear, true);
+                if (r.dupGroup) pv += L"\nDuplicate group #" + std::to_wstring(r.dupGroup);
+                if (!r.matchWhere.empty()) pv += L"\nMatch inside: " + r.matchWhere;
+                DrawTextC(g, pv, C_TEXT, RectF((REAL)(px + 8), 162.f, (REAL)(pw - 16), 110.f), 8.f, false, StringAlignmentNear, true);
+                if (!r.snippet.empty()) {
+                    std::wstring head = L"Match (Line " + std::to_wstring(r.matchLine) + L"):";
+                    DrawTextC(g, head, C_ACCENT, RectF((REAL)(px + 8), 276.f, (REAL)(pw - 16), 18.f), 8.f, true);
+                    // Highlighted snippet: accent wash behind the matched text.
+                    std::wstring snip = r.snippet;
+                    std::wstring needle = Trim(g_usLastContentQ);
+                    size_t hit = needle.empty() ? std::wstring::npos
+                                                : Lower(snip).find(Lower(needle));
+                    Font snipFont(L"Segoe UI", 8.f, FontStyleRegular, UnitPoint);
+                    RectF layout((REAL)(px + 8), 296.f, (REAL)(pw - 16), (REAL)imax(20, ph - 170));
+                    if (hit != std::wstring::npos) {
+                        RectF before;
+                        g.MeasureString(snip.substr(0, hit).c_str(), -1, &snipFont, layout, &before);
+                        RectF matchBox;
+                        std::wstring prefix = snip.substr(0, hit) + needle;
+                        g.MeasureString(prefix.c_str(), -1, &snipFont, layout, &matchBox);
+                        REAL hx = layout.X + before.Width;
+                        REAL hw = matchBox.Width - before.Width;
+                        if (hw > 2.f && hx + hw <= layout.X + layout.Width)
+                            FillRectC(g, C_ACCENT, (int)hx, (int)layout.Y, (int)hw, 16);
+                    }
+                    DrawTextC(g, snip, C_TEXT, layout, 8.f, false, StringAlignmentNear, true);
+                }
             }
             // Footer status bar
-            wchar_t sb[220];
+            wchar_t sb[320];
             if (g_usBusy) {
-                swprintf_s(sb, L"Searching MFT index (%zu items)...   |   Esc closes", g_mftTotalCount);
+                swprintf_s(sb, L"Searching all-drives index (%zu items)...   |   Esc closes", g_mftTotalCount);
+            } else if (g_usTruncated || g_usTotal > g_usRows.size()) {
+                swprintf_s(sb, L"Showing %zu of %s%zu results in %lu ms  ·  index: %zu items   |   AND/OR/NOT, size:, dm:, ext:, drive:, attr:, dup: filters · Ctrl+Up history",
+                           g_usRows.size(), g_usTruncated ? L"at least " : L"", g_usTotal,
+                           (unsigned long)g_usLastMs, g_mftTotalCount);
             } else {
-                swprintf_s(sb, L"%zu results in %lu ms  ·  MFT index: %zu items   |   Double-click opens · Right-click actions · Esc closes",
+                swprintf_s(sb, L"%zu results in %lu ms  ·  index: %zu items   |   AND/OR/NOT, size:, dm:, ext:, drive:, attr:, dup: filters · Ctrl+Up history · Esc closes",
                            g_usRows.size(), (unsigned long)g_usLastMs, g_mftTotalCount);
             }
             DrawTextC(g, sb, C_MUTED, RectF(14.f, (REAL)(rc.bottom - 24), (REAL)rc.right - 28.f, 18.f), 8.f);
@@ -886,6 +1247,7 @@ static void OpenUltraSearch(const std::wstring& initName = L"", const std::wstri
         if (g_usNameEdit) SetFocus(g_usNameEdit);
         return;
     }
+    if (g_usHistory.empty()) g_usHistory = UltraHistoryLoad();
     WNDCLASSEXW wc = { sizeof(wc), CS_DBLCLKS, UltraSearchProc, 0, 0, g_inst, nullptr, LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr, CLS_ULTRASEARCH, nullptr };
     RegisterClassExW(&wc);
     int w = imin(980, g_scrW - 40), h = imin(580, g_scrH - 80);

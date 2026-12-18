@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0"><img src="https://img.shields.io/badge/release-v4.74.0-blue?style=flat-square" alt="Release v4.74.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.75.0"><img src="https://img.shields.io/badge/release-v4.75.0-blue?style=flat-square" alt="Release v4.75.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.74.0`)
+## Download (`v4.75.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.75.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.74.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `9debda6d75cf2dca2d28e480b705cd83b482562c12a01d45d2efe82d9dc994ac` |
-| [`StarDesktop-Portable-4.74.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.74.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `91300c484eb9e92871d580e67fc60236741c7a2b7aa619a08614856943942f4d` |
+| [`StarDesktop-Setup-4.75.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.75.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `cefd614984318fa3fbf18de173ca07324910b539d160523d1d5f418d5dab29ab` |
+| [`StarDesktop-Portable-4.75.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.75.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `ee156e6d81566a66e6b041a9524e111bf81adeb045a8866ebcfcd6a400035623` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -41,6 +41,10 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **macOS-Style Smooth Virtual Desktops / Spaces (`4.72`):**
   - **60 FPS Horizontal Slide Transition & Floating Glass Space HUD (`Win+Ctrl+Left/Right/1..9`, `Win+Ctrl+D`, `Win+Ctrl+F4`, `:space`):** Freezes the outgoing Space before swapping underneath for zero flicker, glides smoothly with a 24 px dark gutter and cubic ease-out deceleration, displays a translucent floating glass Space Indicator Pill HUD, and supports 260 ms debounced horizontal wheel/trackpad gestures.
   - **Full Per-Space Isolation:** Every Space keeps its own independent wallpaper (image + fit mode, solid colour, 2-colour gradient, or procedural Live Wallpaper), accent colour, floating glass widgets (`desk=<n|all>`), docked Widget Panel toggle, Sticky Notes, desktop icon visibility (clean minimalist Spaces), desktop page, owned popup/dialog tracking, and Space-Aware ExtraDock refresh.
+- **All-Drives Search, UltraSearch/UltraFind Parity & Dim Inactive Windows (`4.75`):**
+  - **Every file on every drive, no startup lag:** fixed + removable + mapped network (+ opt-in UNC via `:searchroots`) volumes are indexed automatically with hot-plug handling; NTFS via MFT, everything else via a whole-root parallel walk with no skip-list/caps (exclusions opt-in via `:searchexclude`). The `SDMFT3` cache publishes instantly and reconciles with present drives while per-volume workers rescan in the background; searches use a shared lock with unlocked stat/grep and honest result totals.
+  - **UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** boolean `AND`/`OR`/`NOT`, whole-word/case toggles, `size:`/`dm:`/`ext:`/`drive:`/`attr:`/`dup:` filters, drive multi-select, content search inside ZIP/Office/PDF (PDF partial), duplicate finder, highlighted snippets, CSV/TSV/HTML/JSON export, search history. Honest parity matrix: [`docs/search-parity.md`](docs/search-parity.md).
+  - **Dim inactive windows (`:dimwindows`):** non-active windows fade to 75% opacity immediately (configurable delay/opacity, `:dimwindows off` disables), restore instantly on activation and fully on exit.
 - **Zero-Freeze NTFS MFT Search, Persistent Disk Cache & UltraSearch / UltraFind (`4.61–4.71`):**
   - Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`), streams `mft.cache` to disk completely outside `g_mftCs` (~30 ms cold-boot restore + live `FSCTL_READ_USN_JOURNAL` catch-up + O(1) move volume publish), and uses a **64-bit char+bigram bloom pre-filter**, **bounded top-K zero-allocation scanning**, **cooperative keystroke cancellation**, **zero UI-thread disk/shell icon I/O** (`IconWorkerThread`), and **Prefix Frecency Memory**.
   - **Async UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** Non-blocking background multi-column NTFS MFT & full-file content grep window with clickable filter chips (`All`, `Docs`, `Images`, `Video`, `Audio`, `Code`, `Archives`, `Apps`, `Folders`, `>50MB`, `Today`), Regex (`std::wregex`), UTF-8/UTF-16LE line-number + match-snippet preview, sortable columns, right-click actions, and one-click CSV export.
@@ -75,7 +79,9 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 | `<name>` | Apps, files, and folders via native NTFS MFT (`ext:pdf;docx`, `folder:`, `file:`, `path:docs`, `!tmp`, `size:>100mb`, `dm:today`, `in:todo`, `report*2026*.pdf`) with fuzzy fallback |
 | `b <query>` / `:bookmarks` | Search local BrowserOS, Chrome, Edge, Brave & Vivaldi bookmarks |
 | `f <q>`, `d <q>`, `p <q>`, `s <q>` | Scoped search: folders only, user docs/downloads, running processes (EcoQoS), Windows/StarDesktop Settings |
-| `:ultrasearch` / `:us`, `:ultrafind` / `:uf` | Multi-column NTFS MFT visual search (filter chips, Regex, CSV export) & full-file content grep with line snippets |
+| `:ultrasearch` / `:us`, `:ultrafind` / `:uf` | All-drives visual search (boolean, chips, regex, content in ZIP/Office/PDF, duplicates, CSV/TSV/HTML/JSON export) & content grep with highlighted snippets |
+| `:dimwindows` | Dim inactive windows immediately to 75% opacity (`on`/`off`/`3s`/`60%`) |
+| `:searchroots`, `:searchexclude` | Extra UNC search roots; opt-in search exclusions (default: index everything) |
 | `:perf`, `:eco`, `:proclimit` | Live Performance Profiler HUD (search ms, paint µs, RAM, compact), Idle Power-Saver, Windows 11 EcoQoS throttler |
 | `> dir` / `>> Get-Process` | Run in Command Prompt or PowerShell, or preview hidden output |
 | `= 2+2*3`, `20% of 150`, `sqrt(2)` | Calculator with history (`=` lists history, `ans` is last result) |

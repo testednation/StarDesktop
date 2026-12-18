@@ -451,7 +451,14 @@ extern "C"
     int32_t __stdcall WINRT_GetActivationFactory(void* classId, void** factory) noexcept;
 }
 
-#ifdef _M_HYBRID
+#if defined(__GNUC__)
+// MinGW has no MSVC /alternatename; emit assembler aliases instead.
+#if defined(__i386__)
+#define WINRT_IMPL_LINK(function, count) asm(".globl _WINRT_IMPL_" #function "@" #count "\n.set _WINRT_IMPL_" #function "@" #count ", _" #function "@" #count);
+#else
+#define WINRT_IMPL_LINK(function, count) asm(".globl WINRT_IMPL_" #function "\n.set WINRT_IMPL_" #function ", " #function);
+#endif
+#elif defined(_M_HYBRID)
 #define WINRT_IMPL_LINK(function, count) __pragma(comment(linker, "/alternatename:#WINRT_IMPL_" #function "@" #count "=#" #function "@" #count))
 #elif _M_ARM64EC
 #define WINRT_IMPL_LINK(function, count) __pragma(comment(linker, "/alternatename:#WINRT_IMPL_" #function "=#" #function))
@@ -3158,11 +3165,23 @@ namespace winrt::impl
 
         T const& object;
 
+#if defined(__GNUC__)
+        // GCC/Clang cannot use a reference conversion to initialize a
+        // by-value ABI parameter (gcc.gnu.org/bugzilla/show_bug.cgi?id=61663),
+        // and offering both conversions is ambiguous, so MinGW gets the
+        // by-value form only (it also binds to const& parameters).
+        template <typename R>
+        operator R() const noexcept
+        {
+            return reinterpret_cast<R const&>(object);
+        }
+#else
         template <typename R>
         operator R const& () const noexcept
         {
             return reinterpret_cast<R const&>(object);
         }
+#endif
     };
 
     template <typename T>
@@ -3471,9 +3490,9 @@ WINRT_EXPORT namespace winrt
         return left < std::wstring_view(right);
     }
 
-    bool operator<(hstring const& left, nullptr_t) = delete;
+    bool operator<(hstring const& left, std::nullptr_t) = delete;
 
-    bool operator<(nullptr_t, hstring const& right) = delete;
+    bool operator<(std::nullptr_t, hstring const& right) = delete;
     inline bool operator!=(hstring const& left, hstring const& right) noexcept { return !(left == right); }
     inline bool operator>(hstring const& left, hstring const& right) noexcept { return right < left; }
     inline bool operator<=(hstring const& left, hstring const& right) noexcept { return !(right < left); }
@@ -8246,12 +8265,26 @@ WINRT_EXPORT namespace winrt
 
         static time_t to_time_t(time_point const& time) noexcept
         {
+#if defined(__GNUC__)
+            auto sys = to_sys(time);
+            return static_cast<time_t>(std::chrono::system_clock::to_time_t(
+                std::chrono::time_point<std::chrono::system_clock, std::chrono::system_clock::duration>{
+                    std::chrono::duration_cast<std::chrono::system_clock::duration>(sys.time_since_epoch()) }));
+#else
             return static_cast<time_t>(std::chrono::system_clock::to_time_t(to_sys(time)));
+#endif
         }
 
         static time_point from_time_t(time_t time) noexcept
         {
+#if defined(__GNUC__)
+            // libstdc++ system_clock ticks are nanoseconds; convert explicitly
+            // to this clock's 100ns duration instead of relying on an implicit
+            // narrowing time_point conversion.
+            return time_point{ std::chrono::duration_cast<duration>(from_sys(std::chrono::system_clock::from_time_t(time)).time_since_epoch()) };
+#else
             return from_sys(std::chrono::system_clock::from_time_t(time));
+#endif
         }
 
         static file_time to_file_time(time_point const& time) noexcept
