@@ -298,6 +298,7 @@ static std::string JsonEsc(const std::string& s) {
 
 // Forward decl for peer send used by relay
 static void DropRelayOnReceive(const std::wstring& sender, const std::wstring& savedFile);
+static void AirBridgeFlyoutShow();
 
 static DWORD WINAPI ShareServerThread(LPVOID) {
     WSADATA wd = {};
@@ -425,7 +426,10 @@ static DWORD WINAPI ShareServerThread(LPVOID) {
     return 0;
 }
 
+static bool AirBridgeRunning();
+static std::wstring AirBridgeShareFile(const std::wstring& filePath);
 static std::wstring ShareStartFile(const std::wstring& filePath) {
+    if (AirBridgeRunning()) return AirBridgeShareFile(filePath);   // 4.76.0: room vault takes over :8974
     if (!g_shareCsInit) { InitializeCriticalSection(&g_shareCs); g_shareCsInit = true; }
     std::wstring ip = DropGetLanIp();
     std::wstring tok = DropGenToken();
@@ -937,11 +941,12 @@ static LRESULT CALLBACK DropRadarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (my >= rc.bottom - 42) {
-            int bw = (rc.right - 36) / 3;
+            int bw = (rc.right - 42) / 4;
             int idx = (mx - 12) / imax(1, bw + 6);
             if (idx == 0) { ShareStartFile(g_radarQueue.empty() ? L"" : g_radarQueue[0]); }
             else if (idx == 1) { LocalSendBroadcastAnnounce(); TipShow(L"StarDrop Radar", L"Rescanning LAN peers (LocalSend v2 multicast)...", 0, false, nullptr, 0, nullptr); }
-            else if (idx == 2) { g_radarQueue.clear(); InvalidateRect(h, nullptr, FALSE); }
+            else if (idx == 2) { AirBridgeFlyoutShow(); }
+            else if (idx == 3) { g_radarQueue.clear(); InvalidateRect(h, nullptr, FALSE); }
             return 0;
         }
         auto peers = DropPeersSnapshot();
@@ -1034,9 +1039,9 @@ static LRESULT CALLBACK DropRadarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 : (L"Ready to send (" + std::to_wstring(g_radarQueue.size()) + L"): " + FileNameOf(g_radarQueue[0]) + (g_radarQueue.size() > 1 ? L" +" + std::to_wstring(g_radarQueue.size() - 1) : L""));
             FillRectC(g, RGB(24, 30, 42), 12, 362, rc.right - 24, 28);
             DrawTextC(g, qtxt, RGB(220, 232, 248), RectF(20.f, 366.f, (REAL)rc.right - 40.f, 20.f), 8.5f);
-            int by = rc.bottom - 36, bw = (rc.right - 36) / 3;
-            const wchar_t* bl[3] = { L"QR Web Drop", L"Rescan LAN", L"Clear Queue" };
-            for (int i = 0; i < 3; ++i) {
+            int by = rc.bottom - 36, bw = (rc.right - 42) / 4;
+            const wchar_t* bl[4] = { L"QR Web Drop", L"Rescan LAN", L"AirBridge", L"Clear Queue" };
+            for (int i = 0; i < 4; ++i) {
                 int bx = 12 + i * (bw + 6);
                 FillRectC(g, i == 0 ? C_ACCENT : RGB(34, 42, 58), bx, by, bw, 26);
                 DrawTextC(g, bl[i], i == 0 ? RGB(14, 18, 24) : RGB(235, 240, 248), RectF((REAL)bx, (REAL)by, (REAL)bw, 26.f), 8.5f, true, StringAlignmentCenter);
