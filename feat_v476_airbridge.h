@@ -29,6 +29,38 @@ static int Ab477FindPhone(const std::string& toDev);
 static bool Ab477TlsSend(void* ctx, const char* p, size_t n);
 static int Ab477TlsRecv(void* ctx, char* p, int n);   // >0 bytes, 0 close, -2 timeout, -1 error
 static void Ab477TlsClose(void* ctx);
+// ---- 4.78.0 hooks (implemented in feat_v478_airbridge.h, included at the
+// end of feat_v477_airbridge.h) ---------------------------------------------
+static volatile LONG g_ab478ServiceMode = 0;   // 1 in --airbridge-service process
+static bool Ab478ServiceMode() { return InterlockedCompareExchange(&g_ab478ServiceMode, 0, 0) != 0; }
+// Toasts are UI: never shown from the headless service (session 0).
+static void AbTip(const std::wstring& title, const std::wstring& text, int anchorX,
+                  bool balloon, HICON icon, DWORD kind, const struct TrayIcon* owner) {
+    if (Ab478ServiceMode()) { if (icon) DestroyIcon(icon); return; }
+    TipShow(title, text, anchorX, balloon, icon, kind, owner);
+}
+static std::wstring g_ab478VaultOverride;      // service snapshot vault path
+static thread_local std::string g_ab478CorsOrigin;  // chrome-extension:// origin, if any
+static bool Ab478HandleRoute(SOCKET s, const std::string& method, const std::string& path,
+                             const std::string& target, const std::string& head,
+                             const std::string& ip, bool isHost, bool authed,
+                             const std::string& devId,
+                             const std::function<std::string(long long)>& readBody);
+static bool Ab478ExtAuth(const std::string& head, const std::string& ip, std::string& devIdOut);
+static bool Ab478Command(const std::wstring& low, const std::wstring& arg);
+static void Ab478OnServerStart();
+static void Ab478OnServerStop();
+static std::wstring Ab478StatusExtra();
+static std::string Ab478StateJsonExtra();
+static int Ab478PushToDevice(const std::string& devId, const std::string& title,
+                             const std::string& body, bool find);
+static std::string Ab478BuildSanExtension();
+static bool Ab478CertHasSans(const void* certCtx);
+static std::wstring Ab478CertSansText();
+static bool Ab478DeletePath(const std::wstring& path);
+static void Ab477DragGather(struct Ab477DragInputs& in, POINT down, POINT cur, HCURSOR& firstCursor);
+static void Ab478PureSelfTest(int& checks, int& fails);   // pure section of feat_v478
+static std::string Ab478TokenMake(const std::string& secret, const std::string& devId, long long expiry);
 // Per-connection TLS context (HTTPS listener); null on plain HTTP threads.
 // AbSendAll/AbRecv route through it so every handler works over both.
 static thread_local void* g_abTlsCtx = nullptr;
@@ -201,6 +233,10 @@ static std::vector<AbShareRec> g_abShares;
 static std::string g_abClipText, g_abClipFrom; static long long g_abClipSeq = 0;
 static AbClipState g_abClipState;
 static std::wstring AbVaultDir() {
+    if (!g_ab478VaultOverride.empty()) {   // service snapshot path
+        CreateDirectoryW(g_ab478VaultOverride.c_str(), nullptr);
+        return g_ab478VaultOverride;
+    }
     std::wstring d = DropDownloadsDir() + L"\\Vault";
     CreateDirectoryW(d.c_str(), nullptr);
     return d;
@@ -310,7 +346,10 @@ static void AbRespond(SOCKET s, int code, const std::string& ctype, const std::s
         code == 409 ? "Conflict" : code == 429 ? "Too Many Requests" : "Error";
     std::string h = "HTTP/1.1 " + std::to_string(code) + " " + reason + "\r\nContent-Type: " + ctype +
         "\r\nContent-Length: " + std::to_string(body.size()) + "\r\nConnection: close\r\n"
-        "X-Content-Type-Options: nosniff\r\n" + extra + "\r\n";
+        "X-Content-Type-Options: nosniff\r\n" +
+        (g_ab478CorsOrigin.empty() ? std::string()
+            : "Access-Control-Allow-Origin: " + g_ab478CorsOrigin + "\r\n") +
+        extra + "\r\n";
     AbSendAll(s, h.data(), h.size()); AbSendAll(s, body.data(), body.size());
 }
 static void AbJson(SOCKET s, int code, const std::string& body, const std::string& extra = "") {
@@ -478,6 +517,13 @@ static std::string AbBatteryJson() {
 static std::string AbWebUiHtml() {
     return std::string(R"ABHTML(<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="theme-color" content="#0d1117">
+<link rel="manifest" href="/manifest.webmanifest">
+<link rel="icon" href="/icon-192.png">
+<link rel="apple-touch-icon" href="/icon-192.png">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <title>StarDesktop AirBridge</title><style>
 :root{--bg:#0d1117;--card:#161b22;--input:#0d1117;--text:#f0f6fc;--muted:#8b949e;--border:#30363d;--accent:#58a6ff;--ghost:#21262d}
 html[data-theme=light]{--bg:#f6f8fa;--card:#ffffff;--input:#ffffff;--text:#1f2328;--muted:#59636e;--border:#d1d9e0;--ghost:#eaeef2}
@@ -554,6 +600,12 @@ kbd{background:var(--ghost);border:1px solid var(--border);border-radius:5px;pad
 <div class="row" style="margin-top:10px" id="renameRow"><span>Room name</span>
 <input id="roomName" style="flex:1" maxlength="48"><button class="alt" onclick="renameRoom()">Rename room</button></div>
 <p class="muted" id="hubmsg"></p></div>
+<div class="card" id="pwacard"><b>App &amp; notifications</b>
+<div class="row" style="margin-top:10px"><button class="alt" id="installBtn" style="display:none" onclick="installApp()">Install app</button>
+<button class="ghost" onclick="installApp()">Add to Home Screen…</button>
+<button id="pushBtn" onclick="togglePush()">Enable notifications</button>
+<a href="/cert"><button class="ghost" type="button">HTTPS certificate</button></a></div>
+<p class="muted" id="pwaMsg">Join the room first, then enable notifications. Install + push need HTTPS (host: :airbridge https on, cert at /cert) or localhost — plain HTTP on Wi-Fi cannot register the service worker. iPhone/iPad: Share → Add to Home Screen first (iOS 16.4+ for push; iOS cannot vibrate).</p></div>
 </div></main>
 <div id="preview"><div class="box"><div class="row"><b id="pvname"></b><span style="flex:1"></span>
 <button class="ghost" onclick="closePv()">Close</button></div><div id="pvbody" style="margin-top:12px"></div></div></div>
@@ -675,7 +727,7 @@ function connectWs(){
   else if(m.type==='findphone'){
    if(navigator.vibrate)navigator.vibrate([400,150,400,150,900]);
    beep();setTimeout(beep,350);setTimeout(beep,700);
-   banner('📍 Find-my-phone: the host is ringing this device');
+   banner('📍 Find-my-phone: the host is ringing this device');notifyFind();
    const orig=document.title;let flip=false;
    const iv=setInterval(()=>{document.title=(flip=!flip)?'📍 FIND MY PHONE':orig},600);
    setTimeout(()=>{clearInterval(iv);document.title=orig},6000)}
@@ -770,7 +822,7 @@ async function pingHost(){if(wsSend({type:'ping',to:'host'}))return;
  await api('/api/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:'host'})})}
 async function findDev(id){const r=await api('/api/findphone',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:id})});
  const j=await r.json().catch(()=>({}));
- banner(j.ws>0?'Ringing that device now':'No live connection — ping queued for its next poll')}
+ banner(j.ws>0?'Ringing that device now':'No live connection — Web Push sent if subscribed, ping queued for its next poll')}
 async function deviceAction(id,action){
  if(action==='kick'&&!confirm('Kick this device from the room?'))return;
  await api('/api/device',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,action:action})});
@@ -789,6 +841,9 @@ function buildPalette(){
   {label:'Refresh vault',fn:()=>loadFiles()},
   {label:'Ping host (chime)',fn:()=>pingHost()},
   {label:'Toggle light/dark theme',fn:()=>saveHub({theme:document.documentElement.getAttribute('data-theme')==='light'?'dark':'light'})},
+  {label:'Install app / Add to Home Screen',fn:()=>installApp()},
+  {label:'Enable push notifications',fn:()=>togglePush()},
+  {label:'HTTPS certificate download',fn:()=>{location.href='/cert'}},
  ];
  if(state&&state.host)for(const d of state.devices){if(d.me)continue;
   if(d.approved===false)palActions.push({label:'Approve '+d.name,fn:()=>deviceAction(d.id,'approve')});
@@ -827,6 +882,50 @@ $('confettiChk').addEventListener('change',e=>saveHub({confetti:e.target.checked
 $('swatches').innerHTML=['#58a6ff','#ff8c00','#238636','#db61a2','#a371f7','#f85149']
  .map(c=>'<button class="swatch" style="background:'+c+'" title="'+c+'" onclick="saveHub({accent:\''+c+'\'})"></button>').join(' ');
 $('chatin').addEventListener('keydown',e=>{if(e.key==='Enter')sendChat()});
+let deferredInstall=null,swReg=null;
+window.addEventListener('beforeinstallprompt',e=>{e.preventDefault();deferredInstall=e;
+ $('installBtn').style.display='inline-block';$('pwaMsg').textContent='This room can be installed as an app.'});
+async function installApp(){
+ if(deferredInstall){deferredInstall.prompt();const c=await deferredInstall.userChoice;
+  deferredInstall=null;$('installBtn').style.display='none';
+  $('pwaMsg').textContent=c.outcome==='accepted'?'Installing…':'Install dismissed — browser menu → Install app / Add to Home Screen also works.'}
+ else $('pwaMsg').textContent='Use the browser menu: Install app (Android/Chrome) or Share → Add to Home Screen (iPhone/iPad). Install + push need HTTPS (or localhost); plain HTTP on Wi-Fi cannot register the service worker.'}
+function urlB64ToBytes(s){const pad='='.repeat((4-s.length%4)%4);
+ const b=(s+pad).replace(/-/g,'+').replace(/_/g,'/');const raw=atob(b);
+ const out=new Uint8Array(raw.length);for(let i=0;i<raw.length;i++)out[i]=raw.charCodeAt(i);return out}
+async function registerPwa(){
+ if(!('serviceWorker' in navigator)){$('pwaMsg').textContent='Service workers unsupported in this browser — install/push unavailable.';return}
+ if(!window.isSecureContext){$('pwaMsg').textContent='Plain HTTP: install + push need HTTPS. On the host run :airbridge https on, install the cert from /cert, then open the https:// address.';return}
+ try{swReg=await navigator.serviceWorker.register('/sw.js');
+  const sub=await swReg.pushManager.getSubscription();
+  $('pushBtn').textContent=sub?'Notifications on (tap to turn off)':'Enable notifications';
+ }catch(e){$('pwaMsg').textContent='Service worker failed: '+e.message}}
+async function togglePush(){
+ try{
+  if(!swReg)await registerPwa();
+  if(!swReg)return;
+  const existing=await swReg.pushManager.getSubscription();
+  if(existing){
+   await api('/api/push-unsubscribe',{method:'POST',headers:{'Content-Type':'application/json'},
+    body:JSON.stringify({endpoint:existing.endpoint})});
+   await existing.unsubscribe();
+   $('pushBtn').textContent='Enable notifications';
+   $('pwaMsg').textContent='Notifications off for this device.';return}
+  const perm=await Notification.requestPermission();
+  if(perm!=='granted'){$('pwaMsg').textContent='Notification permission not granted.';return}
+  const kr=await api('/api/push-key');const kj=await kr.json();
+  const sub=await swReg.pushManager.subscribe({userVisibleOnly:true,applicationServerKey:urlB64ToBytes(kj.key)});
+  const r=await api('/api/push-subscribe',{method:'POST',headers:{'Content-Type':'application/json'},
+   body:JSON.stringify(sub.toJSON())});
+  $('pwaMsg').textContent=r.ok?'Notifications on — find-my-phone and pings will ring this device even with the tab closed.':'Subscribe failed ('+r.status+').';
+  if(r.ok)$('pushBtn').textContent='Notifications on (tap to turn off)';
+ }catch(e){$('pwaMsg').textContent='Push failed: '+e.message+' (join the room first; iOS: add to Home Screen first, 16.4+)'}}
+async function notifyFind(){try{
+ if(swReg&&Notification.permission==='granted')
+  await swReg.showNotification('Find my phone',{body:'The host is ringing this device',
+   tag:'findphone',icon:'/icon-192.png',vibrate:[400,150,400,150,900],renotify:true});
+ }catch(e){}}
+registerPwa();
 (async()=>{const r=await fetch('/api/state');
  if(r.ok){$('app').style.display='block';refresh();loadFiles();connectWs()}
  else showPin();
@@ -836,6 +935,7 @@ $('chatin').addEventListener('keydown',e=>{if(e.key==='Enter')sendChat()});
 
 // ---- server ----------------------------------------------------------------
 static void AbSetHostClipboard(const std::wstring& text) {
+    if (Ab478ServiceMode()) return;   // session-0 clipboard is not the user's
     if (!OpenClipboard(nullptr)) return;
     EmptyClipboard();
     size_t bytes = (text.size() + 1) * sizeof(wchar_t);
@@ -971,6 +1071,11 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
         return body;
     };
     bool isHost = (ip == "127.0.0.1");
+    {   // Chrome extension fetch: echo its origin for CORS (preflight in 4.78 routes)
+        std::string origin = AbHeaderVal(head, "origin");
+        g_ab478CorsOrigin = (origin.compare(0, 19, "chrome-extension://") == 0 ||
+                             origin.compare(0, 16, "moz-extension://") == 0) ? origin : "";
+    }
     // auth from session cookie
     std::string cookieHdr = AbHeaderVal(head, "cookie");
     std::string devId; bool authed = isHost;
@@ -990,11 +1095,21 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
             }
         }
     }
+    if (!authed) {   // 4.78: extension bearer token (paired via /api/ext-pair)
+        std::string extDev;
+        if (Ab478ExtAuth(head, ip, extDev)) { authed = true; devId = extDev; }
+    }
     auto needAuth = [&]() -> bool {
         if (authed) return true;
         AbJson(s, 401, "{\"error\":\"join required\"}"); return false;
     };
     AbEnsureInit();
+    if (Ab478HandleRoute(s, method, path, target, head, ip, isHost, authed, devId, readBody)) {
+        if (tls) Ab477TlsClose(tls);
+        closesocket(s);
+        CoUninitialize();
+        return 0;
+    }
     if (method == "GET" && path == "/ws") {
         // WebSocket push channel: same session-cookie auth as the API.
         // On success the upgrade owns (and closes) socket + TLS context.
@@ -1146,7 +1261,7 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                             if (done) {
                                 std::wstring dst = AbUniquePath(fileAbs);
                                 if (!MoveFileW(part.c_str(), dst.c_str())) { DeleteFileW(dst.c_str()); MoveFileW(part.c_str(), dst.c_str()); }
-                                DropRelayOnReceive(L"AirBridge", dst);
+                                if (!Ab478ServiceMode()) DropRelayOnReceive(L"AirBridge", dst);
                                 Ab477OnTransferComplete(FileNameOf(dst), devId, true);
                             }
                             AbJson(s, 200, "{\"ok\":true,\"size\":" + std::to_string(newSize) + ",\"done\":" + (done ? "true" : "false") + "}");
@@ -1164,10 +1279,15 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 std::wstring abs;
                 if (p.empty() || !AbVaultResolve(AbVaultDir(), StFromUtf8(p), abs)) continue;
                 if (abs == AbVaultDir()) continue;
-                std::wstring dbl = abs; dbl.push_back(L'\0');
-                SHFILEOPSTRUCTW op = {}; op.wFunc = FO_DELETE; op.pFrom = dbl.c_str();
-                op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
-                if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) deleted++;
+                if (Ab478ServiceMode()) {
+                    // No shell recycle bin in session 0: direct delete.
+                    if (Ab478DeletePath(abs)) deleted++;
+                } else {
+                    std::wstring dbl = abs; dbl.push_back(L'\0');
+                    SHFILEOPSTRUCTW op = {}; op.wFunc = FO_DELETE; op.pFrom = dbl.c_str();
+                    op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
+                    if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) deleted++;
+                }
             }
             if (deleted) Ab477Broadcast("{\"type\":\"vault\"}");
             AbJson(s, 200, "{\"ok\":true,\"deleted\":" + std::to_string(deleted) + "}");
@@ -1185,7 +1305,7 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
             AbStreamZip(s, files);
         }
     } else if (method == "POST" && path == "/api/reveal") {
-        if (!isHost) AbJson(s, 403, "{\"error\":\"host only\"}");
+        if (!isHost || Ab478ServiceMode()) AbJson(s, 403, "{\"error\":\"host only\"}");
         else {
             std::string body = readBody(65536);
             std::wstring abs;
@@ -1268,8 +1388,8 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 long long seq = m.seq;
                 LeaveCriticalSection(&g_abCs);
                 if (ping && to == "host") {
-                    Beep(880, 220); Beep(1174, 260);
-                    TipShow(L"AirBridge ping", StFromUtf8(fromName) + L" pinged this PC.", 0, false, nullptr, 0, nullptr);
+                    if (!Ab478ServiceMode()) { Beep(880, 220); Beep(1174, 260); }
+                    AbTip(L"AirBridge ping", StFromUtf8(fromName) + L" pinged this PC.", 0, false, nullptr, 0, nullptr);
                 }
                 {
                     std::string ev = std::string("{\"type\":\"") + (ping ? "ping" : "chat") +
@@ -1280,6 +1400,8 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                     if (!to.empty() && to != devId)
                         Ab477Broadcast(ev, devId.empty() ? "host" : devId);
                 }
+                if (ping && !to.empty() && to != "host")
+                    Ab478PushToDevice(to, "AirBridge ping", fromName + " pinged you", false);
                 AbJson(s, 200, "{\"ok\":true}");
             }
         }
@@ -1386,7 +1508,7 @@ static DWORD WINAPI AbServerThread(LPVOID) {
     sockaddr_in addr = {}; addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons(8974);
     if (bind(ls, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR || listen(ls, 16) == SOCKET_ERROR) {
         closesocket(ls); WSACleanup(); InterlockedExchange(&g_abRunning, 0);
-        TipShow(L"AirBridge", L"Could not bind port 8974 (web drop may be running). Try :airbridge on again.", 0, false, nullptr, 0, nullptr);
+        AbTip(L"AirBridge", L"Could not bind port 8974 (web drop may be running). Try :airbridge on again.", 0, false, nullptr, 0, nullptr);
         return 0;
     }
     while (AirBridgeRunning()) {
@@ -1414,13 +1536,15 @@ static void AirBridgeStart() {
     InterlockedExchange(&g_shareRunning, 0);
     if (InterlockedCompareExchange(&g_abRunning, 1, 0) == 0) {
         HANDLE t1 = CreateThread(nullptr, 0, AbServerThread, nullptr, 0, nullptr); if (t1) CloseHandle(t1);
-        HANDLE t2 = CreateThread(nullptr, 0, AbClipPollThread, nullptr, 0, nullptr); if (t2) CloseHandle(t2);
+        if (!Ab478ServiceMode()) {   // host clipboard sync needs the interactive session
+            HANDLE t2 = CreateThread(nullptr, 0, AbClipPollThread, nullptr, 0, nullptr); if (t2) CloseHandle(t2);
+        }
     }
-    if (InterlockedCompareExchange(&g_abHotEdgeRunning, 1, 0) == 0) {
+    if (!Ab478ServiceMode() && InterlockedCompareExchange(&g_abHotEdgeRunning, 1, 0) == 0) {
         HANDLE t3 = CreateThread(nullptr, 0, AbHotEdgeThread, nullptr, 0, nullptr);
         if (t3) CloseHandle(t3); else InterlockedExchange(&g_abHotEdgeRunning, 0);
     }
-    LocalSendStart();
+    if (!Ab478ServiceMode()) LocalSendStart();   // discovery/flyout peers are UI-session features
     Ab477OnServerStart();
 }
 static void AirBridgeStop() {
@@ -1469,7 +1593,7 @@ static DWORD WINAPI AbVaultCopyThread(LPVOID lp) {
     for (auto& f : job->files) AbCopyRecursive(f, AbVaultDir(), copied);
     delete job;
     if (copied) Ab477OnTransferComplete(L"Vault drop", "host", false);
-    TipShow(L"AirBridge vault", std::to_wstring(copied) + L" file(s) shared with the room" +
+    AbTip(L"AirBridge vault", std::to_wstring(copied) + L" file(s) shared with the room" +
             (AirBridgeRunning() ? L"." : L". Server is off — :airbridge on to let devices in."),
             0, false, nullptr, 0, nullptr);
     return 0;
@@ -1604,6 +1728,7 @@ static LRESULT CALLBACK AbFlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     return DefWindowProcW(h, m, w, l);
 }
 static void AirBridgeFlyoutShow() {
+    if (Ab478ServiceMode()) return;   // no interactive desktop in session 0
     AbEnsureInit();
     LocalSendStart();
     g_abFlyPeers = DropPeersSnapshot();
@@ -1664,7 +1789,7 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
     AbEnsureInit();
     std::wstring arg = Trim(argRaw);
     std::wstring low = Lower(arg);
-    auto tip = [](const std::wstring& t) { TipShow(L"AirBridge", t, 0, false, nullptr, 0, nullptr); };
+    auto tip = [](const std::wstring& t) { AbTip(L"AirBridge", t, 0, false, nullptr, 0, nullptr); };
     auto status = [&]() {
         EnterCriticalSection(&g_abCs);
         std::wstring devs;
@@ -1684,6 +1809,7 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
             L" · whitelist " + (g_abSet.whitelist ? L"on" : L"off") + devs;
         LeaveCriticalSection(&g_abCs);
         s += Ab477StatusExtra();
+        s += Ab478StatusExtra();
         tip(s);
     };
     if (low.empty() || low == L"status") { status(); return; }
@@ -1758,5 +1884,7 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
     tip(L"Usage: :airbridge on|off|status|qr|flyout|vault|hub · pin 1234|pin off · room <name> · "
         L"capacity <n> · uploads|clip|chat|whitelist on/off · approve <name> · kick <name> · "
         L"find <name> · accent #rrggbb · theme dark|light · confetti on/off · "
-        L"dragflyout on/off · autostart on/off/windows · https on/off/qr");
+        L"dragflyout on/off · autostart on/off/windows · https on/off/qr · "
+        L"mdns on/off · dragapps allow|deny|list · push status|test <name> · cert · pwa · "
+        L"service install [auto]|uninstall|start|stop|status");
 }
