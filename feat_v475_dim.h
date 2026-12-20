@@ -193,9 +193,65 @@ static void DimWinRestoreOne(DimWinState& s) {
     s.targetAlpha = 255;
 }
 
+// 4.76.0: persist the dimmed-window list so a force-kill (e.g. installer
+// upgrade) never strands dimmed windows: the next launch restores them first.
+static std::wstring DimWinSerialize(const std::vector<DimWinState>& wins) {
+    std::wstring out;
+    wchar_t buf[96];
+    for (const auto& s : wins) {
+        if (!s.dimmed && !s.addedLayer) continue;
+        swprintf_s(buf, L"%llx:%lx:%d:%d:%lu:%lx;",
+                   (unsigned long long)(uintptr_t)s.w, (unsigned long)s.pid,
+                   s.addedLayer ? 1 : 0, (int)s.origAlpha,
+                   (unsigned long)s.origFlags, (unsigned long)s.origKey);
+        out += buf;
+    }
+    return out;
+}
+static std::vector<DimWinState> DimWinParse(const std::wstring& text) {
+    std::vector<DimWinState> out;
+    size_t pos = 0;
+    while (pos < text.size()) {
+        size_t semi = text.find(L';', pos);
+        std::wstring rec = text.substr(pos, semi == std::wstring::npos ? std::wstring::npos : semi - pos);
+        unsigned long long hwnd = 0; unsigned long pid = 0, flags = 0, key = 0;
+        int added = 0, alpha = 255;
+        if (swscanf_s(rec.c_str(), L"%llx:%lx:%d:%d:%lu:%lx", &hwnd, &pid, &added, &alpha, &flags, &key) == 6 && hwnd) {
+            DimWinState s;
+            s.w = (HWND)(uintptr_t)hwnd; s.pid = (DWORD)pid;
+            s.addedLayer = added != 0; s.origAlpha = (BYTE)alpha;
+            s.origFlags = (DWORD)flags; s.origKey = (COLORREF)key;
+            s.dimmed = true;
+            out.push_back(s);
+        }
+        if (semi == std::wstring::npos) break;
+        pos = semi + 1;
+    }
+    return out;
+}
+static std::wstring g_dimWinPersistedSig;
+static void DimWinPersist() {
+    std::wstring sig = DimWinSerialize(g_dimWins);
+    if (sig == g_dimWinPersistedSig) return;
+    g_dimWinPersistedSig = sig;
+    RegSetStr(L"DimmedWindows", sig);
+}
+static void DimWinRestorePersisted() {
+    std::wstring text = RegGetStr(L"DimmedWindows");
+    if (text.empty()) return;
+    RegSetStr(L"DimmedWindows", L"");
+    g_dimWinPersistedSig.clear();
+    for (auto& s : DimWinParse(text)) {
+        if (!IsWindow(s.w)) continue;
+        DWORD pid = 0; GetWindowThreadProcessId(s.w, &pid);
+        if (pid != s.pid) continue;              // HWND reused by another process
+        DimWinRestoreOne(s);
+    }
+}
 static void DimWinRestoreAll() {
     for (auto& s : g_dimWins) if (s.dimmed || s.addedLayer) DimWinRestoreOne(s);
     g_dimWins.clear();
+    DimWinPersist();
 }
 
 static BOOL CALLBACK DimWinEnumProc(HWND w, LPARAM lp) {
@@ -268,6 +324,7 @@ static void DimWinSweep() {
     }
     if (needFadeTimer && g_dimWinMsgWnd) SetTimer(g_dimWinMsgWnd, 2, 16, nullptr);
     if (g_dimWinMsgWnd) SetTimer(g_dimWinMsgWnd, 1, 1000, nullptr);  // keep sweep alive
+    DimWinPersist();
 }
 
 // Fade animation step (16 ms timer): move every dimmed window toward its target.
@@ -306,6 +363,7 @@ static LRESULT CALLBACK DimWinMsgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 
 static void DimWinStart() {
     DimWinLoadSettings();
+    DimWinRestorePersisted();   // undo a previous force-killed instance's dimming
     if (!g_dimWinOn) return;
     if (!g_dimWinMsgWnd) {
         WNDCLASSEXW wc = { sizeof(wc), 0, DimWinMsgProc, 0, 0, g_inst, nullptr, nullptr, nullptr, nullptr, CLS_DIMWIN, nullptr };
