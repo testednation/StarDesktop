@@ -8,6 +8,7 @@
   <strong>A fast, zero-dependency replacement Windows shell written in pure C++ (Win32 + GDI+).</strong><br>
   Real shell desktop icons, customizable taskbars, 7 Start menu styles, native NTFS MFT instant search, Launchpad, Mission Control, Dynamic Island, floating glass widgets, and built-in system utilities — all in a single executable.
 </p>
+
 ![StarDesktop UltraSearch & UltraFind](screenshots/stardesktop-4.77.0.png)
 
 <p align="center">
