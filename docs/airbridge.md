@@ -13,6 +13,7 @@ it is built on StarDrop's existing LocalSend v2 discovery/transfer, the
   the StarDrop radar and still does.)
 - `:airbridge off|status|qr|flyout|vault`
 - 4.77.0: `:airbridge dragflyout|autostart|https|accent|theme|confetti|find|hub` — WebSocket realtime (polling fallback), drag-start flyout heuristic, hub customization + Ctrl+K palette, opt-in autostart, opt-in HTTPS :8976 (self-signed).
+- 4.78.0: `:airbridge pwa|push status/test|mdns on|off|cert|dragapps allow|deny|list|service install|uninstall|start|stop|status` — installable PWA + Web Push, mDNS `airbridge.local`, SAN cert download/instructions, drag source allow/deny lists, optional Windows service host (explicit opt-in, never auto-installed). Chrome MV3 extension in `extension/` (load-unpacked; not on the Web Store).
 - `:airbridge pin 1234` / `pin off` — optional 4-digit room PIN
 - `:airbridge room <name>`, `capacity <n>` (0 = unlimited, max 100)
 - `:airbridge uploads|clip|chat|whitelist|pinqr on|off`
@@ -71,12 +72,13 @@ it is built on StarDrop's existing LocalSend v2 discovery/transfer, the
 | Peer chat + presence + ping/ring | Done | 4.77.0: WebSocket push with polling fallback; ping beeps + vibrates the target browser |
 | Host battery telemetry | Done | Shown in web UI header |
 | Host ping chime | Done | Beep + toast on the host |
-| Find-my-phone vibration | Partial | 4.77.0: instant WebSocket push (`:airbridge find <name>`), but only while that phone's browser tab is open (`navigator.vibrate`); iOS Safari does not support it |
+| Find-my-phone vibration | Partial | 4.78.0: WebSocket push + service-worker notification/vibrate, else Web Push; still needs the PWA/tab alive or a push subscription, and iOS has no vibrate (push only as installed Home-Screen app, iOS 16.4+) |
+| Web Push | Partial | 4.78.0: VAPID (ES256) + RFC 8291/8188 aes128gcm payload encryption, subscription endpoints, 404/410 pruning; needs secure context + browser push service (FCM/Mozilla/Apple); live delivery unverified |
 | Dynamic Island hub | Done | 4.77.0: accent picker/swatches, light/dark theme, confetti toggle, Ctrl+K command palette in web UI, room rename wired in, flyout uses hub theme/accent. Host changes persist room-wide; guests apply locally |
-| Drag-start flyout | Partial | 4.77.0: WH_MOUSE_LL heuristic (held ≥200 ms, moved ≥24 px, shell drag-image window or allowlisted file surface + no-drop cursor, etc.) shows flyout on drag start; hot-edge hold remains fallback; `:airbridge dragflyout off` disables. Non-allowlisted apps without drag image won't trigger; long Explorer drags can false-positive |
+| Drag-start flyout | Partial | 4.78.0 drag-v2: WH_MOUSE_LL + registered drag-image classes, layered drag-image-like window at cursor, OLE cursor-shape transition, file-surface vs generic-container thresholds, per-app allow/deny lists (`:airbridge dragapps`); hot-edge hold fallback; toggleable. Still heuristic — no UIA drag events (Explorer file surfaces do not raise them); non-allowlisted apps without drag evidence will not trigger |
 | WebSocket realtime | Done | 4.77.0: RFC 6455 server (own SHA-1/base64, fragmentation, ping/pong), push chat/clip/presence/progress/transfer/findphone, polling fallback with reconnect backoff |
-| Native mobile/desktop apps | Not done | Browser clients only; host is Windows-only (StarDesktop itself) |
-| Always-on background service | Partial | 4.77.0 opt-in only: `:airbridge autostart on` starts server with StarDesktop; `:airbridge autostart windows` adds HKCU Run entry. Default remains OFF every start by design; no Windows service/daemon |
-| Chrome extension | Not done | — |
-| HTTPS | Partial | 4.77.0 opt-in (`:airbridge https on`, default off): Schannel TLS 1.2/1.3 on :8976 with self-signed cert (no SAN — browsers warn; verify SHA-1 fingerprint from `:airbridge status`/`https qr`). HTTP mode unchanged. Runtime-unverified on real Windows |
+| Native mobile/desktop apps | Partial | 4.78.0: installable PWA (manifest + service worker + offline shell + install prompt) and MV3 Chrome extension; no native iOS/Android/desktop apps; host is Windows-only. PWA install/push need a secure context (HTTPS :8976 with cert accepted, or localhost) — plain-HTTP LAN cannot register a service worker |
+| Always-on background service | Partial | 4.78.0 opt-in only: `:airbridge autostart on` (with StarDesktop), HKCU Run entry, or real Windows service `StarDesktopAirBridge` via `:airbridge service install [auto|manual]` (admin, explicit, never auto-installed; settings snapshot to HKLM at install — re-run install to refresh). Default remains OFF every start by design |
+| Chrome extension | Partial | 4.78.0: MV3 extension in `extension/` (context menus page/link/selection/image, popup send-tab/clipboard/file, pairing via room URL+PIN to bearer token); load-unpacked only, not published on the Web Store; tokens die on room restart |
+| HTTPS | Partial | 4.78.0 opt-in (`:airbridge https on`, default off): Schannel TLS on :8976 with self-signed cert **with SANs** (LAN IP, hostname, `airbridge.local`, localhost), `/cert.cer` download + `/cert` install instructions, fingerprint QR/status. Browsers still warn until the cert is trusted on the device. Optional mDNS responder (`:airbridge mdns on`, default off) advertises `airbridge.local`; may contend with Windows DNS Client on UDP 5353. Runtime-unverified on real Windows |
 | macOS/Linux host | Not done | StarDesktop is a Windows shell |
