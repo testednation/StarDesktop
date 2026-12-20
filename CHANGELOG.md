@@ -1,5 +1,16 @@
 # StarDesktop changelog
 
+## 4.78.0
+- **Next parity slice** (honest matrices in `docs/search-parity.md` + `docs/airbridge.md`):
+  - **PDF**: AES-256 Standard handler **R5+R6** decryption (Algorithm 2.B, /Perms validation, user+owner password; registry `PdfPassword`/`SearchPassword`), **LZWDecode** filter, Type3 glyph text (Encoding Differences/ToUnicode/glyph names + CharProc text). Still Partial: image filters DCT/JPX/CCITT/JBIG2 (no OCR), R7/AES-GCM.
+  - **Archives**: **BZip2** (.bz2/.tar.bz2/.tbz2 + 7z coder), CAB **LZX incl. Intel E8**, 7z **BCJ/BCJ2/AES-256** (encrypted headers+content; registry `ArchivePassword`/`SearchPassword`; PPMd skipped), **multi-member gzip**, XZ **x86 BCJ** + CRC32/CRC64/SHA-256 check verification. Compressed RAR and CAB Quantum remain honestly skipped.
+  - **Content index**: live `ReadDirectoryChangesW` watcher invalidation per root (debounced incremental updates, overflow rescan, periodic reconcile), PDF/Office/legacy-Office indexed by default, archive entries opt-in, stemming-lite + `term*` prefix + `~term` fuzzy queries, compaction + size cap. Default still OFF.
+  - **Central index**: optional TLS listener :8977 (SAN cert, optional SHA-1 pin), shared full-text endpoint, multi-host remotes with dedupe, `/admin` page + token rotate, stale-cache results marked with timestamp. Off by default, token + private-IP only.
+  - **SharePoint/cloud**: `:graphsearch` Microsoft Graph search via OAuth2 device-code flow (configurable client-id/tenant, no secret, DPAPI tokens); WebDAV DASL SEARCH with PROPFIND fallback. Tenant/consent policies may block it.
+- **AirBridge PWA/push/service/extension**: installable PWA (manifest, service worker, offline shell, install prompt), Web Push (VAPID ES256 + aes128gcm), drag-start detection v2 with per-app allow/deny lists, HTTPS cert **with SANs** + `/cert.cer` download and install instructions, opt-in mDNS `airbridge.local`, optional Windows service host (`:airbridge service install`, explicit opt-in, never auto-installed), MV3 Chrome extension in `extension/` (load-unpacked, not on Web Store). PWA install/push need HTTPS secure context.
+- **32-bit build**: x86 `StarDesktop32.exe` in portable zip + installer auto-select, plus standalone `StarDesktop-Portable-x86-4.78.0.zip` asset.
+- Installer keeps auto-overwrite/force-close/relaunch behavior; screenshot of 4.77.0 UltraSearch added to README.
+
 ## 4.77.0
 - **Next parity slice** (honest matrices in `docs/search-parity.md` + `docs/airbridge.md`):
   - **PDF**: object streams + xref streams parsed; Standard-handler decryption RC4 (R2-R4) and AES-128 (AESV2) with empty/supplied password (owner password too), ToUnicode decoding, ASCIIHex/ASCII85/RunLength filters. Still Partial: AES-256 R5/R6, LZW/DCT/JPX/CCITT, Type3.
