@@ -19,12 +19,13 @@
 //                            require TLS session reuse on the data channel
 //                            will fail the data handshake -- reported in
 //                            status, never silently downgraded to plain.
-//   2. WebDAV search ...... Partial: PROPFIND Depth:1 walk over WinInet
+//   2. WebDAV search ...... DASL SEARCH (4.78.0) with PROPFIND Depth:1
+//                            walk fallback on 400/405/501, over WinInet
 //                            (HTTP + HTTPS), Basic auth + Bearer token,
-//                            name + optional content grep. No OAuth2 /
-//                            Microsoft Graph, so SharePoint Online only
-//                            works where WebDAV + app-password/Bearer is
-//                            accepted; no DeltaV, no SEARCH method.
+//                            name + optional content grep. OAuth2
+//                            device-code + Microsoft Graph search added
+//                            in 4.78.0 (section 6) for SharePoint/
+//                            OneDrive; no DeltaV.
 //   3. PDF export ......... Done (minimal valid PDF 1.4, Helvetica/WinAnsi,
 //                            paginated Name/Folder/Size/Modified table).
 //   4. Content index ...... Done as an opt-in library (inverted index with
@@ -32,17 +33,29 @@
 //                            update/invalidate, own on-disk format below).
 //                            Parent decides what to feed it (extracted text)
 //                            and when; nothing indexes automatically.
-//   5. Central index ...... Partial (DataCentral-like): LAN HTTP server on
-//                            :8975 serving JSON from a parent callback,
-//                            token auth, private-IP sources only, OFF until
-//                            Idx477ServerStart. Plain HTTP (token is the
-//                            only protection -- LAN only by design); no TLS,
-//                            no user accounts, no index replication.
+//   5. Central index ...... DataCentral-like LAN server on :8975 serving
+//                            JSON from a parent callback, token auth,
+//                            private-IP sources only, OFF by default.
+//                            4.78.0: TLS listener (integrate header,
+//                            self-signed cert, optional pin), shared
+//                            full-text endpoint, /admin + token rotation,
+//                            multi-host remotes + stale-result cache.
+//                            No user accounts; cache is last-result only,
+//                            not index replication.
 //
 // Linker: no new libraries (ws2_32 + wininet already linked; Schannel is
 // loaded dynamically from secur32.dll).
 // Passwords/tokens are never written to status strings or logs by this file.
+//
+// 4.78.0 additions (slice B): DASL SEARCH with PROPFIND fallback; content
+// index stemming-lite/prefix/fuzzy query, compaction, size cap; central
+// index TLS transport hook (listener lives in feat_v477_integrate.h, which
+// can call the AirBridge Schannel server helpers), shared full-text
+// endpoint, /admin + token rotation, multi-host remotes + stale cache
+// (pure parts in feat_v478_net.h); OAuth2 device-code + Microsoft Graph
+// search client over WinInet HTTPS. All opt-in / off by default.
 // ============================================================================
+#include "feat_v478_net.h"   // 4.78.0 pure logic (std-only, host-tested)
 
 // Minimal Schannel/SSPI declarations (ABI-exact, values from the Windows SDK)
 // instead of <security.h>/<schannel.h>: security.h pulls in ntsecapi.h whose
@@ -160,6 +173,12 @@ static Net477SecStatus Net477DecryptMessage(Net477CtxtHandle* h, Net477SecBuffer
 #define SP_PROT_TLS1_3_CLIENT 0x00002000
 #define SCH_CRED_NO_DEFAULT_CREDS 0x00000010
 #define SCH_CRED_AUTO_CRED_VALIDATION 0x00000020
+#endif
+#ifndef SCH_CRED_MANUAL_CRED_VALIDATION
+#define SCH_CRED_MANUAL_CRED_VALIDATION 0x00000008
+#endif
+#ifndef SECPKG_ATTR_REMOTE_CERT_CONTEXT
+#define SECPKG_ATTR_REMOTE_CERT_CONTEXT 0x53
 #endif
 
 // ------------------------------------------------------------------ common
@@ -323,6 +342,12 @@ struct Net477Sock {
     bool peerClosed = false;
     int timeoutMs = 15000;
     std::wstring tlsHost;   // for renegotiation (target name must stay set)
+    // 4.78.0: manual cert validation for the LAN central index, whose server
+    // cert is self-signed (same cert as AirBridge HTTPS). The token + the
+    // server's private-IP check remain the auth; callers should pin the
+    // fingerprint via PeerCertSha1Hex when one is configured. Never set
+    // this for internet endpoints (Graph/DAV keep automatic validation).
+    bool tlsManualValidation = false;
 
     ~Net477Sock() { Close(); }
     Net477Sock() = default;
@@ -415,7 +440,9 @@ struct Net477Sock {
             // dwVersion preset to SCHANNEL_CRED_VERSION (4)
             sc.grbitEnabledProtocols = SP_PROT_TLS1_2_CLIENT;
 sc.grbitEnabledProtocols |= SP_PROT_TLS1_3_CLIENT;
-            sc.dwFlags = SCH_CRED_AUTO_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS;
+            sc.dwFlags = (tlsManualValidation ? SCH_CRED_MANUAL_CRED_VALIDATION
+                                              : SCH_CRED_AUTO_CRED_VALIDATION) |
+                         SCH_CRED_NO_DEFAULT_CREDS;
             Net477SecStatus ss = Net477AcquireCredentialsHandleW(
                 nullptr, (wchar_t*)L"Microsoft Unified Security Protocol Provider", SECPKG_CRED_OUTBOUND,
                 nullptr, &sc, nullptr, nullptr, &cred, nullptr);
@@ -499,6 +526,39 @@ sc.grbitEnabledProtocols |= SP_PROT_TLS1_3_CLIENT;
     bool StartTls(const std::wstring& host, std::wstring& status) {
         if (tls) return true;
         return TlsHandshake(host, status);
+    }
+    // SHA-1 fingerprint (hex, no separators) of the peer certificate after
+    // a TLS handshake, or "" when unavailable. crypt32 is resolved
+    // dynamically (CERT_HASH_PROP_ID = 3); no wincrypt.h needed here.
+    std::wstring PeerCertSha1Hex() {
+        if (!tls || !haveCtx) return L"";
+        void* cert = nullptr;
+        if (Net477QueryContextAttributesW(&ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT,
+                                          &cert) != SEC_E_OK || !cert)
+            return L"";
+        std::wstring out;
+        HMODULE crypt32 = LoadLibraryW(L"crypt32.dll");
+        typedef BOOL(WINAPI * GetPropFn)(const void*, DWORD, void*, DWORD*);
+        typedef BOOL(WINAPI * FreeCertFn)(const void*);
+        GetPropFn getProp = crypt32 ? (GetPropFn)GetProcAddress(
+                                          crypt32, "CertGetCertificateContextProperty")
+                                    : nullptr;
+        FreeCertFn freeCert = crypt32 ? (FreeCertFn)GetProcAddress(
+                                            crypt32, "CertFreeCertificateContext")
+                                      : nullptr;
+        if (getProp) {
+            BYTE hash[32];
+            DWORD cb = sizeof(hash);
+            if (getProp(cert, 3 /*CERT_HASH_PROP_ID*/, hash, &cb)) {
+                static const wchar_t* hex = L"0123456789abcdef";
+                for (DWORD i = 0; i < cb && i < sizeof(hash); ++i) {
+                    out += hex[hash[i] >> 4];
+                    out += hex[hash[i] & 15];
+                }
+            }
+        }
+        if (freeCert) freeCert(cert);
+        return out;
     }
 
     bool SendAll(const char* data, size_t len) {
@@ -1615,6 +1675,26 @@ struct Dav477Client {
         }
         return true;
     }
+    // 4.78.0 DASL SEARCH (RFC 5323 basicsearch, deep scope, displayname
+    // LIKE %term%). Returns the HTTP code via codeOut so the caller can
+    // fall back to the PROPFIND walk on 400/405/501 (servers without DASL:
+    // most plain WebDAV; SharePoint search service usually answers).
+    // The 207 multistatus body parses with the PROPFIND parser.
+    bool SearchDasl(const std::wstring& decodedPath, const std::wstring& nameTerm,
+                    std::vector<Dav477Entry>& entries, int& codeOut,
+                    std::wstring& status) {
+        entries.clear();
+        codeOut = 0;
+        std::string body;
+        if (!Request(L"SEARCH", decodedPath,
+                     L"Content-Type: application/xml; charset=utf-8\r\n",
+                     Dav478BuildDaslBody(decodedPath, nameTerm), codeOut, body,
+                     32u * 1024 * 1024, nullptr, 0, status))
+            return false;
+        if (codeOut != 207) return false;
+        Dav477ParsePropfind(body, entries);   // empty result set is valid
+        return true;
+    }
 };
 
 static std::wstring Dav477TrimSlash(std::wstring p) {
@@ -1640,6 +1720,77 @@ static bool Dav477Search(const Dav477Config& cfgIn, const std::wstring& nameQuer
     std::wstring base = std::wstring(client.https ? L"https://" : L"http://") + client.host;
     int defPort = client.https ? 443 : 80;
     if (client.port != defPort) base += L":" + std::to_wstring(client.port);
+    // 4.78.0: try DASL SEARCH first for a plain single-term name query
+    // (server-side deep search); fall back to the PROPFIND walk when the
+    // server does not speak DASL (400/405/501) or the request fails.
+    {
+        std::wstring term = Trim(nameQuery);
+        bool plainTerm = !term.empty() &&
+                         term.find_first_of(L" \t()\"*?") == std::wstring::npos &&
+                         Lower(term) != L"and" && Lower(term) != L"or" &&
+                         Lower(term) != L"not";
+        if (plainTerm && !Net477Cancelled(cancelFlag)) {
+            std::vector<Dav477Entry> entries;
+            int code = 0;
+            std::wstring daslStatus;
+            if (client.SearchDasl(rootPath, term, entries, code, daslStatus)) {
+                int filesGrepped = 0, errors = 0;
+                for (const Dav477Entry& e : entries) {
+                    if (Net477Cancelled(cancelFlag)) break;
+                    if ((int)out.size() >= cfg.maxResults) break;
+                    if (Lower(Dav477TrimSlash(e.hrefPath)) ==
+                        Lower(Dav477TrimSlash(rootPath)))
+                        continue;
+                    if (!matcher.Match(e.name)) continue;
+                    UltraRow row;
+                    row.name = e.name;
+                    row.dir = base + Dav477TrimSlash(Net477ParentPath(e.hrefPath));
+                    row.fullPath = base + Dav477TrimSlash(e.hrefPath);
+                    row.ext = e.isDir ? L"" : Net477ExtOf(e.name);
+                    row.size = e.size;
+                    row.mtime = e.mtime;
+                    row.attrs = e.isDir ? FILE_ATTRIBUTE_DIRECTORY
+                                        : FILE_ATTRIBUTE_NORMAL;
+                    row.isDir = e.isDir;
+                    row.statLoaded = e.statLoaded;
+                    row.matchWhere = L"WebDAV SEARCH";
+                    if (wantContent) {
+                        if (e.isDir || !Net477TextLike(e.name)) continue;
+                        if (e.statLoaded && e.size > cfg.maxContentBytes) continue;
+                        GrepSink sink(contentQuery, cfg.grepOpts, false);
+                        int getCode = 0;
+                        std::string unused;
+                        std::wstring getStatus;
+                        ++filesGrepped;
+                        if (!client.Request(L"GET", e.hrefPath, L"", "", getCode,
+                                            unused, 0, &sink, cfg.maxContentBytes,
+                                            getStatus) ||
+                            getCode < 200 || getCode >= 300) {
+                            ++errors;
+                            continue;
+                        }
+                        if (!sink.Found()) continue;
+                        row.matchLine = sink.Line();
+                        row.snippet = sink.Snippet();
+                        row.matchWhere = L"WebDAV SEARCH content";
+                    }
+                    out.push_back(row);
+                }
+                client.Close();
+                status = L"WebDAV SEARCH " + client.host + L": " +
+                         std::to_wstring(out.size()) + L" result(s) from " +
+                         std::to_wstring(entries.size()) + L" server hit(s)";
+                if (wantContent)
+                    status += L", " + std::to_wstring(filesGrepped) +
+                              L" file(s) grepped";
+                if (errors)
+                    status += L", " + std::to_wstring(errors) + L" error(s)";
+                return true;
+            }
+            // 400/405/501 = no DASL here; anything else also falls through
+            // to the walk, which reports auth/transport errors precisely.
+        }
+    }
     struct DirItem { std::wstring path; int depth; };
     std::vector<DirItem> stack;
     stack.push_back({ rootPath, 0 });
@@ -1927,10 +2078,13 @@ struct Ci477Stats {
     size_t terms = 0;
     size_t postings = 0;
     size_t positions = 0;
+    ULONGLONG diskBytes = 0;    // 4.78.0: on-disk file size (0 = not saved yet)
+    ULONGLONG approxBytes = 0;  // 4.78.0: estimated in-memory footprint
 };
 struct Ci477QueryOpts {
     int maxResults = 500;
     bool requireAllTerms = true;   // false = OR over bare terms (phrases still exact)
+    bool stemming = true;          // 4.78.0: bare terms also match same-stem vocab
 };
 struct Ci477Index {
     struct Doc {
@@ -1953,6 +2107,7 @@ struct Ci477Index {
     size_t maxTerms_ = 2000000;
     size_t maxPositionsPerDoc_ = 200000;
     size_t maxTextChars_ = 4u * 1024 * 1024;
+    ULONGLONG maxApproxBytes_ = 0;   // 4.78.0: 0 = no size cap
     bool dirty_ = false;
     CRITICAL_SECTION cs_;
     bool csInit_ = false;
@@ -2154,6 +2309,8 @@ struct Ci477Index {
             size_t alive = 0;
             for (const Doc& d : docs_) if (d.alive) ++alive;
             if (alive >= maxDocs_) return false;
+            if (maxApproxBytes_ && ApproxBytesLocked() >= maxApproxBytes_)
+                return false;   // 4.78.0 size cap (see SetSizeCapBytes)
             docId = (uint32_t)docs_.size();
             docs_.push_back(Doc());
             docByPath_[key] = docId;
@@ -2222,6 +2379,19 @@ struct Ci477Index {
         const Doc& d = docs_[it->second];
         return !d.alive || d.mtime != mtime || d.size != size;
     }
+    // Rough in-memory footprint (caller holds cs_): doc table + postings.
+    ULONGLONG ApproxBytesLocked() {
+        ULONGLONG n = 0;
+        for (const Doc& d : docs_)
+            n += 128 + (d.path.size() + d.snippetSrc.size()) * 2 +
+                 d.terms.size() * 32;
+        for (const auto& kv : index_) {
+            n += 64 + kv.first.size() * 2;
+            for (const Posting& p : kv.second)
+                n += 32 + p.positions.size() * 4;
+        }
+        return n;
+    }
     Ci477Stats Stats() {
         Guard g(&cs_);
         Ci477Stats st;
@@ -2230,6 +2400,12 @@ struct Ci477Index {
         for (const auto& kv : index_) {
             st.postings += kv.second.size();
             for (const Posting& p : kv.second) st.positions += p.positions.size();
+        }
+        st.approxBytes = ApproxBytesLocked();
+        if (!filePath_.empty()) {
+            WIN32_FILE_ATTRIBUTE_DATA fad = {};
+            if (GetFileAttributesExW(filePath_.c_str(), GetFileExInfoStandard, &fad))
+                st.diskBytes = ((ULONGLONG)fad.nFileSizeHigh << 32) | fad.nFileSizeLow;
         }
         return st;
     }
@@ -2240,15 +2416,102 @@ struct Ci477Index {
         if (maxTerms) maxTerms_ = maxTerms;
         if (maxPositionsPerDoc) maxPositionsPerDoc_ = maxPositionsPerDoc;
     }
+    // 4.78.0 size cap: AddOrUpdate refuses brand-new docs once the estimated
+    // footprint reaches maxBytes (0 = uncapped). Updates/removals always run.
+    void SetSizeCapBytes(ULONGLONG maxBytes) {
+        Guard g(&cs_);
+        maxApproxBytes_ = maxBytes;
+    }
+    ULONGLONG SizeCapBytes() { Guard g(&cs_); return maxApproxBytes_; }
+    // 4.78.0 compaction: drop tombstones, remap docIds, rebuild postings,
+    // then rewrite the on-disk file. Returns tombstones dropped.
+    size_t Compact() {
+        size_t dropped = 0;
+        {
+            Guard g(&cs_);
+            std::vector<uint32_t> remap(docs_.size(), 0xFFFFFFFFu);
+            std::vector<Doc> kept;
+            kept.reserve(docs_.size());
+            for (size_t i = 0; i < docs_.size(); ++i) {
+                if (!docs_[i].alive) { ++dropped; continue; }
+                remap[i] = (uint32_t)kept.size();
+                kept.push_back(std::move(docs_[i]));
+            }
+            docs_ = std::move(kept);
+            docByPath_.clear();
+            for (size_t i = 0; i < docs_.size(); ++i)
+                docByPath_[Lower(docs_[i].path)] = (uint32_t)i;
+            for (auto it = index_.begin(); it != index_.end();) {
+                std::vector<Posting> vec;
+                vec.reserve(it->second.size());
+                for (Posting& p : it->second) {
+                    if (p.docId < remap.size() && remap[p.docId] != 0xFFFFFFFFu) {
+                        p.docId = remap[p.docId];
+                        vec.push_back(std::move(p));
+                    }
+                }
+                if (vec.empty()) it = index_.erase(it);
+                else { it->second = std::move(vec); ++it; }
+            }
+            dirty_ = true;
+        }
+        Save();
+        return dropped;
+    }
+    // 4.78.0: remove every doc at/under a directory prefix (folder delete
+    // or rename-old). Prefix match is case-insensitive, separator-aware.
+    size_t RemoveUnderPrefix(const std::wstring& dirPrefix) {
+        Guard g(&cs_);
+        std::wstring pre = Lower(dirPrefix);
+        while (!pre.empty() && (pre.back() == L'\\' || pre.back() == L'/'))
+            pre.pop_back();
+        if (pre.empty()) return 0;
+        size_t removed = 0;
+        for (size_t i = 0; i < docs_.size(); ++i) {
+            if (!docs_[i].alive) continue;
+            std::wstring p = Lower(docs_[i].path);
+            if (p == pre || (p.size() > pre.size() &&
+                             p.compare(0, pre.size(), pre) == 0 &&
+                             (p[pre.size()] == L'\\' || p[pre.size()] == L'/'))) {
+                RemovePostingsLocked((uint32_t)i);
+                docs_[i].alive = false;
+                docs_[i].snippetSrc.clear();
+                ++removed;
+            }
+        }
+        if (removed) dirty_ = true;
+        return removed;
+    }
+    // 4.78.0: alive doc paths under a root (periodic reconcile diff).
+    void AlivePathsUnder(const std::wstring& dirPrefix,
+                         std::vector<std::wstring>& out) {
+        Guard g(&cs_);
+        std::wstring pre = Lower(dirPrefix);
+        while (!pre.empty() && (pre.back() == L'\\' || pre.back() == L'/'))
+            pre.pop_back();
+        out.clear();
+        for (const Doc& d : docs_) {
+            if (!d.alive) continue;
+            std::wstring p = Lower(d.path);
+            if (pre.empty() || p == pre ||
+                (p.size() > pre.size() && p.compare(0, pre.size(), pre) == 0 &&
+                 (p[pre.size()] == L'\\' || p[pre.size()] == L'/')))
+                out.push_back(d.path);
+        }
+    }
     // Query: bare terms ANDed (or ORed with requireAllTerms=false); each
     // "quoted span" is an exact phrase (consecutive token positions).
+    // 4.78.0: bare terms expand over the vocabulary -- stemming-lite
+    // (running ~ run), prefix (term*), fuzzy (~term, ~1term, ~2term;
+    // bounded edit distance). A doc matches a bare term when it contains
+    // any of that term's expansions. Phrases stay exact.
     // Rows carry name/dir/fullPath/ext/size/mtime + snippet + matchWhere.
     bool Query(const std::wstring& needle, const Ci477QueryOpts& opts,
                std::vector<UltraRow>& out) {
         Guard g(&cs_);
         out.clear();
         std::vector<std::vector<std::wstring>> phrases;
-        std::vector<std::wstring> bare;
+        std::vector<Ci478QueryTerm> bare;
         size_t i = 0;
         while (i < needle.size()) {
             while (i < needle.size() && iswspace(needle[i])) ++i;
@@ -2259,18 +2522,87 @@ struct Ci477Index {
                                         ? needle.substr(i + 1)
                                         : needle.substr(i + 1, end - i - 1);
                 std::vector<std::wstring> toks = Tokenize(span);
-                if (toks.size() == 1) bare.push_back(toks[0]);
-                else if (!toks.empty()) phrases.push_back(toks);
+                if (toks.size() == 1) {
+                    Ci478QueryTerm qt;
+                    qt.text = toks[0];
+                    bare.push_back(qt);
+                } else if (!toks.empty()) phrases.push_back(toks);
                 i = end == std::wstring::npos ? needle.size() : end + 1;
             } else {
                 size_t end = i;
                 while (end < needle.size() && !iswspace(needle[end])) ++end;
-                for (const std::wstring& t : Tokenize(needle.substr(i, end - i)))
-                    bare.push_back(t);
+                Ci478QueryTerm qt =
+                    Ci478ParseQueryTerm(needle.substr(i, end - i));
+                std::vector<std::wstring> toks = Tokenize(qt.text);
+                if (toks.size() == 1) {
+                    qt.text = toks[0];
+                    bare.push_back(qt);
+                } else {
+                    for (const std::wstring& t : toks) {
+                        Ci478QueryTerm e;
+                        e.text = t;
+                        bare.push_back(e);
+                    }
+                }
                 i = end;
             }
         }
         if (bare.empty() && phrases.empty()) return false;
+        // Expand each bare term over the vocabulary (bounded scans with
+        // length/prefix pre-filters; caps keep pathological queries cheap).
+        std::vector<std::vector<std::wstring>> expansions;
+        for (const Ci478QueryTerm& qt : bare) {
+            std::vector<std::wstring> exp;
+            if (qt.kind == Ci478QueryTerm::Prefix) {
+                if (index_.count(qt.text)) exp.push_back(qt.text);
+                for (const auto& kv : index_) {
+                    if (exp.size() >= 256) break;
+                    const std::wstring& v = kv.first;
+                    if (v.size() > qt.text.size() &&
+                        v.compare(0, qt.text.size(), qt.text) == 0)
+                        exp.push_back(v);
+                }
+            } else if (qt.kind == Ci478QueryTerm::Fuzzy) {
+                std::vector<std::pair<int, std::wstring>> scored;
+                for (const auto& kv : index_) {
+                    const std::wstring& v = kv.first;
+                    size_t dl = v.size() > qt.text.size()
+                                    ? v.size() - qt.text.size()
+                                    : qt.text.size() - v.size();
+                    if (dl > (size_t)qt.fuzzyDist) continue;
+                    int d = Ci478EditDistanceLE(qt.text, v, qt.fuzzyDist);
+                    if (d <= qt.fuzzyDist) scored.push_back({ d, v });
+                }
+                std::sort(scored.begin(), scored.end(),
+                          [](const std::pair<int, std::wstring>& a,
+                             const std::pair<int, std::wstring>& b) {
+                              return a.first != b.first
+                                         ? a.first < b.first
+                                         : a.second.size() < b.second.size();
+                          });
+                for (auto& s : scored) {
+                    if (exp.size() >= 256) break;
+                    exp.push_back(s.second);
+                }
+            } else {
+                exp.push_back(qt.text);
+                if (opts.stemming && qt.text.size() >= 4) {
+                    std::wstring stem = Ci478Stem(qt.text);
+                    for (const auto& kv : index_) {
+                        if (exp.size() >= 64) break;
+                        const std::wstring& v = kv.first;
+                        if (v == qt.text || v.size() < 3) continue;
+                        size_t dl = v.size() > qt.text.size()
+                                        ? v.size() - qt.text.size()
+                                        : qt.text.size() - v.size();
+                        if (dl > 5) continue;
+                        if (v.compare(0, 2, qt.text, 0, 2) != 0) continue;
+                        if (Ci478Stem(v) == stem) exp.push_back(v);
+                    }
+                }
+            }
+            expansions.push_back(std::move(exp));
+        }
         // Candidate doc set with hit counts (for OR ranking / AND filtering).
         std::unordered_map<uint32_t, int> hits;
         auto addTermDocs = [&](const std::wstring& term) {
@@ -2279,7 +2611,8 @@ struct Ci477Index {
             for (const Posting& p : it->second)
                 if (p.docId < docs_.size() && docs_[p.docId].alive) hits[p.docId]++;
         };
-        for (const std::wstring& t : bare) addTermDocs(t);
+        for (const auto& exp : expansions)
+            for (const std::wstring& t : exp) addTermDocs(t);
         // Phrase docs: docs where term[k] occurs at pos+k for some pos.
         std::vector<std::set<uint32_t>> phraseDocSets;
         for (const auto& phrase : phrases) {
@@ -2323,13 +2656,16 @@ struct Ci477Index {
             for (const auto& setForPhrase : phraseDocSets)
                 if (!setForPhrase.count(docId)) { ok = false; break; }
             if (ok && opts.requireAllTerms && !bare.empty()) {
-                // Every bare term must occur in this doc.
-                for (const std::wstring& t : bare) {
-                    auto it = index_.find(t);
+                // Every bare term must occur in this doc (any expansion).
+                for (const auto& exp : expansions) {
                     bool has = false;
-                    if (it != index_.end())
+                    for (const std::wstring& t : exp) {
+                        auto it = index_.find(t);
+                        if (it == index_.end()) continue;
                         for (const Posting& p : it->second)
                             if (p.docId == docId) { has = true; break; }
+                        if (has) break;
+                    }
                     if (!has) { ok = false; break; }
                 }
             }
@@ -2633,6 +2969,51 @@ static bool Idx477ParseSearchTarget(const std::string& target, std::wstring& que
     return true;
 }
 
+// 4.78.0 target parsing: /index/search?q=&token=[&content=1],
+// /index/ping?token=, /admin?token=. Pure; self-tested.
+static bool Idx478ParseTarget(const std::string& target, std::string& path,
+                              std::wstring& query, std::string& token,
+                              bool& content) {
+    path.clear();
+    query.clear();
+    token.clear();
+    content = false;
+    size_t q = target.find('?');
+    path = q == std::string::npos ? target : target.substr(0, q);
+    if (path != "/index/search" && path != "/index/ping" && path != "/admin" &&
+        path != "/admin/rotate")
+        return false;
+    if (q == std::string::npos) return true;
+    std::string qs = target.substr(q + 1);
+    size_t pos = 0;
+    while (pos <= qs.size()) {
+        size_t amp = qs.find('&', pos);
+        std::string kv = qs.substr(pos, amp == std::string::npos
+                                            ? std::string::npos : amp - pos);
+        pos = amp == std::string::npos ? qs.size() + 1 : amp + 1;
+        size_t eq = kv.find('=');
+        if (eq == std::string::npos) continue;
+        std::string key = kv.substr(0, eq);
+        std::string val = UrlDecode(kv.substr(eq + 1));
+        if (key == "q") query = StFromUtf8(val);
+        else if (key == "token") token = val;
+        else if (key == "content") content = val == "1" || val == "true";
+    }
+    return true;
+}
+// Extract token= from an application/x-www-form-urlencoded body (rotate).
+static std::string Idx478FormToken(const std::string& body) {
+    size_t pos = 0;
+    while (pos <= body.size()) {
+        size_t amp = body.find('&', pos);
+        std::string kv = body.substr(pos, amp == std::string::npos
+                                              ? std::string::npos : amp - pos);
+        pos = amp == std::string::npos ? body.size() + 1 : amp + 1;
+        if (kv.compare(0, 6, "token=") == 0) return UrlDecode(kv.substr(6));
+    }
+    return "";
+}
+
 // ---- server ------------------------------------------------------------------
 static volatile LONG g_idx477Running = 0;
 static SOCKET g_idx477Listen = INVALID_SOCKET;
@@ -2642,6 +3023,35 @@ static volatile LONG g_idx477CsInit = 0;
 static std::wstring g_idx477Token;
 static Index477Provider g_idx477Provider;
 static int g_idx477Port = 0;
+// 4.78.0: shared full-text provider (null = content endpoint answers
+// "content-not-enabled"), token-rotate callback (parent persists the new
+// token and returns it; empty return = rotation refused), TLS display info
+// for the admin page, and the clients-seen table.
+static Index477Provider g_idx478ContentProvider;
+static std::function<std::wstring()> g_idx478RotateCb;
+static std::wstring g_idx478Fingerprint;
+static int g_idx478TlsPort = 0;
+static std::vector<Idx478ClientSeen> g_idx478Clients;
+static void Idx478NoteClient(const std::string& ip, const char* kind) {
+    EnterCriticalSection(&g_idx477Cs);
+    std::wstring wip = Net477DecodeRemote(ip);
+    for (auto& c : g_idx478Clients) {
+        if (c.ip == wip) {
+            c.queries++;
+            c.lastKind = Net477DecodeRemote(kind);
+            LeaveCriticalSection(&g_idx477Cs);
+            return;
+        }
+    }
+    if (g_idx478Clients.size() < 128) {
+        Idx478ClientSeen c;
+        c.ip = wip;
+        c.queries = 1;
+        c.lastKind = Net477DecodeRemote(kind);
+        g_idx478Clients.push_back(c);
+    }
+    LeaveCriticalSection(&g_idx477Cs);
+}
 static void Idx477EnsureCs() {
     if (InterlockedCompareExchange(&g_idx477CsInit, 1, 0) == 0)
         InitializeCriticalSection(&g_idx477Cs);
@@ -2649,21 +3059,223 @@ static void Idx477EnsureCs() {
 static bool Idx477ServerRunning() {
     return InterlockedCompareExchange(&g_idx477Running, 0, 0) != 0;
 }
-static void Idx477SendJson(SOCKET s, int code, const std::string& body) {
+// 4.78.0 server configuration (safe to call before/while serving).
+static void Idx478SetContentProvider(Index477Provider provider) {
+    Idx477EnsureCs();
+    EnterCriticalSection(&g_idx477Cs);
+    g_idx478ContentProvider = std::move(provider);
+    LeaveCriticalSection(&g_idx477Cs);
+}
+static bool Idx478ContentEnabled() {
+    Idx477EnsureCs();
+    EnterCriticalSection(&g_idx477Cs);
+    bool on = g_idx478ContentProvider != nullptr;
+    LeaveCriticalSection(&g_idx477Cs);
+    return on;
+}
+static void Idx478SetRotateCallback(std::function<std::wstring()> cb) {
+    Idx477EnsureCs();
+    EnterCriticalSection(&g_idx477Cs);
+    g_idx478RotateCb = std::move(cb);
+    LeaveCriticalSection(&g_idx477Cs);
+}
+static void Idx478SetTlsInfo(int tlsPort, const std::wstring& fingerprint) {
+    Idx477EnsureCs();
+    EnterCriticalSection(&g_idx477Cs);
+    g_idx478TlsPort = tlsPort;
+    g_idx478Fingerprint = fingerprint;
+    LeaveCriticalSection(&g_idx477Cs);
+}
+// Swap the live server token (rotation): old token stops working at once.
+static void Idx478ServerSetToken(const std::wstring& token) {
+    Idx477EnsureCs();
+    EnterCriticalSection(&g_idx477Cs);
+    g_idx477Token = token;
+    LeaveCriticalSection(&g_idx477Cs);
+}
+static std::vector<Idx478ClientSeen> Idx478ClientsSeen() {
+    Idx477EnsureCs();
+    EnterCriticalSection(&g_idx477Cs);
+    std::vector<Idx478ClientSeen> out = g_idx478Clients;
+    LeaveCriticalSection(&g_idx477Cs);
+    return out;
+}
+// 4.78.0 transport-abstract connection handler: the plain listener below
+// and the TLS listener in feat_v477_integrate.h (AirBridge Schannel server
+// helpers, declared after this header) both funnel here. recvFn returns
+// >0 bytes / 0 close / <0 error; sendFn sends all or returns false.
+// Endpoints (token + private-IP always required):
+//   GET  /index/search?q=&token=[&content=1]  name or shared full-text
+//   GET  /index/ping?token=                   {ok,content,tls}
+//   GET  /admin?token=                        HTML: clients, rotate form
+//   POST /admin/rotate  (token= in body)      rotates, shows new token once
+using Idx478RecvFn = std::function<int(char*, int)>;
+using Idx478SendFn = std::function<bool(const char*, size_t)>;
+static void Idx478SendResponse(const Idx478SendFn& sendFn, int code,
+                               const char* contentType, const std::string& body) {
     const char* reason = code == 200 ? "OK" : code == 401 ? "Unauthorized" :
                          code == 403 ? "Forbidden" : code == 404 ? "Not Found" :
                          code == 405 ? "Method Not Allowed" : "Error";
     std::string head = "HTTP/1.1 " + std::to_string(code) + " " + reason +
-                       "\r\nContent-Type: application/json; charset=utf-8"
+                       "\r\nContent-Type: " + contentType +
                        "\r\nContent-Length: " + std::to_string(body.size()) +
                        "\r\nConnection: close\r\n\r\n";
     std::string all = head + body;
-    size_t sent = 0;
-    while (sent < all.size()) {
-        int n = send(s, all.data() + sent, (int)(all.size() - sent), 0);
-        if (n <= 0) break;
-        sent += (size_t)n;
+    sendFn(all.data(), all.size());
+}
+static void Idx478SendJson(const Idx478SendFn& sendFn, int code,
+                           const std::string& body) {
+    Idx478SendResponse(sendFn, code, "application/json; charset=utf-8", body);
+}
+static void Idx478HandleConnection(const Idx478RecvFn& recvFn,
+                                   const Idx478SendFn& sendFn,
+                                   const std::string& ip, bool tls) {
+    Idx477EnsureCs();
+    std::string req;
+    char tmp[8192];
+    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
+        int n = recvFn(tmp, sizeof(tmp));
+        if (n <= 0) return;
+        req.append(tmp, (size_t)n);
     }
+    size_t headEnd = req.find("\r\n\r\n");
+    if (headEnd == std::string::npos) {
+        Idx478SendJson(sendFn, 404, "{\"ok\":false,\"error\":\"bad request\"}");
+        return;
+    }
+    std::string method, target;
+    {
+        size_t sp1 = req.find(' ');
+        size_t sp2 = sp1 == std::string::npos ? sp1 : req.find(' ', sp1 + 1);
+        if (sp1 == std::string::npos || sp2 == std::string::npos) {
+            Idx478SendJson(sendFn, 404, "{\"ok\":false,\"error\":\"bad request\"}");
+            return;
+        }
+        method = req.substr(0, sp1);
+        target = req.substr(sp1 + 1, sp2 - sp1 - 1);
+    }
+    if (!Net477IsPrivateIp(ip)) {
+        Idx478SendJson(sendFn, 403,
+                       "{\"ok\":false,\"error\":\"private network only\"}");
+        return;
+    }
+    std::string path;
+    std::wstring query;
+    std::string token;
+    bool content = false;
+    if (!Idx478ParseTarget(target, path, query, token, content)) {
+        Idx478SendJson(sendFn, 404, "{\"ok\":false,\"error\":\"not found\"}");
+        return;
+    }
+    // POST body (admin rotate form): read Content-Length bytes.
+    std::string body = req.substr(headEnd + 4);
+    if (method == "POST") {
+        size_t cl = 0;
+        std::string headLower = Net477LowerA(req.substr(0, headEnd));
+        size_t at = headLower.find("content-length:");
+        if (at != std::string::npos)
+            cl = (size_t)atol(headLower.c_str() + at + 15);
+        if (cl > 65536) cl = 65536;
+        while (body.size() < cl) {
+            int n = recvFn(tmp, sizeof(tmp));
+            if (n <= 0) break;
+            body.append(tmp, (size_t)n);
+        }
+        if (token.empty()) token = Idx478FormToken(body);
+    } else if (method != "GET") {
+        Idx478SendJson(sendFn, 405, "{\"ok\":false,\"error\":\"GET/POST only\"}");
+        return;
+    }
+    std::wstring expectToken;
+    Index477Provider provider, contentProvider;
+    std::function<std::wstring()> rotateCb;
+    std::wstring fingerprint;
+    int tlsPort = 0, plainPort = 0;
+    EnterCriticalSection(&g_idx477Cs);
+    expectToken = g_idx477Token;
+    provider = g_idx477Provider;
+    contentProvider = g_idx478ContentProvider;
+    rotateCb = g_idx478RotateCb;
+    fingerprint = g_idx478Fingerprint;
+    tlsPort = g_idx478TlsPort;
+    plainPort = g_idx477Port;
+    LeaveCriticalSection(&g_idx477Cs);
+    if (!Idx477TokenOk(token, StToUtf8(expectToken))) {
+        Idx478SendJson(sendFn, 401, "{\"ok\":false,\"error\":\"bad token\"}");
+        return;
+    }
+    if (path == "/index/ping") {
+        Idx478NoteClient(ip, "ping");
+        Idx478SendJson(sendFn, 200,
+                       std::string("{\"ok\":true,\"content\":") +
+                           (contentProvider ? "true" : "false") +
+                           ",\"tls\":" + (tls ? "true" : "false") + "}");
+        return;
+    }
+    if (path == "/admin") {
+        if (method != "GET") {
+            Idx478SendJson(sendFn, 405, "{\"ok\":false,\"error\":\"GET only\"}");
+            return;
+        }
+        Idx478NoteClient(ip, "admin");
+        wchar_t hostBuf[256] = {};
+        DWORD hostLen = 256;
+        GetComputerNameW(hostBuf, &hostLen);
+        Idx478SendResponse(
+            sendFn, 200, "text/html; charset=utf-8",
+            Idx478AdminHtml(hostBuf, tls ? tlsPort : plainPort, tls,
+                            contentProvider != nullptr, fingerprint,
+                            Idx478ClientsSeen(), expectToken));
+        return;
+    }
+    if (path == "/admin/rotate") {
+        if (method != "POST") {
+            Idx478SendJson(sendFn, 405, "{\"ok\":false,\"error\":\"POST only\"}");
+            return;
+        }
+        Idx478NoteClient(ip, "admin");
+        std::wstring fresh = rotateCb ? rotateCb() : std::wstring();
+        if (fresh.empty()) {
+            Idx478SendResponse(sendFn, 200, "text/html; charset=utf-8",
+                               "<!doctype html><html><body><h1>Rotation "
+                               "refused</h1><p>Token rotation is not enabled "
+                               "on this host.</p></body></html>");
+            return;
+        }
+        // The callback persists + swaps the live token; show it once here.
+        Idx478SendResponse(
+            sendFn, 200, "text/html; charset=utf-8",
+            "<!doctype html><html><head><meta charset=\"utf-8\"></head><body>"
+            "<h1>Token rotated</h1><p>New server token (shown once; update "
+            "every remote with <code>:indexserver remotes add</code>):</p>"
+            "<pre>" +
+                Idx478HtmlEscape(fresh) +
+                "</pre><p>The old token no longer works.</p></body></html>");
+        return;
+    }
+    // /index/search
+    if (method != "GET") {
+        Idx478SendJson(sendFn, 405, "{\"ok\":false,\"error\":\"GET only\"}");
+        return;
+    }
+    if (query.size() > 512) query.resize(512);
+    if (content && !contentProvider) {
+        Idx478NoteClient(ip, "content");
+        Idx478SendJson(sendFn, 200,
+                       "{\"ok\":false,\"error\":\"content-not-enabled\","
+                       "\"count\":0,\"results\":[]}");
+        return;
+    }
+    Idx478NoteClient(ip, content ? "content" : "name");
+    Index477Provider use = content ? contentProvider : provider;
+    std::vector<UltraRow> rows;
+    bool ok = use && use(query, rows);
+    if (!ok) {
+        Idx478SendJson(sendFn, 200, "{\"ok\":false,\"count\":0,\"results\":[]}");
+        return;
+    }
+    if (rows.size() > 500) rows.resize(500);
+    Idx478SendJson(sendFn, 200, Idx477RowsToJson(rows));
 }
 struct Idx477Conn { SOCKET s; std::string ip; };
 static DWORD WINAPI Idx477ConnThread(LPVOID param) {
@@ -2674,63 +3286,21 @@ static DWORD WINAPI Idx477ConnThread(LPVOID param) {
     DWORD to = 10000;
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&to, sizeof(to));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, (const char*)&to, sizeof(to));
-    std::string req;
-    char tmp[8192];
-    while (req.find("\r\n\r\n") == std::string::npos && req.size() < 16384) {
-        int n = recv(s, tmp, sizeof(tmp), 0);
-        if (n <= 0) { closesocket(s); return 0; }
-        req.append(tmp, (size_t)n);
-    }
-    std::string method, target;
-    {
-        size_t sp1 = req.find(' ');
-        size_t sp2 = sp1 == std::string::npos ? sp1 : req.find(' ', sp1 + 1);
-        if (sp1 == std::string::npos || sp2 == std::string::npos) {
-            Idx477SendJson(s, 404, "{\"ok\":false,\"error\":\"bad request\"}");
-            closesocket(s);
-            return 0;
-        }
-        method = req.substr(0, sp1);
-        target = req.substr(sp1 + 1, sp2 - sp1 - 1);
-    }
-    if (!Net477IsPrivateIp(ip)) {
-        Idx477SendJson(s, 403, "{\"ok\":false,\"error\":\"private network only\"}");
-        closesocket(s);
-        return 0;
-    }
-    if (method != "GET") {
-        Idx477SendJson(s, 405, "{\"ok\":false,\"error\":\"GET only\"}");
-        closesocket(s);
-        return 0;
-    }
-    std::wstring query;
-    std::string token;
-    if (!Idx477ParseSearchTarget(target, query, token)) {
-        Idx477SendJson(s, 404, "{\"ok\":false,\"error\":\"not found\"}");
-        closesocket(s);
-        return 0;
-    }
-    std::wstring expectToken;
-    Index477Provider provider;
-    EnterCriticalSection(&g_idx477Cs);
-    expectToken = g_idx477Token;
-    provider = g_idx477Provider;
-    LeaveCriticalSection(&g_idx477Cs);
-    if (!Idx477TokenOk(token, StToUtf8(expectToken))) {
-        Idx477SendJson(s, 401, "{\"ok\":false,\"error\":\"bad token\"}");
-        closesocket(s);
-        return 0;
-    }
-    if (query.size() > 512) query.resize(512);
-    std::vector<UltraRow> rows;
-    bool ok = provider && provider(query, rows);
-    if (!ok) {
-        Idx477SendJson(s, 200, "{\"ok\":false,\"count\":0,\"results\":[]}");
-        closesocket(s);
-        return 0;
-    }
-    if (rows.size() > 500) rows.resize(500);
-    Idx477SendJson(s, 200, Idx477RowsToJson(rows));
+    Idx478HandleConnection(
+        [s](char* buf, int cap) {
+            int n = recv(s, buf, cap, 0);
+            return n == SOCKET_ERROR ? -1 : n;
+        },
+        [s](const char* data, size_t len) {
+            size_t sent = 0;
+            while (sent < len) {
+                int n = send(s, data + sent, (int)(len - sent), 0);
+                if (n <= 0) return false;
+                sent += (size_t)n;
+            }
+            return true;
+        },
+        ip, false);
     closesocket(s);
     return 0;
 }
@@ -2816,15 +3386,43 @@ static void Idx477ServerStop() {
 // Query a remote central index. Rows are marked: matchWhere "Index @ host"
 // and dir prefixed "[host] " so the UI can show provenance (fullPath keeps
 // the remote machine's own path). Token never appears in status.
-static bool Idx477QueryRemote(const std::wstring& host, int port,
-                             const std::wstring& token, const std::wstring& query,
-                             std::vector<UltraRow>& out, std::wstring& status,
-                             int timeoutMs = 15000) {
-    if (port <= 0) port = 8975;
+// 4.78.0 options: TLS (self-signed server cert, manual validation + optional
+// SHA-1 pin), shared full-text content query. When the host has content
+// sharing off, status says so explicitly and the call returns false.
+struct Idx478RemoteOpts {
+    bool tls = false;
+    bool content = false;
+    std::wstring pin;           // optional cert SHA-1 fingerprint pin
+    std::string* rawJsonOut = nullptr;   // for the stale-result cache
+};
+static bool Idx478QueryRemote(const std::wstring& host, int port,
+                              const std::wstring& token,
+                              const std::wstring& query,
+                              const Idx478RemoteOpts& opts,
+                              std::vector<UltraRow>& out,
+                              std::wstring& status, int timeoutMs = 15000) {
+    if (port <= 0) port = opts.tls ? 8977 : 8975;
     Net477Sock sock;
     if (!sock.Connect(host, port, timeoutMs, status)) return false;
+    if (opts.tls) {
+        sock.tlsManualValidation = true;   // self-signed LAN cert (see pin)
+        if (!sock.StartTls(host, status)) {
+            status = L"Central index TLS failed for " + host + L": " + status;
+            return false;
+        }
+        if (!opts.pin.empty()) {
+            std::wstring peer = sock.PeerCertSha1Hex();
+            if (peer.empty() || !Idx478FingerprintEq(peer, opts.pin)) {
+                status = L"Central index TLS certificate pin mismatch for " +
+                         host + L" (refusing; check :indexserver status on "
+                                L"the host)";
+                return false;
+            }
+        }
+    }
     std::string req = "GET /index/search?q=" + UrlEncode(StToUtf8(query)) +
                       "&token=" + UrlEncode(StToUtf8(token)) +
+                      (opts.content ? "&content=1" : "") +
                       " HTTP/1.1\r\nHost: " + StToUtf8(host) +
                       "\r\nAccept: application/json\r\nConnection: close\r\n\r\n";
     if (!sock.SendAll(req)) {
@@ -2858,16 +3456,277 @@ static bool Idx477QueryRemote(const std::wstring& host, int port,
         status = L"Central index returned HTTP " + std::to_wstring(code);
         return false;
     }
+    if (body.find("\"content-not-enabled\"") != std::string::npos) {
+        status = L"Central index " + host +
+                 L" does not share full-text content (host: :indexserver "
+                 L"content on)";
+        return false;
+    }
     if (!Idx477RowsFromJson(body, out)) {
         status = L"Central index response was not valid result JSON";
         return false;
     }
+    if (opts.rawJsonOut) *opts.rawJsonOut = body;
     for (UltraRow& r : out) {
-        r.matchWhere = L"Index @ " + host;
+        r.matchWhere = (opts.content ? L"Content index @ " : L"Index @ ") + host;
         if (r.dir.rfind(L"[", 0) != 0) r.dir = L"[" + host + L"] " + r.dir;
     }
-    status = L"Central index " + host + L":" + std::to_wstring(port) + L": " +
+    status = L"Central index " + host + L":" + std::to_wstring(port) +
+             (opts.tls ? L" (TLS)" : L"") + L": " +
              std::to_wstring(out.size()) + L" result(s)";
+    return true;
+}
+static bool Idx477QueryRemote(const std::wstring& host, int port,
+                             const std::wstring& token, const std::wstring& query,
+                             std::vector<UltraRow>& out, std::wstring& status,
+                             int timeoutMs = 15000) {
+    return Idx478QueryRemote(host, port, token, query, Idx478RemoteOpts(), out,
+                             status, timeoutMs);
+}
+
+// ============================================================================
+// 6. OAuth2 device-code + Microsoft Graph search (4.78.0, opt-in)
+// ============================================================================
+// HTTPS via WinInet (system TLS validation, redirects followed) -- the same
+// transport as WebDAV, which is how Dav477Client already does https today.
+// No client secret anywhere: device-code flow needs only a public client id
+// (the user's own Azure app registration, configured by command/registry).
+// Tenant limits, stated in command help too: the app registration needs
+// delegated Files.Read.All / Sites.Read.All (Graph search over driveItem),
+// admin consent may be required by tenant policy, and conditional-access /
+// MFA policies can block device-code sign-in entirely. Tokens are stored by
+// the parent (DPAPI-protected in feat_v477_integrate.h), never logged here.
+struct Https478Result {
+    int code = 0;
+    std::string body;
+};
+// One HTTPS/HTTP request. `headers` is a full header block (may be empty).
+// grepSink (optional) streams the body instead of collecting it.
+static bool Https478Request(const wchar_t* method, const std::wstring& url,
+                            const std::wstring& headers,
+                            const std::string& body, size_t bodyCap,
+                            Https478Result& out, std::wstring& status,
+                            GrepSink* grepSink = nullptr,
+                            ULONGLONG grepCap = 0, int timeoutMs = 30000) {
+    out = Https478Result();
+    bool https = false;
+    std::wstring host, path;
+    int port = 0;
+    {
+        // Split preserving the query string (download URLs carry one).
+        std::wstring u = Trim(url);
+        size_t schemeEnd = u.find(L"://");
+        if (schemeEnd == std::wstring::npos) {
+            status = L"URL must start with http:// or https://";
+            return false;
+        }
+        std::wstring scheme = Lower(u.substr(0, schemeEnd));
+        if (scheme == L"https") https = true;
+        else if (scheme != L"http") { status = L"unsupported URL scheme"; return false; }
+        std::wstring rest = u.substr(schemeEnd + 3);
+        size_t slash = rest.find(L'/');
+        std::wstring authority =
+            slash == std::wstring::npos ? rest : rest.substr(0, slash);
+        path = slash == std::wstring::npos ? L"/" : rest.substr(slash);
+        size_t at = authority.rfind(L'@');
+        if (at != std::wstring::npos) authority = authority.substr(at + 1);
+        if (authority.empty()) { status = L"URL has no host"; return false; }
+        if (authority[0] == L'[') {
+            size_t close = authority.find(L']');
+            if (close == std::wstring::npos) { status = L"bad IPv6 host"; return false; }
+            host = authority.substr(1, close - 1);
+            if (close + 1 < authority.size() && authority[close + 1] == L':')
+                port = _wtoi(authority.substr(close + 2).c_str());
+        } else {
+            size_t colon = authority.rfind(L':');
+            if (colon != std::wstring::npos) {
+                host = authority.substr(0, colon);
+                port = _wtoi(authority.substr(colon + 1).c_str());
+            } else host = authority;
+        }
+        if (port <= 0) port = https ? 443 : 80;
+        if (path.empty()) path = L"/";
+    }
+    HINTERNET session = InternetOpenW(L"StarDesktop/4.78",
+                                      INTERNET_OPEN_TYPE_PRECONFIG, nullptr,
+                                      nullptr, 0);
+    if (!session) { status = L"WinInet unavailable"; return false; }
+    DWORD to = (DWORD)(timeoutMs > 0 ? timeoutMs : 30000);
+    InternetSetOptionW(session, INTERNET_OPTION_CONNECT_TIMEOUT, &to, sizeof(to));
+    InternetSetOptionW(session, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
+    InternetSetOptionW(session, INTERNET_OPTION_SEND_TIMEOUT, &to, sizeof(to));
+    HINTERNET conn = InternetConnectW(session, host.c_str(), (INTERNET_PORT)port,
+                                      nullptr, nullptr, INTERNET_SERVICE_HTTP,
+                                      0, 0);
+    if (!conn) {
+        status = L"connect failed for " + host;
+        InternetCloseHandle(session);
+        return false;
+    }
+    DWORD flags = INTERNET_FLAG_RELOAD | INTERNET_FLAG_NO_CACHE_WRITE;
+    if (https) flags |= INTERNET_FLAG_SECURE;
+    HINTERNET req = HttpOpenRequestW(conn, method, path.c_str(), nullptr,
+                                     nullptr, nullptr, flags, 0);
+    if (!req) {
+        status = L"request setup failed for " + host;
+        InternetCloseHandle(conn);
+        InternetCloseHandle(session);
+        return false;
+    }
+    InternetSetOptionW(req, INTERNET_OPTION_RECEIVE_TIMEOUT, &to, sizeof(to));
+    InternetSetOptionW(req, INTERNET_OPTION_SEND_TIMEOUT, &to, sizeof(to));
+    BOOL sent = HttpSendRequestW(
+        req, headers.empty() ? nullptr : headers.c_str(), (DWORD)headers.size(),
+        body.empty() ? nullptr : (LPVOID)body.data(), (DWORD)body.size());
+    if (!sent) {
+        status = L"HTTPS request to " + host + L" failed (WinInet error " +
+                 std::to_wstring(GetLastError()) + L")";
+        InternetCloseHandle(req);
+        InternetCloseHandle(conn);
+        InternetCloseHandle(session);
+        return false;
+    }
+    DWORD code = 0, codeLen = sizeof(code);
+    HttpQueryInfoW(req, HTTP_QUERY_STATUS_CODE | HTTP_QUERY_FLAG_NUMBER, &code,
+                   &codeLen, nullptr);
+    out.code = (int)code;
+    bool readOk = true;
+    ULONGLONG seen = 0;
+    std::vector<char> buf(65536);
+    for (;;) {
+        DWORD rd = 0;
+        if (!InternetReadFile(req, buf.data(), (DWORD)buf.size(), &rd)) {
+            readOk = false;
+            break;
+        }
+        if (rd == 0) break;
+        seen += rd;
+        if (grepSink) {
+            if (!grepSink->Write((const BYTE*)buf.data(), rd)) break;
+            if (grepCap && seen >= grepCap) break;
+        } else {
+            out.body.append(buf.data(), rd);
+            if (out.body.size() > bodyCap) { readOk = false; break; }
+        }
+    }
+    InternetCloseHandle(req);
+    InternetCloseHandle(conn);
+    InternetCloseHandle(session);
+    if (grepSink) grepSink->Finish();
+    if (!readOk && !grepSink) {
+        status = L"response read failed from " + host;
+        return false;
+    }
+    return true;
+}
+static std::wstring OAuth478Authority(const std::wstring& tenant) {
+    std::wstring t = Trim(tenant);
+    if (t.empty()) t = L"common";
+    return L"https://login.microsoftonline.com/" + t + L"/oauth2/v2.0";
+}
+// Step 1: request a device code. The user enters userCode at
+// verificationUri (microsoft.com/devicelogin).
+static bool OAuth478RequestDeviceCode(const std::wstring& clientId,
+                                      const std::wstring& tenant,
+                                      const std::wstring& scope,
+                                      OAuth478DeviceCode& out,
+                                      std::wstring& status) {
+    Https478Result r;
+    if (!Https478Request(L"POST", OAuth478Authority(tenant) + L"/devicecode",
+                         L"Content-Type: application/x-www-form-urlencoded\r\n",
+                         OAuth478DeviceCodeBody(clientId, scope),
+                         1024 * 1024, r, status))
+        return false;
+    std::wstring error;
+    if (!OAuth478ParseDeviceCode(r.body, out, error)) {
+        status = L"Device-code request failed (HTTP " + std::to_wstring(r.code) +
+                 L")" + (error.empty() ? L"" : L": " + error) +
+                 L" -- check the client id and tenant; the app registration "
+                 L"must allow public-client (device code) flows.";
+        return false;
+    }
+    return true;
+}
+// Step 2 (single poll; caller repeats at intervalSec until expiry).
+// Returns true only when tokens were issued; tokens.pending/slowDown tell
+// the caller to keep waiting.
+static bool OAuth478PollToken(const std::wstring& clientId,
+                              const std::wstring& tenant,
+                              const std::wstring& deviceCode,
+                              OAuth478Tokens& tokens, std::wstring& status) {
+    Https478Result r;
+    if (!Https478Request(L"POST", OAuth478Authority(tenant) + L"/token",
+                         L"Content-Type: application/x-www-form-urlencoded\r\n",
+                         OAuth478TokenPollBody(clientId, deviceCode),
+                         1024 * 1024, r, status))
+        return false;
+    std::wstring error;
+    if (OAuth478ParseTokenResponse(r.body, tokens, error)) return true;
+    if (tokens.pending || tokens.slowDown) {
+        status = L"waiting for sign-in";
+        return false;
+    }
+    status = L"Sign-in failed (HTTP " + std::to_wstring(r.code) + L")" +
+             (error.empty() ? L"" : L": " + error);
+    return false;
+}
+static bool OAuth478RefreshToken(const std::wstring& clientId,
+                                 const std::wstring& tenant,
+                                 const std::wstring& refreshToken,
+                                 const std::wstring& scope,
+                                 OAuth478Tokens& tokens, std::wstring& status) {
+    Https478Result r;
+    if (!Https478Request(L"POST", OAuth478Authority(tenant) + L"/token",
+                         L"Content-Type: application/x-www-form-urlencoded\r\n",
+                         OAuth478RefreshBody(clientId, refreshToken, scope),
+                         1024 * 1024, r, status))
+        return false;
+    std::wstring error;
+    if (OAuth478ParseTokenResponse(r.body, tokens, error)) return true;
+    status = L"Token refresh failed (HTTP " + std::to_wstring(r.code) + L")" +
+             (error.empty() ? L"" : L": " + error) +
+             L" -- run :graphsearch auth again.";
+    return false;
+}
+// Microsoft Graph search over driveItem (OneDrive + SharePoint libraries the
+// signed-in user can see). queryString is KQL-ish, e.g. "report" or
+// "report AND filetype:docx".
+static bool Graph478Search(const std::wstring& accessToken,
+                           const std::wstring& queryString, int size,
+                           std::vector<Graph478Hit>& hits,
+                           std::wstring& status) {
+    Https478Result r;
+    std::wstring headers = L"Authorization: Bearer " + accessToken +
+                           L"\r\nContent-Type: application/json\r\n";
+    if (!Https478Request(L"POST", L"https://graph.microsoft.com/v1.0/search/query",
+                         headers, Graph478BuildSearchBody(queryString, 0, size),
+                         16u * 1024 * 1024, r, status))
+        return false;
+    std::wstring error;
+    if (r.code < 200 || r.code >= 300 ||
+        !Graph478ParseSearchResponse(r.body, hits, error)) {
+        status = L"Graph search failed (HTTP " + std::to_wstring(r.code) + L")" +
+                 (error.empty() ? L"" : L": " + error) +
+                 L" -- the app needs delegated Files.Read.All/Sites.Read.All; "
+                 L"admin consent may be required by the tenant.";
+        return false;
+    }
+    status = L"Graph: " + std::to_wstring(hits.size()) + L" hit(s)";
+    return true;
+}
+// Download a hit's content (pre-authenticated @microsoft.graph.downloadUrl)
+// into a grep sink, capped. No Authorization header: the URL is signed.
+static bool Graph478GrepDownload(const std::wstring& downloadUrl,
+                                 GrepSink& sink, ULONGLONG capBytes,
+                                 std::wstring& status) {
+    Https478Result r;
+    if (!Https478Request(L"GET", downloadUrl, L"", "", 0, r, status, &sink,
+                         capBytes))
+        return false;
+    if (r.code < 200 || r.code >= 300) {
+        status = L"Graph download returned HTTP " + std::to_wstring(r.code);
+        return false;
+    }
     return true;
 }
 
@@ -3130,6 +3989,216 @@ static bool SelfTest477Net(std::wstring& detail) {
                   !Net477IsPrivateIp("8.8.8.8") && !Net477IsPrivateIp("172.32.0.1") &&
                   !Net477IsPrivateIp("not-an-ip"),
               L"private IP check");
+    }
+    // --- 4.78.0: stemming / prefix / fuzzy / compaction / size cap
+    {
+        check(Ci478Stem(L"running") == L"run" &&
+                  Ci478Stem(L"runs") == Ci478Stem(L"run") &&
+                  Ci478Stem(L"ponies") == L"poni" &&
+                  Ci478Stem(L"stopped") == L"stop" &&
+                  Ci478Stem(L"quickly") == L"quick",
+              L"478 stemming-lite");
+        check(Ci478EditDistanceLE(L"kitten", L"sitting", 3) == 3 &&
+                  Ci478EditDistanceLE(L"kitten", L"sitting", 2) == 3 &&
+                  Ci478EditDistanceLE(L"fox", L"fix", 1) == 1,
+              L"478 bounded edit distance");
+        wchar_t tmp[MAX_PATH] = {};
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring dir = std::wstring(tmp) + L"sd478-ci-" +
+                           std::to_wstring(GetCurrentProcessId()) + L"-" +
+                           std::to_wstring(GetTickCount64());
+        Ci477Index idx;
+        check(idx.Open(dir), L"478 CI open");
+        idx.AddOrUpdate(L"C:\\Docs\\run.txt", 1, 10,
+                        L"Running runners run daily. The receiver receives.");
+        idx.AddOrUpdate(L"C:\\Docs\\walk.txt", 2, 10,
+                        L"Walking walkers walk slowly.");
+        Ci477QueryOpts qo;
+        std::vector<UltraRow> hits;
+        check(idx.Query(L"run", qo, hits) && hits.size() == 1 &&
+                  hits[0].name == L"run.txt",
+              L"478 stem query matches running/runners");
+        check(idx.Query(L"walk*", qo, hits) && hits.size() == 1 &&
+                  hits[0].name == L"walk.txt",
+              L"478 prefix query");
+        check(idx.Query(L"~recieve", qo, hits) && hits.size() == 1 &&
+                  hits[0].name == L"run.txt",
+              L"478 fuzzy query (transposed letters)");
+        check(idx.Query(L"~1walk", qo, hits) && hits.size() == 1,
+              L"478 fuzzy explicit bound");
+        check(idx.Query(L"~zzzzz", qo, hits) && hits.empty(),
+              L"478 fuzzy no match");
+        // Compaction drops tombstones and keeps queries working.
+        idx.AddOrUpdate(L"C:\\Docs\\gone.txt", 3, 10, L"ephemeral zebra");
+        idx.Remove(L"C:\\Docs\\gone.txt");
+        check(idx.Stats().tombstones == 1, L"478 tombstone before compact");
+        check(idx.Compact() == 1 && idx.Stats().tombstones == 0 &&
+                  idx.Stats().docs == 2,
+              L"478 compaction");
+        check(idx.Query(L"running", qo, hits) && hits.size() == 1,
+              L"478 query after compaction");
+        check(idx.Stats().diskBytes > 0 && idx.Stats().approxBytes > 0,
+              L"478 stats bytes");
+        // Size cap refuses new docs, allows updates.
+        idx.SetSizeCapBytes(1);
+        check(!idx.AddOrUpdate(L"C:\\Docs\\new.txt", 4, 10, L"brand new doc"),
+              L"478 size cap refuses new doc");
+        check(idx.AddOrUpdate(L"C:\\Docs\\run.txt", 5, 10,
+                              L"Running again today."),
+              L"478 size cap allows update");
+        idx.SetSizeCapBytes(0);
+        // Prefix removal (folder delete).
+        idx.AddOrUpdate(L"C:\\Docs\\Sub\\deep.txt", 6, 10, L"deep zebra");
+        check(idx.RemoveUnderPrefix(L"C:\\Docs\\Sub") == 1 &&
+                  idx.Query(L"zebra", qo, hits) && hits.empty(),
+              L"478 remove under prefix");
+        std::vector<std::wstring> alive;
+        idx.AlivePathsUnder(L"C:\\Docs", alive);
+        check(alive.size() == 2, L"478 alive paths under root");
+        DeleteFileW((dir + L"\\content-index-477.bin").c_str());
+        RemoveDirectoryW(dir.c_str());
+    }
+    // --- 4.78.0: DASL / Graph / device-code / token parsers
+    {
+        std::string dasl = Dav478BuildDaslBody(L"/sites/team", L"a&b<c>");
+        check(dasl.find("basicsearch") != std::string::npos &&
+                  dasl.find("a&amp;b&lt;c&gt;") != std::string::npos &&
+                  dasl.find("<D:href>/sites/team</D:href>") != std::string::npos,
+              L"478 DASL body + escaping");
+        const char* daslXml =
+            "<D:multistatus xmlns:D=\"DAV:\">"
+            "<D:response><D:href>/sites/team/Report%20Q1.docx</D:href>"
+            "<D:propstat><D:prop><D:displayname>Report Q1.docx</D:displayname>"
+            "<D:getcontentlength>777</D:getcontentlength>"
+            "<D:resourcetype/></D:prop>"
+            "<D:status>HTTP/1.1 200 OK</D:status></D:propstat></D:response>"
+            "</D:multistatus>";
+        std::vector<Dav477Entry> entries;
+        check(Dav477ParsePropfind(daslXml, entries) && entries.size() == 1 &&
+                  entries[0].name == L"Report Q1.docx" && entries[0].size == 777,
+              L"478 DASL 207 response parses");
+        OAuth478DeviceCode dc;
+        std::wstring err;
+        check(OAuth478ParseDeviceCode(
+                  "{\"device_code\":\"DC1\",\"user_code\":\"ABCD-EFGH\","
+                  "\"verification_uri\":\"https://microsoft.com/devicelogin\","
+                  "\"expires_in\":900,\"interval\":5}", dc, err) &&
+                  dc.userCode == L"ABCD-EFGH" && dc.intervalSec == 5,
+              L"478 device-code parse");
+        check(!OAuth478ParseDeviceCode(
+                  "{\"error\":\"invalid_client\",\"error_description\":\"bad id\"}",
+                  dc, err) && err == L"bad id",
+              L"478 device-code error parse");
+        OAuth478Tokens tk;
+        check(!OAuth478ParseTokenResponse("{\"error\":\"authorization_pending\"}",
+                                          tk, err) && tk.pending,
+              L"478 token pending");
+        check(!OAuth478ParseTokenResponse("{\"error\":\"slow_down\"}", tk, err) &&
+                  tk.slowDown,
+              L"478 token slow_down");
+        check(OAuth478ParseTokenResponse(
+                  "{\"access_token\":\"AT\",\"refresh_token\":\"RT\","
+                  "\"expires_in\":3599}", tk, err) &&
+                  tk.accessToken == L"AT" && tk.refreshToken == L"RT",
+              L"478 token parse");
+        std::vector<Graph478Hit> ghits;
+        const char* gj =
+            "{\"value\":[{\"hitsContainers\":[{\"hits\":["
+            "{\"summary\":\"s\",\"resource\":{\"id\":\"01A\","
+            "\"name\":\"Report.docx\",\"webUrl\":\"https://x/Report.docx\","
+            "\"size\":12345,\"lastModifiedDateTime\":\"2026-12-01T10:00:00Z\","
+            "\"@microsoft.graph.downloadUrl\":\"https://dl/x?tempauth=abc\","
+            "\"file\":{},\"parentReference\":{\"driveId\":\"d1\","
+            "\"path\":\"/drive/root:/Docs\"}}},"
+            "{\"resource\":{\"id\":\"02B\",\"name\":\"Folder\","
+            "\"webUrl\":\"https://x/Folder\",\"folder\":{}}}]}]}]}";
+        check(Graph478ParseSearchResponse(gj, ghits, err) && ghits.size() == 2 &&
+                  ghits[0].name == L"Report.docx" && ghits[0].size == 12345 &&
+                  ghits[0].downloadUrl.find(L"tempauth") != std::wstring::npos &&
+                  ghits[1].isDir,
+              L"478 Graph search response parse");
+        check(!Graph478ParseSearchResponse(
+                  "{\"error\":{\"code\":\"BadRequest\",\"message\":\"nope\"}}",
+                  ghits, err) && err == L"nope",
+              L"478 Graph error parse");
+        check(Graph478BuildSearchBody(L"a \"b\"", 0, 25)
+                      .find("driveItem") != std::string::npos,
+              L"478 Graph request body");
+    }
+    // --- 4.78.0: remotes / merge dedupe / stale cache / rotate / admin
+    {
+        std::vector<Idx478Remote> rs;
+        Idx478Remote r;
+        r.host = L"192.168.1.5"; r.port = 8977; r.tls = true;
+        r.enabled = false; r.pin = L"AA:BB"; r.token = L"tok|en";
+        rs.push_back(r);
+        std::vector<Idx478Remote> back =
+            Idx478RemotesParse(Idx478RemotesSerialize(rs));
+        check(back.size() == 1 && back[0].host == L"192.168.1.5" &&
+                  back[0].port == 8977 && back[0].tls && !back[0].enabled &&
+                  back[0].token == L"tok|en",
+              L"478 remotes round trip");
+        std::vector<std::wstring> into = { L"a", L"b" };
+        std::vector<std::wstring> extra = { L"b", L"c", L"c" };
+        check(Idx478MergeDedupe(into, extra,
+                                [](const std::wstring& s) { return s; }) == 1 &&
+                  into.size() == 3,
+              L"478 multi-host merge dedupe");
+        long long ts = 0;
+        std::wstring host;
+        std::string json;
+        check(Idx478CacheUnframe(
+                  Idx478CacheFrame(1766000000, L"pc1", "{\"ok\":true}"), ts,
+                  host, json) && ts == 1766000000 && host == L"pc1",
+              L"478 stale cache framing");
+        check(Idx478StaleLabel(L"pc1", L"2026-12-20", 7200)
+                      .find(L"2h old") != std::wstring::npos,
+              L"478 stale label");
+        unsigned char bytes[4] = { 0xde, 0xad, 0xbe, 0xef };
+        check(Idx478TokenFromBytes(bytes, 4) == L"deadbeef" &&
+                  Idx478TokenLooksValid(L"abcdefghijkl") &&
+                  !Idx478TokenLooksValid(L"short"),
+              L"478 token rotate formatting/validation");
+        check(Idx478FingerprintEq(L"AA:BB:cc", L"aabbcc") &&
+                  !Idx478FingerprintEq(L"", L"aa"),
+              L"478 fingerprint pin compare");
+        std::string path;
+        std::wstring q;
+        std::string tok;
+        bool content = false;
+        check(Idx478ParseTarget("/index/search?q=hi&token=t&content=1", path, q,
+                                tok, content) &&
+                  path == "/index/search" && content && q == L"hi",
+              L"478 content target parse");
+        check(Idx478ParseTarget("/admin?token=t", path, q, tok, content) &&
+                  path == "/admin" && !content,
+              L"478 admin target parse");
+        check(!Idx478ParseTarget("/etc/passwd?token=t", path, q, tok, content),
+              L"478 target reject");
+        check(Idx478FormToken("x=1&token=a%20b") == "a b",
+              L"478 rotate form token");
+        std::vector<Idx478ClientSeen> clients;
+        Idx478ClientSeen c;
+        c.ip = L"10.0.0.2<script>"; c.queries = 3; c.lastKind = L"name";
+        clients.push_back(c);
+        std::string html = Idx478AdminHtml(L"PC<1>", 8975, true, true,
+                                           L"AA:BB", clients, L"tok\"en");
+        check(html.find("<script>") == std::string::npos &&
+                  html.find("/admin/rotate") != std::string::npos,
+              L"478 admin page escaping");
+        Ci478ExtOpts eo;
+        check(Ci478ClassifyExt(L".pdf", eo) == Ci478ExtDoc &&
+                  Ci478ClassifyExt(L".zip", eo) == Ci478ExtNone,
+              L"478 ext classification defaults");
+        eo.archives = true;
+        check(Ci478ClassifyExt(L".zip", eo) == Ci478ExtArchive,
+              L"478 ext classification archives opt-in");
+        std::vector<Ci478WatchEvent> ev = {
+            { 1, L"C:\\a.txt" }, { 2, L"c:\\A.txt" }, { 2, L"C:\\b.txt" },
+            { 1, L"C:\\b.txt" }, { 3, L"C:\\c.txt" }, { 3, L"C:\\c.txt" } };
+        std::vector<Ci478WatchEvent> co = Ci478CoalesceWatch(ev);
+        check(co.size() == 2 && co[0].action == 3,
+              L"478 watcher coalesce");
     }
     detail = L"477net: " + std::to_wstring(checks - fails) + L"/" +
              std::to_wstring(checks) + L" checks passed";
