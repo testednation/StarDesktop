@@ -1824,7 +1824,7 @@ static bool UltraGrepFileEx(const std::wstring& path, const std::wstring& needle
                                         outSnippet, matchWhere);
     if (ext == L".cab" || ext == L".7z" || ext == L".rar" ||
         ext == L".tar" || ext == L".gz" || ext == L".tgz" ||
-        ext == L".xz" || ext == L".txz" || ext == L".bz2")
+        ext == L".xz" || ext == L".txz" || ext == L".bz2" || ext == L".tbz2")
         return UltraGrepArchive477(path, needle, opts, outLine, outSnippet,
                                    matchWhere);
     // Plain file: chunked streaming scan at any size. The GrepSink handles
