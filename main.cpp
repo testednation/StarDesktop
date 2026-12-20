@@ -10366,7 +10366,7 @@ static const LCmd g_lcmds[] = {
     { L"tweaks", L"", L"Instant Windows toggles (Extensions, Hidden, Dark mode, Mouse accel, God Mode)", LC_LIST },
     { L"drop", L"[file]", L"StarDrop Radar: LocalSend v2 LAN discovery/transfer + QR Web Drop + Ctrl+V send", LC_ACT },
     { L"share", L"[file]", L"Instant LAN QR file share & phone browser upload/download server (:8974)", LC_ACT },
-    { L"airbridge", L"[on|off|status|pin|room|flyout]", L"AirBridge room: PIN vault, clipboard sync, peer chat, drag-drop flyout (:8974)", LC_ACT },
+    { L"airbridge", L"[on|off|status|pin|room|flyout|pwa|push|mdns|cert|service]", L"AirBridge room: PIN vault, clipboard sync, peer chat, PWA/push, drag-drop flyout (:8974)", LC_ACT },
     { L"relay", L"[add <src> <folder|peer> <dst>]", L"Auto-forward incoming StarDrop files to a folder or peer", LC_LIST },
     { L"portcheck", L"<host:port>", L"Check TCP port reachability & connect latency in ms", LC_LIST },
     { L"perf", L"", L"Open live Performance Profiler HUD (search ms, paint us, RAM, handles, compact)", LC_ACT },
@@ -10375,9 +10375,10 @@ static const LCmd g_lcmds[] = {
     { L"ultrasearch", L"[query]", L"Open UltraSearch all-drives search (boolean, chips, regex, content in ZIP/Office/PDF, duplicates, export)", LC_ACT },
     { L"ultrafind", L"[text]", L"Open UltraFind full-file content grep window with line numbers & match snippets", LC_ACT },
     { L"ftpsearch", L"[ftps://]host[/root] [query] [content:text]", L"Search an FTP/FTPS server by name/content (results merge into UltraSearch)", LC_ACT },
-    { L"davsearch", L"<url> [query] [content:text]", L"Search a WebDAV / SharePoint library by name/content (results merge into UltraSearch)", LC_ACT },
-    { L"contentindex", L"[on|off|rebuild|status|roots]", L"Opt-in full-text content index merged into content search", LC_ACT },
-    { L"indexserver", L"[on|off|token|remote]", L"Central LAN filename-index server / remote index merging (token, LAN-only)", LC_ACT },
+    { L"davsearch", L"<url> [query] [content:text] | auth", L"Search a WebDAV / SharePoint library by name/content, DASL SEARCH + PROPFIND fallback (results merge into UltraSearch)", LC_ACT },
+    { L"graphsearch", L"[query] [content:text] | auth | clientid <id> | tenant <t> | status | signout", L"Microsoft Graph (OneDrive/SharePoint) search via OAuth device code", LC_ACT },
+    { L"contentindex", L"[on|off|rebuild|status|roots|docs|archives|exts|watch|cap|compact]", L"Opt-in full-text content index (live watcher, stemming/prefix/fuzzy) merged into content search", LC_ACT },
+    { L"indexserver", L"[on|off|token|remotes|tls|content|admin|rotate]", L"Central LAN index server / multi-host remote merging, optional TLS + shared full-text (token, LAN-only)", LC_ACT },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
@@ -10472,6 +10473,7 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"uf" || w == L"grep" || w == L"findtext") return L"ultrafind";
     if (w == L"ftp" || w == L"ftps") return L"ftpsearch";
     if (w == L"webdav" || w == L"sharepoint" || w == L"dav") return L"davsearch";
+    if (w == L"graph" || w == L"onedrive") return L"graphsearch";
     if (w == L"fulltext" || w == L"ftindex") return L"contentindex";
     if (w == L"datacentral" || w == L"centralindex") return L"indexserver";
     return w;
@@ -12901,6 +12903,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
     }
     if (n == L"ftpsearch") { Ftp477Command(a, false); return; }
     if (n == L"davsearch") { Dav477Command(a); return; }
+    if (n == L"graphsearch") { GraphSearch478Command(a); return; }
     if (n == L"contentindex") { ContentIndex477Command(a); return; }
     if (n == L"indexserver") { IndexServer477Command(a); return; }
     if (n == L"ultrasearch") { OpenUltraSearch(Trim(a), L""); return; }
@@ -42336,15 +42339,15 @@ static int RunSelfTest() {
                 L"");
     }
 
-    STAdd(L"4.77.0 Formats, Network Search, Indexes & AirBridge Realtime");
+    STAdd(L"4.78.0 Formats, Network Search, Indexes & AirBridge PWA/Service");
     {
         std::wstring d1, d2, d3;
         bool fmtOk = SelfTest477Formats(d1);
-        STCheck(fmtOk, L"4.77.0 PDF ObjStm/RC4/AES-128, legacy Office CFB, CAB/7z/RAR/TAR/GZ/XZ content grep", d1);
+        STCheck(fmtOk, L"4.78.0 PDF AES-256 R5/R6+LZW+Type3, BZip2/LZX/BCJ/BCJ2/7zAES, multi-gzip, XZ-BCJ content grep", d1);
         bool netOk = SelfTest477Net(d2);
-        STCheck(netOk, L"4.77.0 FTP/WebDAV parsers, PDF export, content index, central index JSON/token", d2);
+        STCheck(netOk, L"4.78.0 content-index stemming/prefix/fuzzy/compact, central multi-host/TLS-cache, Graph/DASL/device-code parsers", d2);
         bool abOk = SelfTest477AirBridge(d3);
-        STCheck(abOk, L"4.77.0 WebSocket RFC6455 codec, drag-start heuristic, hub customization", d3);
+        STCheck(abOk, L"4.78.0 PWA/WebPush VAPID+aes128gcm, drag-v2, SAN cert, mDNS, extension tokens", d3);
         // PDF export round-trip through our own PDF extractor.
         UltraRow rr; rr.name = L"PdfExportNeedle477.txt"; rr.dir = L"C:\\Docs";
         rr.fullPath = L"C:\\Docs\\PdfExportNeedle477.txt"; rr.ext = L"txt"; rr.size = 1234;
@@ -42419,6 +42422,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     const wchar_t* cmdLine = GetCommandLineW();
     if (wcsstr(cmdLine, L"--self-test") != nullptr) return RunSelfTest();     // before anything else: never touches the shell
     if (wcsstr(cmdLine, L"--probe") != nullptr) return RunProbe();           // the child RunSelfTest starts
+    if (wcsstr(cmdLine, L"--airbridge-service") != nullptr) return AirBridge478ServiceMain();  // 4.78.0: opt-in Windows service host (never auto-installed)
     g_isChild = wcsstr(cmdLine, L"--child") != nullptr;
     if (!g_isChild && !FindWindowW(L"Shell_TrayWnd", nullptr) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && RegGetDword(L"ShiftAlt", 1) && ShellRegisteredOurs()) {
         LogNote(L"Shift held at start: starting the alternate shell instead of StarDesktop");      // escape hatch when StarDesktop is the default shell
