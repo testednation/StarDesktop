@@ -8,27 +8,31 @@
   <strong>A fast, zero-dependency replacement Windows shell written in pure C++ (Win32 + GDI+).</strong><br>
   Real shell desktop icons, customizable taskbars, 7 Start menu styles, native NTFS MFT instant search, Launchpad, Mission Control, Dynamic Island, floating glass widgets, and built-in system utilities — all in a single executable.
 </p>
-![StarDesktop UltraSearch & UltraFind](screenshots/stardesktop-4.77.0.png)
-
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0"><img src="https://img.shields.io/badge/release-v4.77.0-blue?style=flat-square" alt="Release v4.75.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0"><img src="https://img.shields.io/badge/release-v4.78.0-blue?style=flat-square" alt="Release v4.75.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License"></a>
 </p>
 
+![StarDesktop UltraSearch](screenshots/stardesktop-4.77.0.png)
+
+<p align="center"><em>StarDesktop 4.77.0 UltraSearch (captured under Wine).</em></p>
+
 ---
 
-## Download (`v4.77.0`)
+## Download (`v4.78.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.77.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `497d227c49ae92b52999131cfe2a6329bc31824de8f87dc9e5111259c0051226` |
-| [`StarDesktop-Portable-4.77.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `efb8e3270fec1c83b4b914e1f02f642e30809ef3a855e0d5a95e3a41b0195d9f` |
+| [`StarDesktop-Setup-4.78.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `cedbcfaefe299298c11de4a89a3d2c9009fe00e314bc9db81258ef6eb0b39e08` |
+| [`StarDesktop-Portable-4.78.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `9d21b889eecbfa48b5c78971324e877dbe9b4a9f0ec6a25e6b187ec760f68900` |
+| [`StarDesktop-Portable-x86-4.78.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `29884855753c412c9434610d47219788ac5574f5c328089c72061d19b7a47188` |
+| [`StarDesktop-AirBridge-Extension-4.78.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `39ef8ebfb7911a3988287e70e9cb60b1e9b90d2a7c23f0767e27ba1518c15368` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -43,6 +47,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **macOS-Style Smooth Virtual Desktops / Spaces (`4.72`):**
   - **60 FPS Horizontal Slide Transition & Floating Glass Space HUD (`Win+Ctrl+Left/Right/1..9`, `Win+Ctrl+D`, `Win+Ctrl+F4`, `:space`):** Freezes the outgoing Space before swapping underneath for zero flicker, glides smoothly with a 24 px dark gutter and cubic ease-out deceleration, displays a translucent floating glass Space Indicator Pill HUD, and supports 260 ms debounced horizontal wheel/trackpad gestures.
   - **Full Per-Space Isolation:** Every Space keeps its own independent wallpaper (image + fit mode, solid colour, 2-colour gradient, or procedural Live Wallpaper), accent colour, floating glass widgets (`desk=<n|all>`), docked Widget Panel toggle, Sticky Notes, desktop icon visibility (clean minimalist Spaces), desktop page, owned popup/dialog tracking, and Space-Aware ExtraDock refresh.
+- **Next Parity Slice (`4.78`):** PDF AES-256 R5/R6 + LZW + Type3, BZip2/CAB-LZX/7z BCJ/BCJ2/AES archive grep, live-watcher content index with stemming/prefix/fuzzy, central-index TLS/full-text/multi-host, `:graphsearch` Graph device-code + DASL; AirBridge PWA + Web Push, drag-v2, SAN cert + mDNS, optional Windows service, MV3 Chrome extension. Honest matrices: [`docs/search-parity.md`](docs/search-parity.md), [`docs/airbridge.md`](docs/airbridge.md).
 - **Next Parity Slice (`4.77`):** PDF object streams + RC4/AES-128 decryption, legacy .doc/.xls/.ppt content search, CAB/7z/RAR/TAR/GZ/XZ archive grep, `:ftpsearch` FTP/FTPS + `:davsearch` WebDAV/SharePoint search merging into UltraSearch, PDF export, opt-in `:contentindex` full-text index, `:indexserver` central LAN index; AirBridge WebSocket realtime, drag-start flyout, hub customization + Ctrl+K palette, opt-in autostart + HTTPS. Honest matrices: [`docs/search-parity.md`](docs/search-parity.md), [`docs/airbridge.md`](docs/airbridge.md).
 - **Live Walk-Volume Tail, Streaming Containers, PDF ToUnicode & Bulk Ops (`4.76`):** FAT/exFAT/network/UNC roots update live via `ReadDirectoryChangesW` (overflow = targeted rescan, notification-less shares = periodic rescan); content search streams containers/entries of any size (no 64/32/512 MB caps, zip-bomb guards only); PDF subset fonts decode through `/ToUnicode` CMaps; Ctrl/Shift/Ctrl+A multi-select with bulk copy/move/rename-pattern/recycle, progress/cancel, collision prompt and undo; saved searches, `not:<text>` negative content search, RTF/XLSX export.
 - **AirBridge room (4.76.0)** — `:airbridge on` turns StarDrop into a PIN-protected LAN room: browser vault with folder upload/previews/bulk ZIP, clipboard sync, peer chat/ping, QR pairing, and a drag-and-drop flyout (drop on a peer or the room vault). Clean-room from [ursishant/airbridge](https://github.com/ursishant/airbridge) (Apache-2.0) feature list; see `docs/airbridge.md` for the honest parity matrix and threat model.
