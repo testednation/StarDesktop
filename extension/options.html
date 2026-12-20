@@ -1,0 +1,48 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>StarDesktop AirBridge — pairing</title>
+<style>
+  body { max-width: 560px; margin: 24px auto; padding: 0 16px; background: #0d1117;
+         color: #f0f6fc; font-family: -apple-system, "Segoe UI", Roboto, sans-serif; }
+  h1 { font-size: 20px; color: #58a6ff; }
+  .card { background: #161b22; border: 1px solid #30363d; border-radius: 14px; padding: 16px; }
+  label { display: block; margin: 12px 0 4px; color: #8b949e; font-size: 13px; }
+  input { width: 100%; box-sizing: border-box; padding: 9px; border-radius: 10px;
+          border: 1px solid #30363d; background: #0d1117; color: #f0f6fc; font-size: 14px; }
+  button { margin: 14px 8px 0 0; padding: 9px 16px; border: 0; border-radius: 10px;
+           background: #238636; color: #fff; font-size: 14px; cursor: pointer; }
+  button.alt { background: #21262d; color: #f0f6fc; }
+  .muted { color: #8b949e; font-size: 13px; }
+  #status { min-height: 20px; margin-top: 12px; }
+  code { color: #58a6ff; }
+</style>
+</head>
+<body>
+<h1>StarDesktop AirBridge pairing</h1>
+<div class="card">
+  <p class="muted">On the host PC run <code>:airbridge on</code> (and set a PIN with
+  <code>:airbridge pin 1234</code>). Enter the room address shown by
+  <code>:airbridge status</code>, e.g. <code>192.168.1.50</code> or
+  <code>http://airbridge.local:8974</code> (mDNS on). Pairing exchanges the PIN for a
+  30-day token stored only in this browser; the room stays LAN-only.</p>
+  <label for="roomUrl">Room address</label>
+  <input id="roomUrl" placeholder="192.168.1.50" autocomplete="off">
+  <label for="pin">Room PIN (blank if none)</label>
+  <input id="pin" inputmode="numeric" maxlength="4" placeholder="----" autocomplete="off">
+  <label for="name">Device name shown in the room</label>
+  <input id="name" placeholder="Chrome extension" autocomplete="off">
+  <div>
+    <button id="pair">Pair</button>
+    <button id="unpair" class="alt">Unpair</button>
+  </div>
+  <div id="status" class="muted"></div>
+  <p class="muted">Re-pair after the host room restarts (tokens are per-boot) or if the
+  host kicks this device. HTTPS rooms (<code>https://…:8976</code>) need the certificate
+  accepted/installed first — see <code>/cert</code> on the room.</p>
+</div>
+<script src="api.js"></script>
+<script src="options.js"></script>
+</body>
+</html>
