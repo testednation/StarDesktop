@@ -10,6 +10,9 @@
 // See docs/airbridge.md. Honest labels: drag detection and find-my-phone are
 // Partial (heuristic / browser-tab limits); HTTPS is Partial (self-signed,
 // unverified on real hardware until smoke-tested).
+// 4.78.0 (feat_v478_airbridge.h, included at the end of this file): PWA +
+// Web Push, drag-evidence v2, SAN cert + /cert download, mDNS, service host
+// mode, Chrome extension token API.
 // ============================================================================
 #pragma comment(lib, "secur32.lib")   // Schannel SSPI (MSVC; MinGW: -lsecur32)
 #pragma comment(lib, "crypt32.lib")   // cert store / self-signed cert (MinGW: -lcrypt32)
@@ -257,33 +260,53 @@ struct Ab477WsParser {
 };
 
 // ---- drag-start heuristic (pure decision, self-tested) ----------------------
-// Partial by nature: Windows has no public "OLE drag started" event. We show
-// the flyout when the left button has been held and moved past a threshold
-// AND there is positive drag evidence: the shell drag-image window
-// (SysDragImage, used by Explorer/IDragSourceHelper) is visible, or the drag
-// started on an allowlisted file surface (Explorer/desktop/StarDesktop
-// desktop/file dialog) away from the caption with a non-text cursor.
+// Partial by nature: Windows has no public "OLE drag started" event, and UIA
+// Drag-pattern events (UIA_Drag_DragStartEventId) are only raised by elements
+// implementing the Drag pattern (mostly XAML/UWP) — Explorer file surfaces do
+// not raise them, so UIA cannot detect the drags that matter here.
+// 4.78 evidence v2 (gathered by Ab477DragGather in feat_v478_airbridge.h):
+// registered drag-image window classes, layered/transparent drag-image-like
+// windows at the cursor, cursor-shape transition mid-drag (OLE no-drop/copy
+// feedback), source exe/class user allow+deny lists, and a file-surface vs
+// generic-container split. Generic containers (Explorer frame, file dialog)
+// alone no longer suffice: they need OLE cursor feedback plus distance, which
+// cuts false positives from window/tab/text drags starting in those frames.
 enum Ab477CursorKind { AB477_CUR_ARROW = 0, AB477_CUR_IBEAM = 1, AB477_CUR_NODROP = 2,
-                       AB477_CUR_SIZE = 3, AB477_CUR_OTHER = 4 };
+                       AB477_CUR_SIZE = 3, AB477_CUR_OTHER = 4, AB477_CUR_HAND = 5 };
 struct Ab477DragInputs {
     bool buttonDown = false;
     int movedPx = 0;
     long long heldMs = 0;
-    bool dragImage = false;          // SysDragImage window visible
-    bool sourceAllowlisted = false;  // Explorer/desktop/dialog file surface
+    bool dragImage = false;          // known drag-image window class visible
+    bool layeredDragImage = false;   // layered+transparent+toolwindow at cursor
+    bool sourceAllowlisted = false;  // file surface OR generic container
+    bool sourceFileSurface = false;  // control that starts CF_HDROP drags
+    bool sourceUserAllowed = false;  // :airbridge dragapps allow match
+    bool sourceDenied = false;       // never-list or dragapps deny match
     bool onCaption = false;          // drag began on title bar / window frame
     int cursorKind = AB477_CUR_ARROW;
+    bool cursorTransition = false;   // cursor shape changed mid-drag (OLE feedback)
     bool flyoutVisible = false;
     bool alreadyShownThisDrag = false;
 };
 static bool Ab477DragDecision(const Ab477DragInputs& in) {
     if (!in.buttonDown || in.alreadyShownThisDrag || in.flyoutVisible) return false;
     if (in.movedPx < 24 || in.heldMs < 200) return false;
-    if (in.onCaption) return false;
+    if (in.onCaption || in.sourceDenied) return false;
     if (in.cursorKind == AB477_CUR_IBEAM || in.cursorKind == AB477_CUR_SIZE) return false;
-    if (in.dragImage) return true;
-    if (in.sourceAllowlisted && in.cursorKind == AB477_CUR_NODROP) return true;
-    if (in.sourceAllowlisted && in.movedPx >= 64 && in.heldMs >= 450) return true;
+    if (in.dragImage) return true;   // strongest evidence: shell/app drag image
+    bool oleFeedback = in.cursorKind == AB477_CUR_NODROP || in.cursorTransition;
+    if (in.sourceUserAllowed && (oleFeedback || (in.movedPx >= 64 && in.heldMs >= 450)))
+        return true;
+    if (in.layeredDragImage && (in.sourceFileSurface || oleFeedback)) return true;
+    if (in.sourceFileSurface && oleFeedback) return true;
+    if (in.sourceFileSurface && in.movedPx >= 96 && in.heldMs >= 700 &&
+        in.cursorKind != AB477_CUR_HAND) return true;   // long file-surface drag
+    // Generic container only (Explorer frame / dialog root): demand OLE
+    // cursor feedback AND real distance — window moves and tab drags that
+    // merely start inside these frames stay quiet.
+    if (in.sourceAllowlisted && !in.sourceFileSurface && oleFeedback &&
+        in.movedPx >= 64 && in.heldMs >= 350) return true;
     return false;
 }
 
@@ -387,14 +410,16 @@ static void Ab477WsHandleMessage(const std::shared_ptr<Ab477WsClient>& c, const 
         long long seq = m.seq;
         LeaveCriticalSection(&g_abCs);
         if (ping && to == "host") {
-            Beep(880, 220); Beep(1174, 260);
-            TipShow(L"AirBridge ping", StFromUtf8(fromName) + L" pinged this PC.", 0, false, nullptr, 0, nullptr);
+            if (!Ab478ServiceMode()) { Beep(880, 220); Beep(1174, 260); }
+            AbTip(L"AirBridge ping", StFromUtf8(fromName) + L" pinged this PC.", 0, false, nullptr, 0, nullptr);
         }
         std::string ev = std::string("{\"type\":\"") + (ping ? "ping" : "chat") + "\",\"seq\":" +
             std::to_string(seq) + ",\"from\":\"" + JsonEsc(fromName) + "\",\"to\":\"" + JsonEsc(to) +
             "\",\"ping\":" + (ping ? "true" : "false") + ",\"text\":\"" + JsonEsc(text) + "\"}";
         Ab477Broadcast(ev, to.empty() ? "" : to);
         if (!to.empty() && to != c->devId) Ab477Broadcast(ev, c->devId.empty() ? "host" : c->devId);
+        if (ping && !to.empty() && to != "host")
+            Ab478PushToDevice(to, "AirBridge ping", fromName + " pinged you", false);
         return;
     }
     if (type == "clip") {
@@ -521,7 +546,8 @@ static std::string Ab477StateJsonExtra(bool isHost, const std::string& devId) {
            ",\"ws\":true,\"https\":" + std::string(g_ab477Set.https ? "true" : "false") +
            ",\"dragflyout\":" + std::string(g_ab477Set.dragFlyout ? "true" : "false") +
            ",\"hub\":{\"accent\":\"" + Ab477HexColor(th.accent) + "\",\"theme\":\"" +
-           (th.light ? "light" : "dark") + "\",\"confetti\":" + (th.confetti ? "true" : "false") + "}";
+           (th.light ? "light" : "dark") + "\",\"confetti\":" + (th.confetti ? "true" : "false") + "}" +
+           Ab478StateJsonExtra();
 }
 static std::wstring Ab477StatusExtra() {
     Ab477EnsureSettings();
@@ -552,7 +578,11 @@ static int Ab477FindPhone(const std::string& toDev) {
     int sent = 0;
     for (auto& c : snap)
         if (c->devId == toDev && Ab477WsSendFrame(c, 1, "{\"type\":\"findphone\",\"from\":\"Host\"}")) sent++;
-    if (sent == 0) {   // polling fallback: ordinary ping the tab will pick up
+    if (sent == 0) {
+        // Web Push next: rings the installed PWA even with the tab closed.
+        // Polling ping below remains for devices without a subscription.
+        Ab478PushToDevice(toDev, "Find my phone",
+                          "The host is ringing this device", true);
         EnterCriticalSection(&g_abCs);
         AbChatMsg m; m.seq = ++g_abChatSeq; m.from = ""; m.to = toDev; m.ping = true;
         m.text = "find-my-phone";
@@ -575,7 +605,7 @@ static void Ab477OnTransferComplete(const std::wstring& name, const std::string&
     g_ab477ConfettiStart = GetTickCount64();
     if (g_abFlyWnd && IsWindowVisible(g_abFlyWnd)) InvalidateRect(g_abFlyWnd, nullptr, FALSE);
     if (toast)
-        TipShow(L"AirBridge transfer complete", name + L" is in the room vault.", 0, false, nullptr, 0, nullptr);
+        AbTip(L"AirBridge transfer complete", name + L" is in the room vault.", 0, false, nullptr, 0, nullptr);
 }
 static void Ab477FlyoutPaintExtra(Graphics& g, RECT rc) {
     ULONGLONG start = g_ab477ConfettiStart;
@@ -624,7 +654,7 @@ static void AirBridge477MaybeAutostart() {
     Ab477EnsureSettings();
     if (!g_ab477Set.autostart || AirBridgeRunning()) return;
     AirBridgeStart();
-    TipShow(L"AirBridge autostart", L"Room server is on at " + AbRoomUrl() +
+    AbTip(L"AirBridge autostart", L"Room server is on at " + AbRoomUrl() +
             (g_abSet.pin.empty() ? L" (no PIN set)" : L" (PIN required)") +
             L". :airbridge off stops it.", 0, false, nullptr, 0, nullptr);
 }
@@ -632,7 +662,7 @@ static void AirBridge477MaybeAutostart() {
 // ---- :airbridge 4.77 subcommands (called from AirBridgeCommand) -------------
 static bool Ab477Command(const std::wstring& low, const std::wstring& arg) {
     Ab477EnsureSettings();
-    auto tip = [](const std::wstring& t) { TipShow(L"AirBridge", t, 0, false, nullptr, 0, nullptr); };
+    auto tip = [](const std::wstring& t) { AbTip(L"AirBridge", t, 0, false, nullptr, 0, nullptr); };
     auto starts = [&](const wchar_t* p) { return low.compare(0, wcslen(p), p) == 0; };
     auto rest = [&](size_t n) { return Trim(arg.substr(n)); };
     auto restLow = [&](size_t n) { return Lower(rest(n)); };
@@ -741,15 +771,18 @@ static bool Ab477Command(const std::wstring& low, const std::wstring& arg) {
         if (id.empty()) { tip(L"No device named that. :airbridge status lists devices."); return true; }
         int sent = Ab477FindPhone(id);
         tip(sent > 0 ? L"Ringing " + who + L" now (WebSocket push)."
-                     : L"No live connection for " + who + L" — queued a ping for its next poll. The room tab must be open; iOS Safari cannot vibrate.");
+                     : L"No live connection for " + who + L" — sent Web Push (if subscribed) and queued a ping for its next poll. iOS needs the Home Screen app for push and cannot vibrate.");
         return true;
     }
     if (low == L"hub") {
         tip(L"Hub customization: :airbridge accent #rrggbb|reset · theme dark|light · confetti on|off · "
-            L"room <name> · dragflyout on|off · autostart on|off|windows · https on|off|qr · find <name>. "
+            L"room <name> · dragflyout on|off · dragapps allow|deny|list · autostart on|off|windows · "
+            L"https on|off|qr · cert · pwa · mdns on|off · push status|test <name> · "
+            L"service install [auto]|uninstall|start|stop|status · find <name>. "
             L"The web UI hub card and Ctrl+K palette do the same from a browser (host browser persists room-wide).");
         return true;
     }
+    if (Ab478Command(low, arg)) return true;   // 4.78: mdns/dragapps/service/push/cert/pwa
     return false;
 }
 
@@ -801,6 +834,7 @@ static DWORD WINAPI Ab477DragThread(LPVOID) {
     g_ab477DragThreadId = GetCurrentThreadId();
     HHOOK hook = nullptr;
     bool shownThisDrag = false;
+    HCURSOR firstCursor = nullptr;   // cursor at drag start (transition evidence)
     ULONGLONG lastEval = 0, cooldownUntil = 0;
     while (AirBridgeRunning()) {
         Ab477EnsureSettings();
@@ -819,6 +853,7 @@ static DWORD WINAPI Ab477DragThread(LPVOID) {
         while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
             hadMsg = true;
             if (msg.message == AB477_TM_UP) {
+                firstCursor = nullptr;
                 if (shownThisDrag && g_abFlyWnd && IsWindowVisible(g_abFlyWnd) && g_abFlyHover == -2)
                     ShowWindow(g_abFlyWnd, SW_HIDE);   // released away from any zone
                 shownThisDrag = false;
@@ -836,48 +871,8 @@ static DWORD WINAPI Ab477DragThread(LPVOID) {
                 in.heldMs = (long long)(GetTickCount64() - g_ab477DownTick);
                 in.flyoutVisible = g_abFlyWnd && IsWindowVisible(g_abFlyWnd);
                 in.alreadyShownThisDrag = shownThisDrag;
-                HWND dragImg = FindWindowW(L"SysDragImage", nullptr);
-                in.dragImage = dragImg && IsWindowVisible(dragImg);
-                HWND src = WindowFromPoint(down);
-                HWND root = src ? GetAncestor(src, GA_ROOT) : nullptr;
-                wchar_t cls[128] = {}, rootCls[128] = {};
-                if (src) GetClassNameW(src, cls, 128);
-                if (root) GetClassNameW(root, rootCls, 128);
-                static const wchar_t* const kSrc[] = {
-                    L"CabinetWClass", L"ExploreWClass", L"Progman", L"WorkerW",
-                    L"StarDesktopDesktop", L"#32770", L"DirectUIHWND", L"SysListView32",
-                    L"SHELLDLL_DefView", L"SysTreeView32"
-                };
-                static const wchar_t* const kNever[] = {
-                    L"StarDesktopTaskbar", L"StarDesktopStartMenu", L"StarDesktopAirFlyout",
-                    L"Shell_TrayWnd", L"Shell_SecondaryTrayWnd"
-                };
-                bool never = Ab477ClassIs(rootCls, kNever, sizeof(kNever) / sizeof(kNever[0])) ||
-                             (root && root == g_abFlyWnd);
-                in.sourceAllowlisted = !never &&
-                    (Ab477ClassIs(cls, kSrc, sizeof(kSrc) / sizeof(kSrc[0])) ||
-                     Ab477ClassIs(rootCls, kSrc, sizeof(kSrc) / sizeof(kSrc[0])));
-                if (root && !never) {
-                    DWORD_PTR hit = 0;
-                    if (SendMessageTimeoutW(root, WM_NCHITTEST, 0,
-                                            MAKELPARAM(down.x, down.y),
-                                            SMTO_ABORTIFHUNG | SMTO_BLOCK, 20, &hit))
-                        in.onCaption = hit == HTCAPTION || hit == HTSYSMENU ||
-                                       hit == HTMINBUTTON || hit == HTMAXBUTTON || hit == HTCLOSE;
-                }
-                CURSORINFO ci = { sizeof(ci) };
-                if (GetCursorInfo(&ci) && ci.hCursor) {
-                    if (ci.hCursor == LoadCursorW(nullptr, IDC_IBEAM)) in.cursorKind = AB477_CUR_IBEAM;
-                    else if (ci.hCursor == LoadCursorW(nullptr, IDC_NO)) in.cursorKind = AB477_CUR_NODROP;
-                    else if (ci.hCursor == LoadCursorW(nullptr, IDC_SIZEALL) ||
-                             ci.hCursor == LoadCursorW(nullptr, IDC_SIZENWSE) ||
-                             ci.hCursor == LoadCursorW(nullptr, IDC_SIZENESW) ||
-                             ci.hCursor == LoadCursorW(nullptr, IDC_SIZEWE) ||
-                             ci.hCursor == LoadCursorW(nullptr, IDC_SIZENS)) in.cursorKind = AB477_CUR_SIZE;
-                    else if (ci.hCursor == LoadCursorW(nullptr, IDC_ARROW)) in.cursorKind = AB477_CUR_ARROW;
-                    else in.cursorKind = AB477_CUR_OTHER;
-                }
-                if (!never && Ab477DragDecision(in)) {
+                Ab477DragGather(in, down, cur, firstCursor);   // 4.78 evidence v2
+                if (Ab477DragDecision(in)) {   // sourceDenied covers the never-list
                     shownThisDrag = true;
                     if (g_taskbar) PostMessageW(g_taskbar, WM_APP_AIRFLYOUT, 0, 0);
                 }
@@ -934,7 +929,11 @@ static bool Ab477EnsureCert() {
                                      CERT_SYSTEM_STORE_CURRENT_USER, L"MY");
     if (!store) { g_ab477HttpsErr = L"cannot open CurrentUser\\My cert store"; return false; }
     // Reuse an unexpired StarDesktop AirBridge cert with a private key.
+    // 4.78: prefer one whose SANs cover the current LAN IP + airbridge.local;
+    // a pre-4.78 cert without SANs is kept only as fallback if creating a
+    // SAN cert fails.
     PCCERT_CONTEXT found = nullptr;
+    PCCERT_CONTEXT fallback = nullptr;
     PCCERT_CONTEXT it = nullptr;
     while ((it = CertEnumCertificatesInStore(store, it)) != nullptr) {
         wchar_t subj[256] = {};
@@ -943,9 +942,12 @@ static bool Ab477EnsureCert() {
         bool hasKey = CertGetCertificateContextProperty(it, CERT_KEY_PROV_INFO_PROP_ID, nullptr, &cb) && cb > 0;
         if (hasKey && wcsstr(subj, L"StarDesktop AirBridge") &&
             CertVerifyTimeValidity(nullptr, it->pCertInfo) == 0) {
-            found = CertDuplicateCertificateContext(it);
-            CertFreeCertificateContext(it);
-            break;
+            if (Ab478CertHasSans(it)) {
+                found = CertDuplicateCertificateContext(it);
+                CertFreeCertificateContext(it);
+                break;
+            }
+            if (!fallback) fallback = CertDuplicateCertificateContext(it);
         }
     }
     if (!found) {
@@ -953,43 +955,62 @@ static bool Ab477EnsureCert() {
         if (!CertStrToNameW(X509_ASN_ENCODING, L"CN=StarDesktop AirBridge", CERT_X500_NAME_STR,
                             nullptr, nameBuf, &nameCb, nullptr)) {
             g_ab477HttpsErr = L"cannot encode certificate subject";
-            CertCloseStore(store, 0); return false;
+            if (fallback) { found = fallback; fallback = nullptr; }
+            else { CertCloseStore(store, 0); return false; }
+        } else {
+            CERT_NAME_BLOB subject = { nameCb, nameBuf };
+            // SAN extension (LAN IP, hostname, airbridge.local, localhost).
+            // Key container is named per SAN set so a DHCP IP change creates a
+            // fresh keypair instead of clobbering the previous cert's key.
+            std::string sanEncoded = Ab478BuildSanExtension();
+            std::wstring container = L"StarDesktopAirBridge";
+            if (!sanEncoded.empty())
+                container += L"-" + StFromUtf8(AbHex(AbSha256Raw(sanEncoded)).substr(0, 8));
+            CRYPT_KEY_PROV_INFO kpi = {};
+            kpi.pwszContainerName = (LPWSTR)container.c_str();
+            kpi.pwszProvName = (LPWSTR)MS_ENHANCED_PROV_W;
+            kpi.dwProvType = PROV_RSA_FULL;
+            kpi.dwKeySpec = AT_KEYEXCHANGE;
+            CRYPT_ALGORITHM_IDENTIFIER sigAlg = {};
+            sigAlg.pszObjId = (LPSTR)szOID_RSA_SHA256RSA;
+            SYSTEMTIME start, end;
+            GetSystemTime(&start); end = start; end.wYear += 5;
+            CERT_EXTENSION sanExt = {};
+            sanExt.pszObjId = (LPSTR)szOID_SUBJECT_ALT_NAME2;
+            sanExt.fCritical = FALSE;
+            sanExt.Value.cbData = (DWORD)sanEncoded.size();
+            sanExt.Value.pbData = (BYTE*)sanEncoded.data();
+            CERT_EXTENSIONS exts = { 1, &sanExt };
+            // Resolved dynamically: MSVC SDK spells it CertCreateSelfSignedCertificate,
+            // MinGW headers CertCreateSelfSignCertificate; crypt32 exports the former.
+            typedef PCCERT_CONTEXT (WINAPI* Ab477CreateSelfSignedFn)(
+                HCRYPTPROV, PCERT_NAME_BLOB, DWORD, PCRYPT_KEY_PROV_INFO,
+                PCRYPT_ALGORITHM_IDENTIFIER, PSYSTEMTIME, PSYSTEMTIME, PCERT_EXTENSIONS);
+            HMODULE crypt32 = LoadLibraryW(L"crypt32.dll");
+            Ab477CreateSelfSignedFn createSelfSigned = crypt32
+                ? (Ab477CreateSelfSignedFn)GetProcAddress(crypt32, "CertCreateSelfSignedCertificate")
+                : nullptr;
+            PCCERT_CONTEXT created = createSelfSigned
+                ? createSelfSigned(0, &subject, 0, &kpi, &sigAlg, &start, &end,
+                                   sanEncoded.empty() ? nullptr : &exts)
+                : nullptr;
+            if (!created) {
+                g_ab477HttpsErr = L"self-signed certificate creation failed (error " +
+                                  std::to_wstring(GetLastError()) + L")";
+                if (fallback) { found = fallback; fallback = nullptr; }
+                else { CertCloseStore(store, 0); return false; }
+            } else {
+                PCCERT_CONTEXT stored = nullptr;
+                if (CertAddCertificateContextToStore(store, created, CERT_STORE_ADD_REPLACE_EXISTING, &stored)) {
+                    // Make sure the stored copy points at the key container.
+                    CertSetCertificateContextProperty(stored, CERT_KEY_PROV_INFO_PROP_ID, 0, &kpi);
+                    found = stored;
+                } else found = CertDuplicateCertificateContext(created);
+                CertFreeCertificateContext(created);
+            }
         }
-        CERT_NAME_BLOB subject = { nameCb, nameBuf };
-        CRYPT_KEY_PROV_INFO kpi = {};
-        kpi.pwszContainerName = (LPWSTR)L"StarDesktopAirBridge";
-        kpi.pwszProvName = (LPWSTR)MS_ENHANCED_PROV_W;
-        kpi.dwProvType = PROV_RSA_FULL;
-        kpi.dwKeySpec = AT_KEYEXCHANGE;
-        CRYPT_ALGORITHM_IDENTIFIER sigAlg = {};
-        sigAlg.pszObjId = (LPSTR)szOID_RSA_SHA256RSA;
-        SYSTEMTIME start, end;
-        GetSystemTime(&start); end = start; end.wYear += 5;
-        // Resolved dynamically: MSVC SDK spells it CertCreateSelfSignedCertificate,
-        // MinGW headers CertCreateSelfSignCertificate; crypt32 exports the former.
-        typedef PCCERT_CONTEXT (WINAPI* Ab477CreateSelfSignedFn)(
-            HCRYPTPROV, PCERT_NAME_BLOB, DWORD, PCRYPT_KEY_PROV_INFO,
-            PCRYPT_ALGORITHM_IDENTIFIER, PSYSTEMTIME, PSYSTEMTIME, PCERT_EXTENSIONS);
-        HMODULE crypt32 = LoadLibraryW(L"crypt32.dll");
-        Ab477CreateSelfSignedFn createSelfSigned = crypt32
-            ? (Ab477CreateSelfSignedFn)GetProcAddress(crypt32, "CertCreateSelfSignedCertificate")
-            : nullptr;
-        PCCERT_CONTEXT created = createSelfSigned
-            ? createSelfSigned(0, &subject, 0, &kpi, &sigAlg, &start, &end, nullptr)
-            : nullptr;
-        if (!created) {
-            g_ab477HttpsErr = L"self-signed certificate creation failed (error " +
-                              std::to_wstring(GetLastError()) + L")";
-            CertCloseStore(store, 0); return false;
-        }
-        PCCERT_CONTEXT stored = nullptr;
-        if (CertAddCertificateContextToStore(store, created, CERT_STORE_ADD_REPLACE_EXISTING, &stored)) {
-            // Make sure the stored copy points at the key container.
-            CertSetCertificateContextProperty(stored, CERT_KEY_PROV_INFO_PROP_ID, 0, &kpi);
-            found = stored;
-        } else found = CertDuplicateCertificateContext(created);
-        CertFreeCertificateContext(created);
     }
+    if (fallback) CertFreeCertificateContext(fallback);
     CertCloseStore(store, 0);
     g_ab477Cert = found;
     g_ab477Fingerprint = Ab477CertFingerprint(found);
@@ -1204,7 +1225,7 @@ static DWORD WINAPI Ab477HttpsThread(LPVOID) {
     if (bind(ls, (sockaddr*)&addr, sizeof(addr)) == SOCKET_ERROR || listen(ls, 16) == SOCKET_ERROR) {
         g_ab477HttpsErr = L"could not bind port 8976";
         closesocket(ls); WSACleanup(); InterlockedExchange(&g_ab477HttpsThreadRunning, 0);
-        TipShow(L"AirBridge HTTPS", L"Could not bind port 8976. HTTP on 8974 still works.", 0, false, nullptr, 0, nullptr);
+        AbTip(L"AirBridge HTTPS", L"Could not bind port 8976. HTTP on 8974 still works.", 0, false, nullptr, 0, nullptr);
         return 0;
     }
     g_ab477HttpsErr.clear();
@@ -1229,7 +1250,7 @@ static void Ab477HttpsSync() {
     Ab477EnsureSettings();
     if (!g_ab477Set.https || !AirBridgeRunning()) return;   // listener loop exits on its own
     if (!Ab477EnsureCred()) {
-        TipShow(L"AirBridge HTTPS", L"HTTPS could not start: " + g_ab477HttpsErr +
+        AbTip(L"AirBridge HTTPS", L"HTTPS could not start: " + g_ab477HttpsErr +
                 L". HTTP on 8974 still works.", 0, false, nullptr, 0, nullptr);
         return;
     }
@@ -1246,18 +1267,21 @@ static std::wstring Ab477HttpsStatusLine() {
     if (g_ab477Fingerprint.empty()) Ab477EnsureCert();
     std::wstring url = L"https://" + DropGetLanIp() + L":8976/";
     return L"HTTPS " + url + (AirBridgeRunning() ? L" (self-signed" : L" (starts with server; self-signed") +
-           L", SHA-1 fingerprint " + g_ab477Fingerprint + L")";
+           L", SHA-1 fingerprint " + g_ab477Fingerprint + L", SANs " + Ab478CertSansText() +
+           L"; cert download http://" + DropGetLanIp() + L":8974/cert)";
 }
 
 // ---- server lifecycle hooks (called from AirBridgeStart/Stop in 4.76) -------
 static void Ab477OnServerStart() {
     Ab477EnsureSettings();
-    if (g_ab477Set.dragFlyout) Ab477EnsureDragThread();
+    if (g_ab477Set.dragFlyout && !Ab478ServiceMode()) Ab477EnsureDragThread();
     Ab477HttpsSync();
+    Ab478OnServerStart();   // 4.78: mDNS responder (opt-in)
 }
 static void Ab477OnServerStop() {
     Ab477CloseAllWs();
-    // Drag + HTTPS listener threads notice AirBridgeRunning()==false and exit.
+    Ab478OnServerStop();
+    // Drag + HTTPS + mDNS threads notice AirBridgeRunning()==false and exit.
 }
 
 // ---- self-test (pure logic; parent wires the call) ---------------------------
@@ -1323,20 +1347,45 @@ static bool SelfTest477AirBridge(std::wstring& detail) {
         std::string bad = Ab477WsEncodeFrame(9, "x", 0x01020304, false);
         ok(!p3.Feed(bad.data(), bad.size(), ev3));
     }
-    // Drag heuristic decision table
+    // Drag heuristic decision table (4.78 evidence v2)
     {
         Ab477DragInputs base;
         base.buttonDown = true; base.movedPx = 40; base.heldMs = 300;
         Ab477DragInputs in = base; in.dragImage = true;
         ok(Ab477DragDecision(in));                                   // drag image = strong evidence
         in = base; ok(!Ab477DragDecision(in));                       // no evidence, no flyout
-        in = base; in.sourceAllowlisted = true; in.cursorKind = AB477_CUR_NODROP;
-        ok(Ab477DragDecision(in));                                   // Explorer + no-drop cursor
-        in = base; in.sourceAllowlisted = true;
-        ok(!Ab477DragDecision(in));                                  // short Explorer drag: wait
+        in = base; in.sourceFileSurface = true; in.sourceAllowlisted = true;
+        in.cursorKind = AB477_CUR_NODROP;
+        ok(Ab477DragDecision(in));                                   // file surface + no-drop cursor
+        in = base; in.sourceFileSurface = true; in.sourceAllowlisted = true;
+        ok(!Ab477DragDecision(in));                                  // short file drag, arrow cursor: wait
         in.movedPx = 80; in.heldMs = 500;
-        ok(Ab477DragDecision(in));                                   // long Explorer drag
-        in.onCaption = true; in.dragImage = true;
+        ok(!Ab477DragDecision(in));                                  // 4.77 showed here; v2 demands more
+        in.movedPx = 120; in.heldMs = 800;
+        ok(Ab477DragDecision(in));                                   // long file-surface drag
+        in.cursorKind = AB477_CUR_HAND;
+        ok(!Ab477DragDecision(in));                                  // hand cursor = link drag, not files
+        in = base; in.sourceFileSurface = true; in.cursorTransition = true;
+        ok(Ab477DragDecision(in));                                   // OLE cursor feedback transition
+        in = base; in.sourceAllowlisted = true; in.cursorKind = AB477_CUR_NODROP;
+        ok(!Ab477DragDecision(in));                                  // generic frame + nodrop, too short
+        in.movedPx = 80; in.heldMs = 500;
+        ok(Ab477DragDecision(in));                                   // generic frame + feedback + distance
+        in = base; in.sourceAllowlisted = true; in.movedPx = 200; in.heldMs = 1000;
+        ok(!Ab477DragDecision(in));                                  // generic frame, no feedback: never
+        in = base; in.layeredDragImage = true; in.sourceFileSurface = true;
+        ok(Ab477DragDecision(in));                                   // layered drag image from file surface
+        in = base; in.layeredDragImage = true;
+        ok(!Ab477DragDecision(in));                                  // layered window alone: not enough
+        in.cursorTransition = true;
+        ok(Ab477DragDecision(in));                                   // layered + OLE feedback
+        in = base; in.sourceUserAllowed = true; in.cursorKind = AB477_CUR_NODROP;
+        ok(Ab477DragDecision(in));                                   // user-allowlisted app + feedback
+        in = base; in.sourceUserAllowed = true; in.movedPx = 80; in.heldMs = 500;
+        ok(Ab477DragDecision(in));                                   // user-allowlisted app, long drag
+        in = base; in.dragImage = true; in.sourceDenied = true;
+        ok(!Ab477DragDecision(in));                                  // deny list wins over drag image
+        in = base; in.onCaption = true; in.dragImage = true;
         ok(!Ab477DragDecision(in));                                  // window move, never
         in = base; in.dragImage = true; in.cursorKind = AB477_CUR_IBEAM;
         ok(!Ab477DragDecision(in));                                  // text selection
@@ -1363,8 +1412,21 @@ static bool SelfTest477AirBridge(std::wstring& detail) {
         ok(!Ab477ValidateHub("", "sepia", -1));
         ok(!Ab477ValidateHub("", "", 2));
     }
-    detail = L"4.77.0 AirBridge WS accept/frame codec (masked+fragmented), SHA-1/base64, "
-             L"drag heuristic, hub settings: " + std::to_wstring(checks - fails) + L"/" +
-             std::to_wstring(checks) + L" checks";
+    // 4.78 pure logic: P-256 ECDSA/ECDH, AES-GCM, Web Push aes128gcm,
+    // VAPID JWT, mDNS packets, SAN/manifest builders, extension token.
+    Ab478PureSelfTest(checks, fails);
+    {
+        // Extension token construction must match the 4.76 session format
+        // byte-for-byte so AbSessionVerify accepts /api/ext-pair tokens.
+        std::string pure = Ab478TokenMake("s3cret", "dev42", 2000000000);
+        ok(pure == AbSessionMake("s3cret", "dev42", 2000000000));
+        std::string dev;
+        ok(AbSessionVerify("s3cret", pure, 1900000000, dev) && dev == "dev42");
+    }
+    detail = L"4.77/4.78 AirBridge WS codec, drag-evidence v2, hub, P-256/AES-GCM/"
+             L"WebPush/VAPID/mDNS/SAN/PWA pure logic: " +
+             std::to_wstring(checks - fails) + L"/" + std::to_wstring(checks) + L" checks";
     return fails == 0;
 }
+
+#include "feat_v478_airbridge.h"  // 4.78.0: PWA/push, drag v2, SAN cert, mDNS, service, extension API
