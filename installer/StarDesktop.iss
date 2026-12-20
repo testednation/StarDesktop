@@ -2,7 +2,7 @@
 ; Expects the program built next to this folder: StarDesktop.exe (64-bit) and / or StarDesktop32.exe (32-bit).
 
 #ifndef AppVer
-  #define AppVer "4.77.0"
+  #define AppVer "4.78.0"
 #endif
 #define AppName "StarDesktop"
 #define AppExe  "StarDesktop.exe"
@@ -88,6 +88,7 @@ Source: "..\CHANGELOG.md";     DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE";          DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\StarDesktop-512.png"; DestDir: "{app}\assets"; Flags: ignoreversion
 Source: "..\assets\StarDesktop.ico"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\extension\*"; DestDir: "{app}\extension"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"; IconFilename: "{app}\StarDesktop.ico"
