@@ -2,7 +2,7 @@
 ; Expects the program built next to this folder: StarDesktop.exe (64-bit) and / or StarDesktop32.exe (32-bit).
 
 #ifndef AppVer
-  #define AppVer "4.75.0"
+  #define AppVer "4.76.0"
 #endif
 #define AppName "StarDesktop"
 #define AppExe  "StarDesktop.exe"
@@ -54,9 +54,12 @@ Compression=lzma2/max
 SolidCompression=yes
 PrivilegesRequired=admin
 PrivilegesRequiredOverridesAllowed=dialog
-; 4.17.0: upgrade in place over a version that is still running. When StarDesktop is the shell it holds
-; {app}\StarDesktop.exe open, which would otherwise make the file copy fail. The Restart Manager closes
-; what it has to, the files are swapped, and RestartApplications brings the shell back automatically.
+; Upgrade in place over an existing install (same AppId): no uninstall-first prompt, settings/config/
+; cache in HKCU and %LOCALAPPDATA%\StarDesktop are never touched by setup, and silent installs
+; (/SILENT /VERYSILENT) behave the same. When StarDesktop is the shell it holds {app}\StarDesktop.exe
+; open, which would otherwise make the file copy fail: PrepareToInstall closes it gracefully first
+; (so dimmed windows are restored), force-kills shell+watchdog if needed, waits for file unlock,
+; and CurStepChanged relaunches the new version if it was running or is the registered shell.
 CloseApplications=force
 RestartApplications=yes
 #if Have64 && !Have32
@@ -134,6 +137,19 @@ begin
              ((Pos('stardesktop-v', Name) = 1) or (Pos('stardesktop32-v', Name) = 1)));
 end;
 
+function RegisteredAsShell: Boolean;
+var
+  v: String;
+  root: Integer;
+begin
+  Result := False;
+  if RegQueryStringValue(HKCU, WinlogonKey, 'Shell', v) and IsStarDesktopShell(v) then
+    Result := True;
+  if IsWin64 then root := HKLM64 else root := HKLM;
+  if RegQueryStringValue(root, WinlogonKey, 'Shell', v) and IsStarDesktopShell(v) then
+    Result := True;
+end;
+
 function InitializeSetup(): Boolean;
 begin
   Result := True;
@@ -156,13 +172,20 @@ begin
   if hDesk <> 0 then PostMessage(hDesk, $0010, 0, 0);
   hBar := FindWindow('StarDesktopTaskbar', '');
   if hBar <> 0 then PostMessage(hBar, $0010, 0, 0);
-  Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
+  // Give the graceful close up to ~3 s so the exit path runs (restores dimmed
+  // windows, saves state) before resorting to force-kill.
+  for Wait := 1 to 30 do
+  begin
+    if not StarDesktopRunning then Break;
+    Sleep(100);
+  end;
+  Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe /IM StarDesktop-v*.exe /IM StarDesktop32-v*.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
   Sleep(250);
   for Wait := 1 to 20 do
   begin
     Exec('cmd.exe', '/c tasklist /FO CSV 2>nul | find /i "StarDesktop.exe" >nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
     if ResCode <> 0 then Break;                        // matches StarDesktop.exe and StarDesktop32.exe: nothing left
-    Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
+    Exec('cmd.exe', '/c taskkill /F /IM StarDesktop.exe /IM StarDesktop32.exe /IM StarDesktop-v*.exe /IM StarDesktop32-v*.exe 2>nul', '', SW_HIDE, ewWaitUntilTerminated, ResCode);
     Sleep(300);
   end;
   Sleep(200);
@@ -204,8 +227,10 @@ begin
       else
         SuppressibleMsgBox('Setup could not save your previous shell. Your shell selection was kept.', mbError, MB_OK, IDOK);
     end;
-    // If the shell was closed during the upgrade, restart it automatically now that the new files are in place.
-    if ShellWasRunning then
+    // If the shell was closed during the upgrade, or StarDesktop is the registered shell,
+    // relaunch the new version automatically so the user is never left shell-less. If it was
+    // not running and is not the shell, respect that and do not force-launch.
+    if ShellWasRunning or RegisteredAsShell then
       Exec(ExpandConstant('{app}\{#AppExe}'), '', '', SW_SHOWNORMAL, ewNoWait, ResCode);
   end;
 end;
