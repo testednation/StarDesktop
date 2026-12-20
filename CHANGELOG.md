@@ -1,5 +1,17 @@
 # StarDesktop changelog
 
+## 4.77.0
+- **Next parity slice** (honest matrices in `docs/search-parity.md` + `docs/airbridge.md`):
+  - **PDF**: object streams + xref streams parsed; Standard-handler decryption RC4 (R2-R4) and AES-128 (AESV2) with empty/supplied password (owner password too), ToUnicode decoding, ASCIIHex/ASCII85/RunLength filters. Still Partial: AES-256 R5/R6, LZW/DCT/JPX/CCITT, Type3.
+  - **Legacy Office**: OLE2/CFB parser; .doc piece table, .xls BIFF SST/labels with sheet name, .ppt text atoms. Encrypted Office refused.
+  - **Archives beyond ZIP**: CAB stored+MSZIP, 7z Copy/LZMA/LZMA2/Delta/Deflate, RAR4/5 stored only, TAR/pax/GNU, GZIP/.tgz, XZ LZMA2/.tar.xz — entry name shown, zip-bomb guards. BZip2, LZX/Quantum, BCJ/PPMd/AES coders and compressed RAR honestly skipped.
+  - **FTP/FTPS + WebDAV search**: `:ftpsearch [ftps://]host[/root] [query] [content:text]` (passive, MLSD/LIST, content grep) and `:davsearch <url>` (PROPFIND walk, Basic/Digest/NTLM/Bearer — SharePoint where WebDAV is accepted, no OAuth/Graph); results merge into UltraSearch.
+  - **PDF export** joins the Export cycle (7 formats, native PDF writer).
+  - **Opt-in full-text content index** (`:contentindex on`, default off): background indexer, inverted index with positions/phrases, merged deduped into content results.
+  - **Central LAN index** (`:indexserver`): serve this PC's filename index (token, private-IP only, off by default) and merge another StarDesktop's results marked [host]. Plain HTTP, filename only.
+- **AirBridge realtime + hub**: RFC 6455 WebSocket push for chat/clipboard/presence/progress (polling fallback), drag-start flyout heuristic (WH_MOUSE_LL, toggleable, hot-edge fallback), hub customization (accent/theme/confetti, Ctrl+K command palette), opt-in autostart (`:airbridge autostart`), opt-in HTTPS on :8976 with self-signed cert + fingerprint (default off, HTTP unchanged), find-my-phone via instant WS push (tab must be open).
+- Installer keeps 4.76.0 auto-overwrite/force-close/relaunch behavior.
+
 ## 4.76.0
 - **Closing the 4.75.0 Partial Parity Rows** (honest matrix in `docs/search-parity.md`):
   - **Live updates on walk volumes.** FAT/exFAT, mapped-network and UNC roots get a `ReadDirectoryChangesW` live tail (recursive, overlapped, debounced/coalesced): creates/deletes/renames/modifies update the in-memory index without a rescan, including moved-in folder subtrees. Buffer overflow / `ERROR_NOTIFY_ENUM_DIR` schedules a targeted rescan of that volume only; shares that cannot do notifications fall back to periodic rescan (`SearchWatchRescanMinutes`, default 10) and never stall search. NTFS/USN unchanged.

@@ -434,6 +434,8 @@ static std::wstring UltraFmtFileTime(ULONGLONG ft64) {
 }
 
 static volatile LONG g_usLatestGen = 0;
+static void Ultra477MergeExtras(const std::wstring& nameQ, const std::wstring& cq,
+                                std::vector<UltraRow>& matched);   // 4.77.0 integrate header
 
 struct UltraSearchOpts {
     int chip = 0;
@@ -719,6 +721,7 @@ static UltraResult UltraSearchRun2(const std::wstring& nameQ, const std::wstring
         matched = std::move(dupRows);
     }
 
+    if (!opts.dupes && !cancelled()) Ultra477MergeExtras(nameQ, negateContent ? L"" : cq, matched);
     res.total = matched.size();
     if (matched.size() > kRowCap) {
         res.truncated = true;
@@ -730,12 +733,13 @@ static UltraResult UltraSearchRun2(const std::wstring& nameQ, const std::wstring
     return res;
 }
 
-// Export: 0 CSV, 1 TSV, 2 HTML, 3 JSON, 4 RTF, 5 XLSX (4.76.0).
+// Export: 0 CSV, 1 TSV, 2 HTML, 3 JSON, 4 RTF, 5 XLSX, 6 PDF (4.77.0).
 static std::wstring UltraExportRows(const std::vector<UltraRow>& rows, int fmt) {
-    static const wchar_t* kExts[6] = { L"csv", L"tsv", L"html", L"json", L"rtf", L"xlsx" };
-    if (fmt < 0 || fmt > 5) fmt = 0;
+    static const wchar_t* kExts[7] = { L"csv", L"tsv", L"html", L"json", L"rtf", L"xlsx", L"pdf" };
+    if (fmt < 0 || fmt > 6) fmt = 0;
     std::wstring dst = HomeDirW() + L"\\Desktop\\UltraSearch-Export-" +
                        std::to_wstring(GetTickCount64() % 100000) + L"." + kExts[fmt];
+    if (fmt == 6) return PdfExp477Write(rows, dst) ? dst : std::wstring();
     std::string out;
     auto escCsv = [](const std::wstring& s) {
         std::string u = StToUtf8(s), o = "\"";
@@ -1411,7 +1415,7 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             else {
                 if (GetKeyState(VK_SHIFT) & 0x8000) {
-                    g_usExportFmt = (g_usExportFmt + 1) % 6;
+                    g_usExportFmt = (g_usExportFmt + 1) % 7;
                     InvalidateRect(h, nullptr, FALSE);
                 } else {
                     std::wstring out = UltraExportRows(g_usRows, g_usExportFmt);
@@ -1509,7 +1513,7 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             DrawTextC(g, dlbl, C_TEXT, RectF(784.f, 42.f, 74.f, 26.f), 8.5f, true, StringAlignmentCenter);
             FillRectC(g, C_CONTROL, 864, 42, 82, 26);
             {
-                static const wchar_t* kFmt[6] = { L"Export CSV", L"Export TSV", L"Export HTML", L"Export JSON", L"Export RTF", L"Export XLSX" };
+                static const wchar_t* kFmt[7] = { L"Export CSV", L"Export TSV", L"Export HTML", L"Export JSON", L"Export RTF", L"Export XLSX", L"Export PDF" };
                 DrawTextC(g, kFmt[g_usExportFmt], C_TEXT, RectF(864.f, 42.f, 82.f, 26.f), 8.5f, true, StringAlignmentCenter);
             }
             // Filter chips

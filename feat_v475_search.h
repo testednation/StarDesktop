@@ -1782,6 +1782,24 @@ static bool UltraGrepPdfFile(const std::wstring& path, const std::wstring& needl
     }
     return false;
 }
+// 4.77.0 format engines (feat_v477_formats.h, included after this header):
+// PDF object/xref streams + Standard-handler decryption, legacy Office
+// (OLE2 .doc/.xls/.ppt), CAB/7z/RAR/TAR/GZIP/XZ archives.
+static bool UltraGrepPdf477(const std::wstring& path, const std::wstring& needle,
+                            const UltraGrepOpts& opts, int& outLine,
+                            std::wstring& outSnippet,
+                            const std::string& password = "");
+static bool UltraGrepLegacyOffice477(const std::wstring& path,
+                                     const std::wstring& needle,
+                                     const UltraGrepOpts& opts, int& outLine,
+                                     std::wstring& outSnippet,
+                                     std::wstring& matchWhere);
+static bool UltraGrepArchive477(const std::wstring& path,
+                                const std::wstring& needle,
+                                const UltraGrepOpts& opts, int& outLine,
+                                std::wstring& outSnippet,
+                                std::wstring& matchWhere);
+static bool SelfTest477Formats(std::wstring& detail);
 static bool UltraGrepFileEx(const std::wstring& path, const std::wstring& needle,
                             const UltraGrepOpts& opts, int& outLine,
                             std::wstring& outSnippet, std::wstring& matchWhere) {
@@ -1794,8 +1812,21 @@ static bool UltraGrepFileEx(const std::wstring& path, const std::wstring& needle
         bool office = ext != L".zip" && ext != L".jar" && ext != L".apk";
         return UltraGrepZipFile(path, office, needle, opts, outLine, outSnippet, matchWhere);
     }
-    if (ext == L".pdf")
+    if (ext == L".pdf") {
+        // 4.77 engine first (ObjStm/xref streams, decryption); the 4.76
+        // streaming path remains the fallback for very large PDFs.
+        if (UltraGrepPdf477(path, needle, opts, outLine, outSnippet))
+            return true;
         return UltraGrepPdfFile(path, needle, opts, outLine, outSnippet);
+    }
+    if (ext == L".doc" || ext == L".xls" || ext == L".ppt")
+        return UltraGrepLegacyOffice477(path, needle, opts, outLine,
+                                        outSnippet, matchWhere);
+    if (ext == L".cab" || ext == L".7z" || ext == L".rar" ||
+        ext == L".tar" || ext == L".gz" || ext == L".tgz" ||
+        ext == L".xz" || ext == L".txz" || ext == L".bz2")
+        return UltraGrepArchive477(path, needle, opts, outLine, outSnippet,
+                                   matchWhere);
     // Plain file: chunked streaming scan at any size. The GrepSink handles
     // UTF-8/ASCII byte grep and UTF-16 (BOM) chunk decoding.
     HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,

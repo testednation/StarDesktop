@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.76.0"><img src="https://img.shields.io/badge/release-v4.76.0-blue?style=flat-square" alt="Release v4.75.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0"><img src="https://img.shields.io/badge/release-v4.77.0-blue?style=flat-square" alt="Release v4.75.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -19,14 +19,14 @@
 
 ---
 
-## Download (`v4.76.0`)
+## Download (`v4.77.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.76.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.76.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.76.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `4d5967fec649d19689873549e4c4dd914df0c75d29bffb5eab3712c3c0021d41` |
-| [`StarDesktop-Portable-4.76.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.76.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `61df071be5d6fe4140ab733f5e6f34002e1f7d994b40f98105f049490fd504df` |
+| [`StarDesktop-Setup-4.77.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, optional default shell registration, clean uninstaller) | `497d227c49ae92b52999131cfe2a6329bc31824de8f87dc9e5111259c0051226` |
+| [`StarDesktop-Portable-4.77.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.77.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `efb8e3270fec1c83b4b914e1f02f642e30809ef3a855e0d5a95e3a41b0195d9f` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -41,6 +41,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **macOS-Style Smooth Virtual Desktops / Spaces (`4.72`):**
   - **60 FPS Horizontal Slide Transition & Floating Glass Space HUD (`Win+Ctrl+Left/Right/1..9`, `Win+Ctrl+D`, `Win+Ctrl+F4`, `:space`):** Freezes the outgoing Space before swapping underneath for zero flicker, glides smoothly with a 24 px dark gutter and cubic ease-out deceleration, displays a translucent floating glass Space Indicator Pill HUD, and supports 260 ms debounced horizontal wheel/trackpad gestures.
   - **Full Per-Space Isolation:** Every Space keeps its own independent wallpaper (image + fit mode, solid colour, 2-colour gradient, or procedural Live Wallpaper), accent colour, floating glass widgets (`desk=<n|all>`), docked Widget Panel toggle, Sticky Notes, desktop icon visibility (clean minimalist Spaces), desktop page, owned popup/dialog tracking, and Space-Aware ExtraDock refresh.
+- **Next Parity Slice (`4.77`):** PDF object streams + RC4/AES-128 decryption, legacy .doc/.xls/.ppt content search, CAB/7z/RAR/TAR/GZ/XZ archive grep, `:ftpsearch` FTP/FTPS + `:davsearch` WebDAV/SharePoint search merging into UltraSearch, PDF export, opt-in `:contentindex` full-text index, `:indexserver` central LAN index; AirBridge WebSocket realtime, drag-start flyout, hub customization + Ctrl+K palette, opt-in autostart + HTTPS. Honest matrices: [`docs/search-parity.md`](docs/search-parity.md), [`docs/airbridge.md`](docs/airbridge.md).
 - **Live Walk-Volume Tail, Streaming Containers, PDF ToUnicode & Bulk Ops (`4.76`):** FAT/exFAT/network/UNC roots update live via `ReadDirectoryChangesW` (overflow = targeted rescan, notification-less shares = periodic rescan); content search streams containers/entries of any size (no 64/32/512 MB caps, zip-bomb guards only); PDF subset fonts decode through `/ToUnicode` CMaps; Ctrl/Shift/Ctrl+A multi-select with bulk copy/move/rename-pattern/recycle, progress/cancel, collision prompt and undo; saved searches, `not:<text>` negative content search, RTF/XLSX export.
 - **AirBridge room (4.76.0)** — `:airbridge on` turns StarDrop into a PIN-protected LAN room: browser vault with folder upload/previews/bulk ZIP, clipboard sync, peer chat/ping, QR pairing, and a drag-and-drop flyout (drop on a peer or the room vault). Clean-room from [ursishant/airbridge](https://github.com/ursishant/airbridge) (Apache-2.0) feature list; see `docs/airbridge.md` for the honest parity matrix and threat model.
 - **In-place upgrade installer (4.76.0)** — installing over an existing StarDesktop auto-overwrites it (settings preserved, silent installs too), force-closes a running shell/watchdog if needed, and relaunches the new version when it was running or is the registered shell.

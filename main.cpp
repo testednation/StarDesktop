@@ -9555,8 +9555,12 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v468_drop.h"
 #include "feat_v475_search.h"   // 4.75.0: boolean/content/duplicate parity helpers (before UltraSearch window)
 #include "feat_v476_search.h"   // 4.76.0: walk-volume live tail, bulk ops, saved searches
+#include "feat_v477_formats.h"  // 4.77.0: PDF ObjStm/encrypted, legacy Office, CAB/7z/RAR/TAR/GZ/XZ
+#include "feat_v477_net.h"      // 4.77.0: FTP/WebDAV search, PDF export, content + central index
 #include "feat_v476_airbridge.h" // 4.76.0: AirBridge-style room/vault/clipboard/chat + drag flyout
+#include "feat_v477_airbridge.h" // 4.77.0: WebSocket, drag-start flyout, hub customization, HTTPS
 #include "feat_v470_perf.h"
+#include "feat_v477_integrate.h" // 4.77.0: content-index/FTP/WebDAV/central commands + result merging
 #include "feat_v475_dim.h"      // 4.75.0: dim inactive windows immediately (configurable)
 #include "feat_v472_spaces.h"
 
@@ -10370,6 +10374,10 @@ static const LCmd g_lcmds[] = {
     { L"proclimit", L"[app|pid]", L"Throttle noisy background app with Windows 11 EcoQoS Efficiency Mode", LC_LIST },
     { L"ultrasearch", L"[query]", L"Open UltraSearch all-drives search (boolean, chips, regex, content in ZIP/Office/PDF, duplicates, export)", LC_ACT },
     { L"ultrafind", L"[text]", L"Open UltraFind full-file content grep window with line numbers & match snippets", LC_ACT },
+    { L"ftpsearch", L"[ftps://]host[/root] [query] [content:text]", L"Search an FTP/FTPS server by name/content (results merge into UltraSearch)", LC_ACT },
+    { L"davsearch", L"<url> [query] [content:text]", L"Search a WebDAV / SharePoint library by name/content (results merge into UltraSearch)", LC_ACT },
+    { L"contentindex", L"[on|off|rebuild|status|roots]", L"Opt-in full-text content index merged into content search", LC_ACT },
+    { L"indexserver", L"[on|off|token|remote]", L"Central LAN filename-index server / remote index merging (token, LAN-only)", LC_ACT },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
@@ -10462,6 +10470,10 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"efficiency" || w == L"ecoqos" || w == L"throttle") return L"proclimit";
     if (w == L"us" || w == L"everything" || w == L"findfiles") return L"ultrasearch";
     if (w == L"uf" || w == L"grep" || w == L"findtext") return L"ultrafind";
+    if (w == L"ftp" || w == L"ftps") return L"ftpsearch";
+    if (w == L"webdav" || w == L"sharepoint" || w == L"dav") return L"davsearch";
+    if (w == L"fulltext" || w == L"ftindex") return L"contentindex";
+    if (w == L"datacentral" || w == L"centralindex") return L"indexserver";
     return w;
 }
 static void IpRows() {
@@ -12887,6 +12899,10 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         TipShow(L"Windows 11 EcoQoS Efficiency Mode", nHit > 0 ? (L"Throttled " + std::to_wstring(nHit) + L" process(es) to EcoQoS + Below Normal.") : L"Could not throttle process (may require Administrator).", 0, false, nullptr, 0, nullptr);
         return;
     }
+    if (n == L"ftpsearch") { Ftp477Command(a, false); return; }
+    if (n == L"davsearch") { Dav477Command(a); return; }
+    if (n == L"contentindex") { ContentIndex477Command(a); return; }
+    if (n == L"indexserver") { IndexServer477Command(a); return; }
     if (n == L"ultrasearch") { OpenUltraSearch(Trim(a), L""); return; }
     if (n == L"ultrafind") { OpenUltraSearch(L"", Trim(a)); return; }
     if (n == L"usbeject" && !a.empty()) {
@@ -42320,6 +42336,28 @@ static int RunSelfTest() {
                 L"");
     }
 
+    STAdd(L"4.77.0 Formats, Network Search, Indexes & AirBridge Realtime");
+    {
+        std::wstring d1, d2, d3;
+        bool fmtOk = SelfTest477Formats(d1);
+        STCheck(fmtOk, L"4.77.0 PDF ObjStm/RC4/AES-128, legacy Office CFB, CAB/7z/RAR/TAR/GZ/XZ content grep", d1);
+        bool netOk = SelfTest477Net(d2);
+        STCheck(netOk, L"4.77.0 FTP/WebDAV parsers, PDF export, content index, central index JSON/token", d2);
+        bool abOk = SelfTest477AirBridge(d3);
+        STCheck(abOk, L"4.77.0 WebSocket RFC6455 codec, drag-start heuristic, hub customization", d3);
+        // PDF export round-trip through our own PDF extractor.
+        UltraRow rr; rr.name = L"PdfExportNeedle477.txt"; rr.dir = L"C:\\Docs";
+        rr.fullPath = L"C:\\Docs\\PdfExportNeedle477.txt"; rr.ext = L"txt"; rr.size = 1234;
+        std::vector<UltraRow> rows; rows.push_back(rr);
+        wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+        std::wstring pdfPath = std::wstring(td) + L"sd_selftest_export477.pdf";
+        bool pdfOk = PdfExp477Write(rows, pdfPath);
+        int ln = 0; std::wstring snip, where;
+        pdfOk = pdfOk && UltraGrepFileEx(pdfPath, L"PdfExportNeedle477", UltraGrepOpts(), ln, snip, where);
+        DeleteFileW(pdfPath.c_str());
+        STCheck(pdfOk, L"4.77.0 PDF export re-parsed by own PDF extractor finds the row", L"");
+    }
+
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -42352,6 +42390,8 @@ static void RunDeferredStartup() {
     if (g_deferredStartupDone) return;
     g_deferredStartupDone = true;
     EvStart();
+    AirBridge477MaybeAutostart();   // 4.77.0: opt-in AirBridge autostart (default off)
+    Index477MaybeAutostart();       // 4.77.0: opt-in central index + content index (default off)
     DimWinStart();   // 4.75.0: dim inactive windows (default on, immediate, 75% opacity)
     BuildStartIndex();
     if (g_autoAllowLocation) LocationAllowAll(true);

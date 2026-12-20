@@ -4,7 +4,40 @@
 // list. No upstream code used; built on StarDrop (LocalSend peers, :8974 web
 // drop port, QR encoder, stored-ZIP writer). See docs/airbridge.md.
 // Server is OFF until ":airbridge on". LAN/private source IPs only.
+// 4.77.0: WebSocket push, drag-start flyout, hub customization, autostart and
+// optional HTTPS live in feat_v477_airbridge.h (included right after this
+// file); the Ab477* hooks below are implemented there.
 // ============================================================================
+
+// ---- 4.77.0 hooks (implemented in feat_v477_airbridge.h) -------------------
+struct Ab477Theme { COLORREF bg, card, text, muted, accent, onAccent; bool light = false, confetti = true; };
+static Ab477Theme Ab477GetTheme();
+static void Ab477OnServerStart();
+static void Ab477OnServerStop();
+static void Ab477Broadcast(const std::string& json, const std::string& onlyDev = "");
+static void Ab477PresenceChanged();
+static void Ab477CloseDevice(const std::string& devId);
+static bool Ab477WsUpgrade(SOCKET s, const std::string& head, const std::string& devId,
+                           bool isHost, const std::string& leftover);
+static bool Ab477Command(const std::wstring& low, const std::wstring& arg);
+static std::string Ab477StateJsonExtra(bool isHost, const std::string& devId);
+static std::wstring Ab477StatusExtra();
+static void Ab477FlyoutPaintExtra(Graphics& g, RECT rc);
+static void Ab477OnTransferComplete(const std::wstring& name, const std::string& fromDev, bool toast);
+static bool Ab477SetHub(const std::string& accentHex, const std::string& theme, int confetti);
+static int Ab477FindPhone(const std::string& toDev);
+static bool Ab477TlsSend(void* ctx, const char* p, size_t n);
+static int Ab477TlsRecv(void* ctx, char* p, int n);   // >0 bytes, 0 close, -2 timeout, -1 error
+static void Ab477TlsClose(void* ctx);
+// Per-connection TLS context (HTTPS listener); null on plain HTTP threads.
+// AbSendAll/AbRecv route through it so every handler works over both.
+static thread_local void* g_abTlsCtx = nullptr;
+static int AbRecv(SOCKET s, char* p, int n) {
+    if (g_abTlsCtx) return Ab477TlsRecv(g_abTlsCtx, p, n);
+    int r = recv(s, p, n, 0);
+    if (r == SOCKET_ERROR && WSAGetLastError() == WSAETIMEDOUT) return -2;
+    return r;
+}
 
 // ---- pure logic (self-tested) ---------------------------------------------
 static std::string AbSha256Raw(const std::string& in) {
@@ -267,6 +300,7 @@ static bool AbCopyRecursive(const std::wstring& src, const std::wstring& dstDir,
 
 // ---- HTTP helpers ----------------------------------------------------------
 static bool AbSendAll(SOCKET s, const char* p, size_t n) {
+    if (g_abTlsCtx) return Ab477TlsSend(g_abTlsCtx, p, n);
     while (n > 0) { int r = send(s, p, (int)(n > 65536 ? 65536 : n), 0); if (r <= 0) return false; p += r; n -= (size_t)r; }
     return true;
 }
@@ -445,28 +479,43 @@ static std::string AbWebUiHtml() {
     return std::string(R"ABHTML(<!DOCTYPE html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>StarDesktop AirBridge</title><style>
-body{margin:0;background:#0d1117;color:#f0f6fc;font-family:-apple-system,Segoe UI,Roboto,sans-serif}
-header{padding:14px 18px;background:#161b22;border-bottom:1px solid #30363d;display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-h1{font-size:18px;margin:0;color:#58a6ff}.muted{color:#8b949e;font-size:13px}
+:root{--bg:#0d1117;--card:#161b22;--input:#0d1117;--text:#f0f6fc;--muted:#8b949e;--border:#30363d;--accent:#58a6ff;--ghost:#21262d}
+html[data-theme=light]{--bg:#f6f8fa;--card:#ffffff;--input:#ffffff;--text:#1f2328;--muted:#59636e;--border:#d1d9e0;--ghost:#eaeef2}
+body{margin:0;background:var(--bg);color:var(--text);font-family:-apple-system,Segoe UI,Roboto,sans-serif}
+header{padding:14px 18px;background:var(--card);border-bottom:1px solid var(--border);display:flex;gap:12px;align-items:center;flex-wrap:wrap}
+h1{font-size:18px;margin:0;color:var(--accent)}.muted{color:var(--muted);font-size:13px}
 main{max-width:980px;margin:0 auto;padding:16px}
-.card{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:16px;margin-bottom:14px}
+.card{background:var(--card);border:1px solid var(--border);border-radius:14px;padding:16px;margin-bottom:14px}
 button{background:#238636;color:#fff;border:0;border-radius:10px;padding:9px 14px;font-size:14px;cursor:pointer}
-button.alt{background:#1f6feb}button.ghost{background:#21262d}button.danger{background:#b62324}
-input,textarea,select{background:#0d1117;color:#fff;border:1px solid #30363d;border-radius:10px;padding:9px}
+button.alt{background:var(--accent)}button.ghost{background:var(--ghost);color:var(--text)}button.danger{background:#b62324}
+input,textarea,select{background:var(--input);color:var(--text);border:1px solid var(--border);border-radius:10px;padding:9px}
+input[type=color]{padding:2px;width:52px;height:38px}
+.swatch{width:26px;height:26px;border-radius:8px;border:2px solid var(--border);cursor:pointer;padding:0}
 #grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px}
-.item{background:#0d1117;border:1px solid #30363d;border-radius:12px;padding:10px;word-break:break-all;font-size:13px}
+.item{background:var(--input);border:1px solid var(--border);border-radius:12px;padding:10px;word-break:break-all;font-size:13px}
 .item img{width:100%;height:90px;object-fit:cover;border-radius:8px}
 .row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
-#chatlog{height:180px;overflow:auto;background:#0d1117;border:1px solid #30363d;border-radius:10px;padding:10px;font-size:14px}
+#chatlog{height:180px;overflow:auto;background:var(--input);border:1px solid var(--border);border-radius:10px;padding:10px;font-size:14px}
 #pinpad{display:none;text-align:center}#pinpad input{font-size:28px;letter-spacing:12px;text-align:center;width:180px}
 #preview{display:none;position:fixed;inset:0;background:rgba(0,0,0,.85);z-index:9;padding:20px;box-sizing:border-box}
-#preview .box{max-width:900px;margin:0 auto;background:#161b22;border-radius:14px;padding:16px;max-height:92vh;overflow:auto}
+#preview .box{max-width:900px;margin:0 auto;background:var(--card);border-radius:14px;padding:16px;max-height:92vh;overflow:auto}
 #preview img,#preview video{max-width:100%}#preview iframe{width:100%;height:70vh;border:0;background:#fff}
 #preview pre{white-space:pre-wrap}
 progress{width:100%;height:14px}
+#palette{display:none;position:fixed;inset:0;background:rgba(0,0,0,.6);z-index:20;padding:12vh 16px 16px;box-sizing:border-box}
+#palette .box{max-width:560px;margin:0 auto;background:var(--card);border:1px solid var(--border);border-radius:14px;padding:12px}
+#palInput{width:100%;box-sizing:border-box;font-size:16px}
+.palItem{padding:10px;border-radius:10px;cursor:pointer}
+.palItem.sel{background:var(--accent);color:#fff}
+#conf{position:fixed;inset:0;pointer-events:none;z-index:30;display:none}
+#banner{display:none;position:fixed;top:14px;left:50%;transform:translateX(-50%);background:var(--accent);color:#fff;
+ padding:12px 20px;border-radius:14px;z-index:40;font-weight:bold;box-shadow:0 8px 30px rgba(0,0,0,.4)}
+kbd{background:var(--ghost);border:1px solid var(--border);border-radius:5px;padding:1px 6px;font-size:12px}
 </style></head><body>
 <header><h1 id="room">AirBridge</h1><span class="muted" id="meta"></span>
+<span class="muted" id="wsstate"></span>
 <span style="flex:1"></span><span class="muted" id="battery"></span>
+<button class="ghost" onclick="openPalette()">Commands <kbd>Ctrl+K</kbd></button>
 <button class="ghost" onclick="toggleView()" id="viewbtn">List view</button></header>
 <main>
 <div class="card" id="pinpad"><h2>Enter room PIN</h2>
@@ -496,11 +545,25 @@ progress{width:100%;height:14px}
 <div class="card" id="chatcard"><b>Peer chat</b><div id="chatlog"></div>
 <div class="row" style="margin-top:8px"><input id="chatin" style="flex:1" placeholder="Message the room">
 <button onclick="sendChat()">Send</button></div></div>
+<div class="card" id="hubcard"><b>Room hub</b> <span class="muted" id="hubnote"></span>
+<div class="row" style="margin-top:10px"><span>Accent</span><input type="color" id="accentPick" value="#58a6ff">
+<span id="swatches"></span></div>
+<div class="row" style="margin-top:10px"><span>Theme</span>
+<select id="themeSel"><option value="dark">Dark</option><option value="light">Light</option></select>
+<label><input type="checkbox" id="confettiChk" checked> Confetti on transfer complete</label></div>
+<div class="row" style="margin-top:10px" id="renameRow"><span>Room name</span>
+<input id="roomName" style="flex:1" maxlength="48"><button class="alt" onclick="renameRoom()">Rename room</button></div>
+<p class="muted" id="hubmsg"></p></div>
 </div></main>
 <div id="preview"><div class="box"><div class="row"><b id="pvname"></b><span style="flex:1"></span>
 <button class="ghost" onclick="closePv()">Close</button></div><div id="pvbody" style="margin-top:12px"></div></div></div>
+<div id="palette"><div class="box"><input id="palInput" placeholder="Type a command… (Esc closes)">
+<div id="palList" style="margin-top:8px;max-height:50vh;overflow:auto"></div></div></div>
+<canvas id="conf"></canvas><div id="banner"></div>
 <script>
 let curPath='',view='grid',state=null,chatSeq=0,clipSeq=0,myName=localStorage.getItem('abname')||'';
+let ws=null,wsRetry=2000,pollTimer=null,confettiOn=true,hubLocal=null;
+try{hubLocal=JSON.parse(localStorage.getItem('abhub')||'null')}catch(e){}
 const $=id=>document.getElementById(id);
 function esc(s){const d=document.createElement('div');d.textContent=s;return d.innerHTML}
 function fmtSize(n){if(n<1024)return n+' B';const u=['KB','MB','GB','TB'];let i=-1;do{n/=1024;i++}while(n>=1024&&i<3);return n.toFixed(1)+' '+u[i]}
@@ -512,29 +575,112 @@ async function join(){
  const r=await fetch('/api/join',{method:'POST',headers:{'Content-Type':'application/json'},
   body:JSON.stringify({pin:$('pin').value,name:myName})});
  const j=await r.json().catch(()=>({}));
- if(r.ok){$('pinpad').style.display='none';$('app').style.display='block';refresh();loadFiles()}
+ if(r.ok){$('pinpad').style.display='none';$('app').style.display='block';refresh();loadFiles();connectWs();startPoll()}
  else $('pinmsg').textContent=j.error||('Join failed ('+r.status+')');
+}
+function applyHub(hub){
+ const eff=(!state||!state.host)&&hubLocal?Object.assign({},hub,hubLocal):hub;
+ if(!eff)return;
+ document.documentElement.setAttribute('data-theme',eff.theme==='light'?'light':'dark');
+ if(eff.accent){document.documentElement.style.setProperty('--accent',eff.accent);$('accentPick').value=eff.accent}
+ $('themeSel').value=eff.theme==='light'?'light':'dark';
+ confettiOn=eff.confetti!==false;$('confettiChk').checked=confettiOn;
+}
+async function saveHub(patch){
+ if(state&&state.host){
+  const r=await api('/api/hub',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(patch)});
+  $('hubmsg').textContent=r.ok?'Saved for the whole room (web UI + flyout).':'Save failed — host browser only.';
+  refresh();
+ }else{
+  hubLocal=Object.assign({},hubLocal||{},patch);localStorage.setItem('abhub',JSON.stringify(hubLocal));
+  $('hubmsg').textContent='Applied on this device only. Open the room on the host PC to set it for everyone.';
+  if(state)applyHub(state.hub);
+ }
+}
+async function renameRoom(){
+ const name=$('roomName').value.trim();if(!name)return;
+ const r=await api('/api/hub',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({room:name})});
+ $('hubmsg').textContent=r.ok?'Room renamed.':'Rename failed — host browser only.';refresh();
 }
 async function refresh(){
  try{const r=await api('/api/state');state=await r.json();
- $('room').textContent=state.room;$('meta').textContent=state.online+' online'+(state.capacity?' / '+state.capacity:'');
+ $('room').textContent=state.room;document.title=state.room+' · AirBridge';
+ $('meta').textContent=state.online+' online'+(state.capacity?' / '+state.capacity:'');
  $('battery').textContent=state.battery.pct>=0?('Host battery '+state.battery.pct+'%'+(state.battery.ac?' (charging)':'')):'Host on AC power';
  $('clipcard').style.display=state.clip?'block':'none';$('chatcard').style.display=state.chat?'block':'none';
- $('people').innerHTML=state.devices.map(d=>esc(d.name)+(d.me?' (you)':'')+
-  (d.me?'':' <button class="ghost" onclick="pingDev(\''+d.id+'\')">Ping</button>')).join('<br>')||'No one yet';
+ $('hubnote').textContent=state.host?'You are the host browser — changes persist room-wide.':'Accent/theme/confetti apply to this device; room rename is host-only.';
+ $('renameRow').style.display=state.host?'flex':'none';
+ if(document.activeElement!==$('roomName'))$('roomName').value=state.room;
+ applyHub(state.hub);
+ $('people').innerHTML=state.devices.map(d=>esc(d.name)+(d.me?' (you)':'')+(d.approved===false?' — waiting approval':'')+
+  (d.me?'':' <button class="ghost" onclick="pingDev(\''+d.id+'\')">Ping</button>')+
+  (state.host&&!d.me?' <button class="ghost" onclick="findDev(\''+d.id+'\')">Find</button>':'')+
+  (state.host&&!d.me&&d.approved===false?' <button onclick="deviceAction(\''+d.id+'\',\'approve\')">Approve</button>':'')+
+  (state.host&&!d.me?' <button class="danger" onclick="deviceAction(\''+d.id+'\',\'kick\')">Kick</button>':'')
+ ).join('<br>')||'No one yet';
  if(state.chatSeq>chatSeq)loadChat();
  if(state.clipSeq>clipSeq){clipSeq=state.clipSeq;const cr=await api('/api/clip');const cj=await cr.json();
   if(cj.text!==undefined){$('clip').value=cj.text;$('clipmsg').textContent='From '+cj.from}}
  }catch(e){}
 }
+function appendChat(m){
+ chatSeq=Math.max(chatSeq,m.seq);
+ if(m.ping){beep();if(navigator.vibrate)navigator.vibrate([200,100,200]);
+  $('chatlog').innerHTML+='<div><b>'+esc(m.from)+'</b> pinged '+(m.to?'you':'the room')+'</div>'}
+ else $('chatlog').innerHTML+='<div><b>'+esc(m.from)+':</b> '+esc(m.text)+'</div>';
+ $('chatlog').scrollTop=1e9;
+}
 async function loadChat(){const r=await api('/api/chat?since='+chatSeq);const j=await r.json();
- for(const m of j.msgs){chatSeq=Math.max(chatSeq,m.seq);
-  if(m.ping){beep();if(navigator.vibrate)navigator.vibrate([200,100,200]);
-   $('chatlog').innerHTML+='<div><b>'+esc(m.from)+'</b> pinged '+(m.to?'you':'the room')+'</div>'}
-  else $('chatlog').innerHTML+='<div><b>'+esc(m.from)+':</b> '+esc(m.text)+'</div>'}
- $('chatlog').scrollTop=1e9}
+ for(const m of j.msgs)appendChat(m)}
 function beep(){try{const c=new (window.AudioContext||window.webkitAudioContext)();const o=c.createOscillator();
  o.frequency.value=880;o.connect(c.destination);o.start();o.stop(c.currentTime+0.25)}catch(e){}}
+function banner(t){const b=$('banner');b.textContent=t;b.style.display='block';
+ setTimeout(()=>b.style.display='none',6000)}
+function confettiBurst(){
+ if(!confettiOn)return;
+ const cv=$('conf');cv.width=innerWidth;cv.height=innerHeight;cv.style.display='block';
+ const ctx=cv.getContext('2d');const cols=['#58a6ff','#238636','#ff8c00','#db61a2','#a371f7','#f0f6fc'];
+ const ps=[];for(let i=0;i<140;i++)ps.push({x:Math.random()*cv.width,y:-20-Math.random()*cv.height*0.4,
+  vx:(Math.random()-0.5)*3,vy:2+Math.random()*4,s:5+Math.random()*6,c:cols[i%cols.length],r:Math.random()*Math.PI});
+ const t0=performance.now();
+ (function frame(t){ctx.clearRect(0,0,cv.width,cv.height);
+  for(const p of ps){p.x+=p.vx;p.y+=p.vy;p.r+=0.08;ctx.save();ctx.translate(p.x,p.y);ctx.rotate(p.r);
+   ctx.fillStyle=p.c;ctx.fillRect(-p.s/2,-p.s/2,p.s,p.s*0.6);ctx.restore()}
+  if(t-t0<2600)requestAnimationFrame(frame);else{cv.style.display='none';ctx.clearRect(0,0,cv.width,cv.height)}
+ })(t0);
+}
+// WebSocket push with automatic polling fallback.
+function startPoll(){if(!pollTimer)pollTimer=setInterval(refresh,2000)}
+function stopPoll(){if(pollTimer){clearInterval(pollTimer);pollTimer=null}}
+function wsSend(obj){if(ws&&ws.readyState===1){ws.send(JSON.stringify(obj));return true}return false}
+function connectWs(){
+ if(ws&&(ws.readyState===0||ws.readyState===1))return;
+ try{ws=new WebSocket((location.protocol==='https:'?'wss://':'ws://')+location.host+'/ws')}catch(e){startPoll();return}
+ ws.onopen=()=>{wsRetry=2000;stopPoll();$('wsstate').textContent='· live (WebSocket)';refresh()};
+ ws.onclose=()=>{ws=null;$('wsstate').textContent='· polling (reconnecting…)';startPoll();
+  if($('app').style.display!=='none')setTimeout(connectWs,wsRetry),wsRetry=Math.min(15000,wsRetry*2)};
+ ws.onerror=()=>{try{ws.close()}catch(e){}};
+ ws.onmessage=e=>{let m;try{m=JSON.parse(e.data)}catch(err){return}
+  if(m.type==='chat'||m.type==='ping'){if(m.seq>chatSeq)appendChat(m)}
+  else if(m.type==='clip'){clipSeq=Math.max(clipSeq,m.seq);
+   if(m.truncated){refresh()}else{$('clip').value=m.text;$('clipmsg').textContent='From '+m.from}}
+  else if(m.type==='presence'||m.type==='state')refresh();
+  else if(m.type==='vault')loadFiles();
+  else if(m.type==='progress'){
+   $('upmsg').textContent=(m.done?'Transfer complete: ':'Receiving ')+m.name+
+    (m.total?' ('+Math.round(m.size*100/m.total)+'%)':'');
+   if(m.done)loadFiles()}
+  else if(m.type==='transfer'){loadFiles();
+   if(state&&(m.from===state.me||m.from==='host'))confettiBurst()}
+  else if(m.type==='findphone'){
+   if(navigator.vibrate)navigator.vibrate([400,150,400,150,900]);
+   beep();setTimeout(beep,350);setTimeout(beep,700);
+   banner('📍 Find-my-phone: the host is ringing this device');
+   const orig=document.title;let flip=false;
+   const iv=setInterval(()=>{document.title=(flip=!flip)?'📍 FIND MY PHONE':orig},600);
+   setTimeout(()=>{clearInterval(iv);document.title=orig},6000)}
+ };
+}
 async function loadFiles(){
  const r=await api('/api/files?path='+encodeURIComponent(curPath));const j=await r.json();
  $('crumb').textContent='/'+curPath.replace(/\\/g,'/');
@@ -550,7 +696,7 @@ async function loadFiles(){
   '</div></div>'};
  $('grid').style.display=view==='grid'?'grid':'none';$('list').style.display=view==='list'?'block':'none';
  $('grid').innerHTML=items.map(cell).join('')||'<span class="muted">Vault is empty</span>';
- $('list').innerHTML=items.map(f=>'<div class="row" style="padding:6px 0;border-bottom:1px solid #30363d">'+
+ $('list').innerHTML=items.map(f=>'<div class="row" style="padding:6px 0;border-bottom:1px solid var(--border)">'+
   '<input type="checkbox" class="sel" value="'+esc(f.rel)+'"><span>'+(f.dir?'📁 ':'')+esc(f.name)+'</span>'+
   '<span class="muted">'+(f.dir?'':fmtSize(f.size))+'</span><span style="flex:1"></span>'+
   (f.dir?'<button class="ghost" onclick="openDir(\''+esc(f.rel).replace(/'/g,"\\'")+'\')">Open</button>'
@@ -593,7 +739,7 @@ async function uploadList(list){
  $('prog').style.display='block';
  for(const [file,rel] of list){$('upmsg').textContent='Uploading '+rel+' ('+fmtSize(file.size)+')';
   try{await uploadOne(file,rel)}catch(e){$('upmsg').textContent='Failed: '+rel+' — '+e.message;return}}
- $('upmsg').textContent='Upload complete';$('prog').style.display='none';loadFiles();
+ $('upmsg').textContent='Upload complete';$('prog').style.display='none';loadFiles();confettiBurst();
 }
 function uploadSel(){
  const list=[];
@@ -610,17 +756,81 @@ document.addEventListener('drop',async e=>{e.preventDefault();const list=[];
  for(const it of e.dataTransfer.items){const en=it.webkitGetAsEntry&&it.webkitGetAsEntry();
   if(en)await walk(en,'');else{const f=it.getAsFile();if(f)list.push([f,f.name])}}
  if(list.length)uploadList(list)});
-async function sendClip(){await api('/api/clip',{method:'POST',headers:{'Content-Type':'application/json'},
+async function sendClip(){
+ if(wsSend({type:'clip',text:$('clip').value})){$('clipmsg').textContent='Sent';return}
+ await api('/api/clip',{method:'POST',headers:{'Content-Type':'application/json'},
  body:JSON.stringify({text:$('clip').value})});$('clipmsg').textContent='Sent'}
 async function copyClip(){try{await navigator.clipboard.writeText($('clip').value);$('clipmsg').textContent='Copied'}catch(e){$('clip').select()}}
 async function sendChat(){const t=$('chatin').value.trim();if(!t)return;$('chatin').value='';
+ if(wsSend({type:'chat',text:t}))return;
  await api('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({text:t})});loadChat()}
-async function pingDev(id){await api('/api/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:id})})}
-async function pingHost(){await api('/api/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:'host'})})}
+async function pingDev(id){if(wsSend({type:'ping',to:id}))return;
+ await api('/api/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:id})})}
+async function pingHost(){if(wsSend({type:'ping',to:'host'}))return;
+ await api('/api/ping',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:'host'})})}
+async function findDev(id){const r=await api('/api/findphone',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({to:id})});
+ const j=await r.json().catch(()=>({}));
+ banner(j.ws>0?'Ringing that device now':'No live connection — ping queued for its next poll')}
+async function deviceAction(id,action){
+ if(action==='kick'&&!confirm('Kick this device from the room?'))return;
+ await api('/api/device',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({id:id,action:action})});
+ refresh()}
+// Ctrl+K command palette
+let palActions=[],palSel=0;
+function scrollToId(id){$(id).scrollIntoView({behavior:'smooth',block:'center'})}
+function buildPalette(){
+ palActions=[
+  {label:'Upload files',fn:()=>$('files').click()},
+  {label:'Upload folder',fn:()=>$('folder').click()},
+  {label:'Clipboard sync',fn:()=>{scrollToId('clipcard');$('clip').focus()}},
+  {label:'Peer chat',fn:()=>{scrollToId('chatcard');$('chatin').focus()}},
+  {label:'Room settings (accent / theme / confetti / rename)',fn:()=>scrollToId('hubcard')},
+  {label:'People — approve / kick / find list',fn:()=>scrollToId('people')},
+  {label:'Refresh vault',fn:()=>loadFiles()},
+  {label:'Ping host (chime)',fn:()=>pingHost()},
+  {label:'Toggle light/dark theme',fn:()=>saveHub({theme:document.documentElement.getAttribute('data-theme')==='light'?'dark':'light'})},
+ ];
+ if(state&&state.host)for(const d of state.devices){if(d.me)continue;
+  if(d.approved===false)palActions.push({label:'Approve '+d.name,fn:()=>deviceAction(d.id,'approve')});
+  palActions.push({label:'Find (ring) '+d.name,fn:()=>findDev(d.id)});
+  palActions.push({label:'Kick '+d.name,fn:()=>deviceAction(d.id,'kick')});
+ }
+}
+function renderPalette(){
+ const q=$('palInput').value.toLowerCase();
+ const list=palActions.filter(a=>a.label.toLowerCase().includes(q));
+ palSel=Math.max(0,Math.min(palSel,list.length-1));
+ $('palList').innerHTML=list.map((a,i)=>'<div class="palItem'+(i===palSel?' sel':'')+
+  '" data-i="'+i+'">'+esc(a.label)+'</div>').join('')||'<div class="muted" style="padding:10px">No matching command</div>';
+ [...$('palList').children].forEach((el,i)=>el.onclick=()=>{closePalette();list[i].fn()});
+ $('palList')._list=list;
+}
+function openPalette(){buildPalette();palSel=0;$('palInput').value='';
+ $('palette').style.display='block';renderPalette();$('palInput').focus()}
+function closePalette(){$('palette').style.display='none'}
+document.addEventListener('keydown',e=>{
+ if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='k'){e.preventDefault();
+  $('palette').style.display==='block'?closePalette():openPalette()}
+ else if($('palette').style.display==='block'){
+  const list=$('palList')._list||[];
+  if(e.key==='Escape')closePalette();
+  else if(e.key==='ArrowDown'){e.preventDefault();palSel=Math.min(list.length-1,palSel+1);renderPalette()}
+  else if(e.key==='ArrowUp'){e.preventDefault();palSel=Math.max(0,palSel-1);renderPalette()}
+  else if(e.key==='Enter'&&list[palSel]){const fn=list[palSel].fn;closePalette();fn()}
+ }
+});
+$('palInput').addEventListener('input',()=>{palSel=0;renderPalette()});
+$('palette').addEventListener('click',e=>{if(e.target.id==='palette')closePalette()});
+$('accentPick').addEventListener('change',e=>saveHub({accent:e.target.value}));
+$('themeSel').addEventListener('change',e=>saveHub({theme:e.target.value}));
+$('confettiChk').addEventListener('change',e=>saveHub({confetti:e.target.checked}));
+$('swatches').innerHTML=['#58a6ff','#ff8c00','#238636','#db61a2','#a371f7','#f85149']
+ .map(c=>'<button class="swatch" style="background:'+c+'" title="'+c+'" onclick="saveHub({accent:\''+c+'\'})"></button>').join(' ');
 $('chatin').addEventListener('keydown',e=>{if(e.key==='Enter')sendChat()});
 (async()=>{const r=await fetch('/api/state');
- if(r.ok){$('app').style.display='block';refresh();loadFiles()}else showPin();
- setInterval(refresh,2000)})();
+ if(r.ok){$('app').style.display='block';refresh();loadFiles();connectWs()}
+ else showPin();
+ startPoll()})();
 </script></body></html>)ABHTML");
 }
 
@@ -652,16 +862,23 @@ static DWORD WINAPI AbClipPollThread(LPVOID) {
         if (txt.empty() || txt.size() > 262144) continue;
         std::string u8 = StToUtf8(txt);
         std::string hash = AbHex(AbSha256Raw(u8));
+        long long seq = 0;
         EnterCriticalSection(&g_abCs);
         if (AbClipHostShouldSync(g_abClipState, hash)) {
             g_abClipState.lastSentHash = hash;
-            g_abClipText = u8; g_abClipFrom = "Host"; g_abClipSeq++;
+            g_abClipText = u8; g_abClipFrom = "Host"; seq = ++g_abClipSeq;
         }
         LeaveCriticalSection(&g_abCs);
+        if (seq) {
+            bool trunc = u8.size() > 65536;
+            Ab477Broadcast("{\"type\":\"clip\",\"seq\":" + std::to_string(seq) +
+                           ",\"from\":\"Host\",\"truncated\":" + (trunc ? "true" : "false") +
+                           ",\"text\":\"" + JsonEsc(trunc ? u8.substr(0, 65536) : u8) + "\"}");
+        }
     }
     return 0;
 }
-struct AbConn { SOCKET s; std::string ip; };
+struct AbConn { SOCKET s; std::string ip; void* tls = nullptr; };
 static void AbCollectZipFiles(const std::wstring& abs, const std::wstring& rel,
                               std::vector<std::pair<std::wstring, std::string>>& out) {
     DWORD attr = GetFileAttributesW(abs.c_str());
@@ -722,16 +939,20 @@ static void AbStreamZip(SOCKET s, const std::vector<std::pair<std::wstring, std:
 }
 static DWORD WINAPI AbConnThread(LPVOID lp) {
     AbConn* conn = (AbConn*)lp;
-    SOCKET s = conn->s; std::string ip = conn->ip; delete conn;
+    SOCKET s = conn->s; std::string ip = conn->ip; void* tls = conn->tls; delete conn;
+    g_abTlsCtx = tls;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     DWORD rto = 30000; setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, (const char*)&rto, sizeof(rto));
     std::string head; char buf[8192]; size_t hdrEnd = std::string::npos;
     while (head.size() < 65536) {
-        int r = recv(s, buf, sizeof(buf), 0); if (r <= 0) break;
+        int r = AbRecv(s, buf, sizeof(buf)); if (r <= 0) break;
         head.append(buf, (size_t)r);
         hdrEnd = head.find("\r\n\r\n"); if (hdrEnd != std::string::npos) break;
     }
-    if (hdrEnd == std::string::npos) { closesocket(s); CoUninitialize(); return 0; }
+    if (hdrEnd == std::string::npos) {
+        if (tls) Ab477TlsClose(tls);
+        closesocket(s); CoUninitialize(); return 0;
+    }
     std::string firstLine = head.substr(0, head.find("\r\n"));
     std::string method, target;
     { size_t sp1 = firstLine.find(' '), sp2 = firstLine.find(' ', sp1 + 1);
@@ -743,7 +964,7 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
     auto readBody = [&](long long cap) -> std::string {
         std::string body = body0;
         while ((long long)body.size() < contentLen && (long long)body.size() < cap) {
-            int r = recv(s, buf, sizeof(buf), 0); if (r <= 0) break;
+            int r = AbRecv(s, buf, sizeof(buf)); if (r <= 0) break;
             body.append(buf, (size_t)r);
         }
         if ((long long)body.size() > contentLen) body.resize((size_t)contentLen);
@@ -774,6 +995,18 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
         AbJson(s, 401, "{\"error\":\"join required\"}"); return false;
     };
     AbEnsureInit();
+    if (method == "GET" && path == "/ws") {
+        // WebSocket push channel: same session-cookie auth as the API.
+        // On success the upgrade owns (and closes) socket + TLS context.
+        if (needAuth() && Ab477WsUpgrade(s, head, devId, isHost, body0)) {
+            CoUninitialize();
+            return 0;
+        }
+        if (tls) Ab477TlsClose(tls);
+        closesocket(s);
+        CoUninitialize();
+        return 0;
+    }
     if (method == "GET" && (path == "/" || path == "/index.html")) {
         AbRespond(s, 200, "text/html; charset=utf-8", AbWebUiHtml());
     } else if (method == "POST" && path == "/api/join") {
@@ -799,6 +1032,7 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 std::string cookie = AbSessionMake(g_abSecret, id, exp);
                 LeaveCriticalSection(&g_abCs);
                 std::string extra = "Set-Cookie: ab=" + cookie + "; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200\r\n";
+                Ab477PresenceChanged();
                 if (admit == AB_ADMIT_PENDING)
                     AbJson(s, 403, "{\"error\":\"Waiting for host approval — ask the host to run :airbridge approve " + JsonEsc(name) + "\"}", extra);
                 else AbJson(s, 200, "{\"ok\":true,\"id\":\"" + id + "\"}", extra);
@@ -810,10 +1044,13 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
             std::string devs;
             ULONGLONG now = GetTickCount64();
             for (auto& kv : g_abDevices) {
-                if (kv.second.kicked || !kv.second.approved || now - kv.second.lastSeen >= 30000) continue;
+                if (kv.second.kicked) continue;
+                if (!kv.second.approved && !isHost) continue;   // pending list is host-only
+                if (kv.second.approved && now - kv.second.lastSeen >= 30000) continue;
                 if (!devs.empty()) devs += ",";
                 devs += "{\"id\":\"" + kv.second.id + "\",\"name\":\"" + JsonEsc(kv.second.name) +
-                        "\",\"me\":" + std::string(kv.second.id == devId ? "true" : "false") + "}";
+                        "\",\"me\":" + std::string(kv.second.id == devId ? "true" : "false") +
+                        ",\"approved\":" + std::string(kv.second.approved ? "true" : "false") + "}";
             }
             std::string j = "{\"room\":\"" + JsonEsc(StToUtf8(g_abSet.room)) + "\",\"online\":" +
                 std::to_string(AbOnlineCountLocked()) + ",\"capacity\":" + std::to_string(g_abSet.capacity) +
@@ -821,7 +1058,8 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 ",\"clip\":" + std::string(g_abSet.clipSync ? "true" : "false") +
                 ",\"chat\":" + std::string(g_abSet.chat ? "true" : "false") +
                 ",\"battery\":" + AbBatteryJson() + ",\"chatSeq\":" + std::to_string(g_abChatSeq) +
-                ",\"clipSeq\":" + std::to_string(g_abClipSeq) + ",\"devices\":[" + devs + "]}";
+                ",\"clipSeq\":" + std::to_string(g_abClipSeq) + ",\"devices\":[" + devs + "]" +
+                Ab477StateJsonExtra(isHost, devId) + "}";
             LeaveCriticalSection(&g_abCs);
             AbJson(s, 200, j);
         }
@@ -894,16 +1132,22 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                             if (!body0.empty()) { DWORD w = 0; WriteFile(f, body0.data(), (DWORD)body0.size(), &w, nullptr); wrote += w; }
                             std::vector<char> ub(65536);
                             while (wrote < contentLen) {
-                                int r = recv(s, ub.data(), (int)ub.size(), 0); if (r <= 0) break;
+                                int r = AbRecv(s, ub.data(), (int)ub.size()); if (r <= 0) break;
                                 DWORD w = 0; WriteFile(f, ub.data(), (DWORD)r, &w, nullptr); wrote += w;
                             }
                             CloseHandle(f);
                             long long newSize = cur + wrote;
                             bool done = (newSize >= total);
+                            Ab477Broadcast("{\"type\":\"progress\",\"name\":\"" +
+                                JsonEsc(StToUtf8(FileNameOf(fileAbs))) + "\",\"size\":" +
+                                std::to_string(newSize) + ",\"total\":" + std::to_string(total) +
+                                ",\"done\":" + (done ? "true" : "false") + ",\"from\":\"" +
+                                JsonEsc(devId.empty() ? "host" : devId) + "\"}");
                             if (done) {
                                 std::wstring dst = AbUniquePath(fileAbs);
                                 if (!MoveFileW(part.c_str(), dst.c_str())) { DeleteFileW(dst.c_str()); MoveFileW(part.c_str(), dst.c_str()); }
                                 DropRelayOnReceive(L"AirBridge", dst);
+                                Ab477OnTransferComplete(FileNameOf(dst), devId, true);
                             }
                             AbJson(s, 200, "{\"ok\":true,\"size\":" + std::to_string(newSize) + ",\"done\":" + (done ? "true" : "false") + "}");
                         }
@@ -925,6 +1169,7 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 op.fFlags = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT;
                 if (SHFileOperationW(&op) == 0 && !op.fAnyOperationsAborted) deleted++;
             }
+            if (deleted) Ab477Broadcast("{\"type\":\"vault\"}");
             AbJson(s, 200, "{\"ok\":true,\"deleted\":" + std::to_string(deleted) + "}");
         }
     } else if (method == "POST" && path == "/api/zip") {
@@ -966,16 +1211,23 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
             else {
                 std::string text = AbJsonGetStr(body, "text");
                 std::string hash = AbHex(AbSha256Raw(text));
-                std::string from = "Host";
+                std::string from = "Host"; long long seq = 0;
                 EnterCriticalSection(&g_abCs);
                 auto it = g_abDevices.find(devId); if (it != g_abDevices.end()) from = it->second.name;
                 bool apply = AbClipPeerShouldApply(g_abClipState, hash);
                 if (apply) {
                     g_abClipState.lastAppliedHash = hash;
-                    g_abClipText = text; g_abClipFrom = from; g_abClipSeq++;
+                    g_abClipText = text; g_abClipFrom = from; seq = ++g_abClipSeq;
                 }
                 LeaveCriticalSection(&g_abCs);
                 if (apply && !isHost) AbSetHostClipboard(StFromUtf8(text));
+                if (apply) {
+                    bool trunc = text.size() > 65536;
+                    Ab477Broadcast("{\"type\":\"clip\",\"seq\":" + std::to_string(seq) +
+                                   ",\"from\":\"" + JsonEsc(from) + "\",\"truncated\":" +
+                                   (trunc ? "true" : "false") + ",\"text\":\"" +
+                                   JsonEsc(trunc ? text.substr(0, 65536) : text) + "\"}");
+                }
                 AbJson(s, 200, "{\"ok\":true}");
             }
         }
@@ -1013,10 +1265,20 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 if (g_abChat.size() > 200) g_abChat.erase(g_abChat.begin(), g_abChat.begin() + (g_abChat.size() - 200));
                 std::string fromName = "Host";
                 auto it = g_abDevices.find(devId); if (it != g_abDevices.end()) fromName = it->second.name;
+                long long seq = m.seq;
                 LeaveCriticalSection(&g_abCs);
                 if (ping && to == "host") {
                     Beep(880, 220); Beep(1174, 260);
                     TipShow(L"AirBridge ping", StFromUtf8(fromName) + L" pinged this PC.", 0, false, nullptr, 0, nullptr);
+                }
+                {
+                    std::string ev = std::string("{\"type\":\"") + (ping ? "ping" : "chat") +
+                        "\",\"seq\":" + std::to_string(seq) + ",\"from\":\"" + JsonEsc(fromName) +
+                        "\",\"to\":\"" + JsonEsc(to) + "\",\"ping\":" + (ping ? "true" : "false") +
+                        ",\"text\":\"" + JsonEsc(text) + "\"}";
+                    Ab477Broadcast(ev, to);
+                    if (!to.empty() && to != devId)
+                        Ab477Broadcast(ev, devId.empty() ? "host" : devId);
                 }
                 AbJson(s, 200, "{\"ok\":true}");
             }
@@ -1054,12 +1316,63 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 AbSendFile(s, abs, true, AbHeaderVal(head, "range"));
             else AbJson(s, 403, "{\"error\":\"share expired or quota used\"}");
         }
+    } else if (method == "POST" && path == "/api/hub") {
+        // Hub customization (accent/theme/confetti/room rename): host browser
+        // only, persisted room-wide. Guests apply locally in their browser.
+        if (!isHost) AbJson(s, 403, "{\"error\":\"host only\"}");
+        else {
+            std::string body = readBody(65536);
+            std::string accent = AbJsonGetStr(body, "accent");
+            std::string theme = AbJsonGetStr(body, "theme");
+            std::string room = AbJsonGetStr(body, "room");
+            int confetti = -1;
+            if (body.find("\"confetti\":true") != std::string::npos) confetti = 1;
+            else if (body.find("\"confetti\":false") != std::string::npos) confetti = 0;
+            bool ok = Ab477SetHub(accent, theme, confetti);
+            if (ok && !room.empty()) {
+                EnterCriticalSection(&g_abCs);
+                g_abSet.room = StFromUtf8(room).substr(0, 48);
+                LeaveCriticalSection(&g_abCs);
+                AbSaveSettings();
+            }
+            if (ok) Ab477Broadcast("{\"type\":\"state\"}");
+            AbJson(s, ok ? 200 : 400, ok ? "{\"ok\":true}" : "{\"error\":\"bad hub settings\"}");
+        }
+    } else if (method == "POST" && path == "/api/device") {
+        if (!isHost) AbJson(s, 403, "{\"error\":\"host only\"}");
+        else {
+            std::string body = readBody(65536);
+            std::string id = AbJsonGetStr(body, "id");
+            std::string action = AbJsonGetStr(body, "action");
+            bool hit = false;
+            EnterCriticalSection(&g_abCs);
+            auto it = g_abDevices.find(id);
+            if (it != g_abDevices.end()) {
+                if (action == "approve") { it->second.approved = true; it->second.kicked = false; hit = true; }
+                else if (action == "kick") { it->second.kicked = true; hit = true; }
+            }
+            LeaveCriticalSection(&g_abCs);
+            if (hit && action == "kick") Ab477CloseDevice(id);
+            if (hit) { Ab477PresenceChanged(); Ab477Broadcast("{\"type\":\"state\"}"); }
+            AbJson(s, hit ? 200 : 404, hit ? "{\"ok\":true}" : "{\"error\":\"no such device\"}");
+        }
+    } else if (method == "POST" && path == "/api/findphone") {
+        if (!isHost) AbJson(s, 403, "{\"error\":\"host only\"}");
+        else {
+            std::string body = readBody(65536);
+            int sent = Ab477FindPhone(AbJsonGetStr(body, "to"));
+            if (sent < 0) AbJson(s, 404, "{\"error\":\"no such device\"}");
+            else AbJson(s, 200, "{\"ok\":true,\"ws\":" + std::to_string(sent) + "}");
+        }
     } else if (method == "POST" && path == "/api/leave") {
         EnterCriticalSection(&g_abCs); g_abDevices.erase(devId); LeaveCriticalSection(&g_abCs);
+        Ab477CloseDevice(devId);
+        Ab477PresenceChanged();
         AbJson(s, 200, "{\"ok\":true}");
     } else {
         AbJson(s, 404, "{\"error\":\"not found\"}");
     }
+    if (tls) Ab477TlsClose(tls);
     closesocket(s);
     CoUninitialize();
     return 0;
@@ -1092,6 +1405,8 @@ static DWORD WINAPI AbServerThread(LPVOID) {
     closesocket(ls); WSACleanup();
     return 0;
 }
+static DWORD WINAPI AbHotEdgeThread(LPVOID);
+static volatile LONG g_abHotEdgeRunning = 0;
 static void AirBridgeStart() {
     AbEnsureInit();
     AbVaultDir();
@@ -1101,10 +1416,16 @@ static void AirBridgeStart() {
         HANDLE t1 = CreateThread(nullptr, 0, AbServerThread, nullptr, 0, nullptr); if (t1) CloseHandle(t1);
         HANDLE t2 = CreateThread(nullptr, 0, AbClipPollThread, nullptr, 0, nullptr); if (t2) CloseHandle(t2);
     }
+    if (InterlockedCompareExchange(&g_abHotEdgeRunning, 1, 0) == 0) {
+        HANDLE t3 = CreateThread(nullptr, 0, AbHotEdgeThread, nullptr, 0, nullptr);
+        if (t3) CloseHandle(t3); else InterlockedExchange(&g_abHotEdgeRunning, 0);
+    }
     LocalSendStart();
+    Ab477OnServerStart();
 }
 static void AirBridgeStop() {
     InterlockedExchange(&g_abRunning, 0);
+    Ab477OnServerStop();
     EnterCriticalSection(&g_abCs); g_abDevices.clear(); LeaveCriticalSection(&g_abCs);
 }
 static std::wstring AirBridgeShareFile(const std::wstring& filePath) {
@@ -1112,6 +1433,7 @@ static std::wstring AirBridgeShareFile(const std::wstring& filePath) {
     if (!filePath.empty()) {
         int copied = 0;
         AbCopyRecursive(filePath, AbVaultDir(), copied);
+        if (copied) Ab477Broadcast("{\"type\":\"vault\"}");
     }
     std::wstring url = AbRoomUrl();
     ShowQrCard(L"AirBridge: " + g_abSet.room,
@@ -1146,6 +1468,7 @@ static DWORD WINAPI AbVaultCopyThread(LPVOID lp) {
     int copied = 0;
     for (auto& f : job->files) AbCopyRecursive(f, AbVaultDir(), copied);
     delete job;
+    if (copied) Ab477OnTransferComplete(L"Vault drop", "host", false);
     TipShow(L"AirBridge vault", std::to_wstring(copied) + L" file(s) shared with the room" +
             (AirBridgeRunning() ? L"." : L". Server is off — :airbridge on to let devices in."),
             0, false, nullptr, 0, nullptr);
@@ -1239,36 +1562,39 @@ static LRESULT CALLBACK AbFlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         {
             Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias);
             g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-            FillRectC(g, RGB(13, 17, 23), 0, 0, rc.right, rc.bottom);
-            FillRectC(g, C_ACCENT, 0, 0, rc.right, 3);
+            Ab477Theme th = Ab477GetTheme();
+            FillRectC(g, th.bg, 0, 0, rc.right, rc.bottom);
+            FillRectC(g, th.accent, 0, 0, rc.right, 3);
             AbEnsureInit();
             std::wstring title = L"AirBridge · " + g_abSet.room +
                 (AirBridgeRunning() ? L" · " + AbRoomUrl() : L" · server off (:airbridge on)");
-            DrawTextC(g, title, RGB(240, 246, 252), RectF(16.f, 10.f, (REAL)rc.right - 32.f, 20.f), 10.f, true);
+            DrawTextC(g, title, th.text, RectF(16.f, 10.f, (REAL)rc.right - 32.f, 20.f), 10.f, true);
             std::wstring sub = std::wstring(L"Clipboard sync ") + (g_abSet.clipSync ? L"ON" : L"OFF") +
                 L" · drop on a peer to send, or on the vault to share with the room · Esc closes";
-            DrawTextC(g, sub, RGB(150, 165, 185), RectF(16.f, 30.f, (REAL)rc.right - 32.f, 16.f), 8.5f);
+            DrawTextC(g, sub, th.muted, RectF(16.f, 30.f, (REAL)rc.right - 32.f, 16.f), 8.5f);
             if (g_abFlyPeers.empty()) {
                 DrawTextC(g, L"No LocalSend peers found yet — vault drop still works",
-                          RGB(150, 165, 185), RectF(16.f, 62.f, (REAL)rc.right - 32.f, 20.f), 9.f);
+                          th.muted, RectF(16.f, 62.f, (REAL)rc.right - 32.f, 20.f), 9.f);
             }
             for (int i = 0; i < (int)g_abFlyPeers.size() && i < 4; ++i) {
                 RECT r = AbFlyZoneRect(i);
                 bool hot = (g_abFlyHover == i);
-                FillRectC(g, hot ? C_ACCENT : RGB(30, 40, 56), r.left, r.top, r.right - r.left, r.bottom - r.top);
-                DrawTextC(g, g_abFlyPeers[(size_t)i].alias, hot ? RGB(12, 16, 22) : RGB(240, 246, 252),
+                FillRectC(g, hot ? th.accent : th.card, r.left, r.top, r.right - r.left, r.bottom - r.top);
+                DrawTextC(g, g_abFlyPeers[(size_t)i].alias, hot ? th.onAccent : th.text,
                           RectF((REAL)r.left + 6, (REAL)r.top + 6, (REAL)(r.right - r.left - 12), 20.f), 9.5f, true, StringAlignmentCenter);
                 DrawTextC(g, g_abFlyPeers[(size_t)i].protocol + L" · drop to send",
-                          hot ? RGB(12, 16, 22) : RGB(150, 170, 195),
+                          hot ? th.onAccent : th.muted,
                           RectF((REAL)r.left + 6, (REAL)r.top + 26, (REAL)(r.right - r.left - 12), 16.f), 8.f, false, StringAlignmentCenter);
             }
             RECT v = AbFlyZoneRect(-1);
             bool vhot = (g_abFlyHover == -1);
-            FillRectC(g, vhot ? RGB(35, 134, 54) : RGB(22, 32, 46), v.left, v.top, v.right - v.left, v.bottom - v.top);
-            Pen dash(Color(160, 88, 166, 255), 1.4f); dash.SetDashStyle(DashStyleDash);
+            FillRectC(g, vhot ? RGB(35, 134, 54) : th.card, v.left, v.top, v.right - v.left, v.bottom - v.top);
+            Pen dash(Color(160, GetRValue(th.accent), GetGValue(th.accent), GetBValue(th.accent)), 1.4f);
+            dash.SetDashStyle(DashStyleDash);
             g.DrawRectangle(&dash, (int)v.left, (int)v.top, (int)(v.right - v.left - 1), (int)(v.bottom - v.top - 1));
-            DrawTextC(g, L"Drop to share with room (vault)", RGB(240, 246, 252),
+            DrawTextC(g, L"Drop to share with room (vault)", vhot ? RGB(255, 255, 255) : th.text,
                       RectF((REAL)v.left, (REAL)v.top + 8, (REAL)(v.right - v.left), 22.f), 10.5f, true, StringAlignmentCenter);
+            Ab477FlyoutPaintExtra(g, rc);
         }
         BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
@@ -1329,6 +1655,7 @@ static DWORD WINAPI AbHotEdgeThread(LPVOID) {
             }
         } else edgeSince = 0;
     }
+    InterlockedExchange(&g_abHotEdgeRunning, 0);
     return 0;
 }
 
@@ -1356,12 +1683,12 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
             L" · chat " + (g_abSet.chat ? L"on" : L"off") +
             L" · whitelist " + (g_abSet.whitelist ? L"on" : L"off") + devs;
         LeaveCriticalSection(&g_abCs);
+        s += Ab477StatusExtra();
         tip(s);
     };
     if (low.empty() || low == L"status") { status(); return; }
     if (low == L"on") {
         AirBridgeStart();
-        HANDLE th = CreateThread(nullptr, 0, AbHotEdgeThread, nullptr, 0, nullptr); if (th) CloseHandle(th);
         ShowQrCard(L"AirBridge: " + g_abSet.room, L"Scan to join the room on Wi-Fi", AbRoomUrl());
         tip(L"Room is live at " + AbRoomUrl() + (g_abSet.pin.empty() ? L" (no PIN set — :airbridge pin 1234 to protect it)" : L" (PIN required)"));
         return;
@@ -1372,7 +1699,7 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
     if (low == L"vault") { ShellExecuteW(nullptr, L"open", AbVaultDir().c_str(), nullptr, nullptr, SW_SHOWNORMAL); return; }
     auto starts = [&](const wchar_t* p) { return low.compare(0, wcslen(p), p) == 0; };
     auto rest = [&](size_t n) { return Trim(arg.substr(n)); };
-    if (starts(L"pin")) {
+    if (low == L"pin" || starts(L"pin ")) {   // not "pinqr" (toggle below)
         std::wstring v = rest(3);
         if (Lower(v) == L"off" || v.empty()) { g_abSet.pin.clear(); AbSaveSettings(); tip(L"PIN off — anyone on your Wi-Fi can join."); }
         else if (v.size() == 4 && iswdigit(v[0]) && iswdigit(v[1]) && iswdigit(v[2]) && iswdigit(v[3])) {
@@ -1382,7 +1709,7 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
     }
     if (starts(L"room")) {
         std::wstring v = rest(4);
-        if (!v.empty()) { g_abSet.room = v.substr(0, 48); AbSaveSettings(); }
+        if (!v.empty()) { g_abSet.room = v.substr(0, 48); AbSaveSettings(); Ab477Broadcast("{\"type\":\"state\"}"); }
         tip(L"Room name: " + g_abSet.room); return;
     }
     if (starts(L"capacity") || starts(L"limit")) {
@@ -1403,6 +1730,7 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
             else if (v == L"off" || v == L"0") *t.field = false;
             else *t.field = !*t.field;
             AbSaveSettings();
+            Ab477Broadcast("{\"type\":\"state\"}");
             tip(std::wstring(t.label) + (*t.field ? L" ON." : L" OFF.")); return;
         }
     }
@@ -1410,19 +1738,25 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
         bool approve = starts(L"approve");
         std::wstring who = Lower(rest(approve ? 7 : 4));
         int hit = 0;
+        std::vector<std::string> kickedIds;
         EnterCriticalSection(&g_abCs);
         for (auto& kv : g_abDevices) {
             if (Lower(StFromUtf8(kv.second.name)) == who || Lower(StFromUtf8(kv.second.id)) == who) {
                 if (approve) { kv.second.approved = true; kv.second.kicked = false; }
-                else kv.second.kicked = true;
+                else { kv.second.kicked = true; kickedIds.push_back(kv.second.id); }
                 hit++;
             }
         }
         LeaveCriticalSection(&g_abCs);
+        for (auto& id : kickedIds) Ab477CloseDevice(id);
+        if (hit) { Ab477PresenceChanged(); Ab477Broadcast("{\"type\":\"state\"}"); }
         tip(hit ? (approve ? L"Approved." : L"Kicked — their session no longer works.")
                 : L"No device named that. :airbridge status lists devices.");
         return;
     }
-    tip(L"Usage: :airbridge on|off|status|qr|flyout|vault · pin 1234|pin off · room <name> · "
-        L"capacity <n> · uploads|clip|chat|whitelist on/off · approve <name> · kick <name>");
+    if (Ab477Command(low, arg)) return;
+    tip(L"Usage: :airbridge on|off|status|qr|flyout|vault|hub · pin 1234|pin off · room <name> · "
+        L"capacity <n> · uploads|clip|chat|whitelist on/off · approve <name> · kick <name> · "
+        L"find <name> · accent #rrggbb · theme dark|light · confetti on/off · "
+        L"dragflyout on/off · autostart on/off/windows · https on/off/qr");
 }
