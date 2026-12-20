@@ -70,6 +70,7 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #include <exception>
 #include <csignal>
 #include <set>
+#include <functional>
 
 #define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
 #include <winrt/base.h>
@@ -292,6 +293,8 @@ static const UINT WM_APP_PING_DONE = WM_APP + 77;    // 4.66.0: background ICMP 
 static const UINT WM_APP_EXPAND    = WM_APP + 78;    // 4.66.0: async text expander trigger (wparam = trigLen, lparam = std::wstring*)
 static const UINT WM_APP_ICONREADY = WM_APP + 79;    // 4.70.0: background icon worker finished resolving a per-file icon
 static const UINT WM_APP_ULTRASEARCH = WM_APP + 80;  // 4.71.0: async UltraSearch / UltraFind worker completed
+static const UINT WM_APP_ULTRABULK   = WM_APP + 81;
+static const UINT WM_APP_AIRFLYOUT   = WM_APP + 82;  // 4.76.0: hot-edge drag summons AirBridge flyout  // 4.76.0: bulk result operation progress (lparam = BulkProgress*)
 static const UINT WM_APP_SEARCH   = WM_APP + 20;     // MFT search worker -> launcher window: a file search finished
 static const UINT WM_APP_SMTC     = WM_APP + 71;     // 4.43.0: SMTC session update
 static const UINT WM_APP_AUTOSEARCH = WM_APP + 32;   // Focus search edit and position cursor on launch
@@ -3859,6 +3862,7 @@ struct MftVol {
     UINT driveType = DRIVE_FIXED;       // 4.75.0: DRIVE_FIXED/REMOVABLE/REMOTE/CDROM/RAMDISK
     DWORD volumeSerial = 0;             // 4.75.0: detects a swapped removable volume
     bool stale = false;                 // 4.75.0: cached copy that still needs a rescan
+    ULONGLONG gen = 0;                  // 4.76.0: publish generation (watcher path-map validity)
     bool fromMft = false;
     DWORDLONG journalId = 0;
     USN nextUsn = 0;
@@ -3900,6 +3904,12 @@ static volatile LONG g_mftForceFull = 0;      // 4.75.0: :reindex forces rescann
 static volatile LONG g_mftVolGen = 0;         // 4.75.0: bumped on hot-plug reconcile
 static std::vector<std::wstring> g_mftPendingRoots;  // roots with a worker in flight (under g_mftCs)
 static volatile LONG g_mftWorkersActive = 0;
+static volatile LONG64 g_mftVolGenCounter = 0;   // 4.76.0: MftVol.gen source
+// 4.76.0 walk-volume live tail (implemented in feat_v476_search.h)
+static void MftWatchEnsure(const std::wstring& root, wchar_t letter, UINT driveType, bool fromMft);
+static void MftWatchStopRoot(const std::wstring& root);
+static void MftWatchStopAll();
+static void MftWatchEnsureAllWalkVols();
 
 static void MftEnsureCs() { /* SRWLOCK_INIT: nothing to initialize */ }
 static inline void MftLockShared()    { AcquireSRWLockShared(&g_mftCs); }
@@ -4630,15 +4640,22 @@ static void MftPublishVol(MftVol&& vol) {
             break;
         }
     }
+    vol.gen = (ULONGLONG)InterlockedIncrement64(&g_mftVolGenCounter);
+    std::wstring pubRoot = vol.rootPath;
+    wchar_t pubLetter = vol.letter;
+    UINT pubType = vol.driveType;
+    bool pubFromMft = vol.fromMft;
     g_mftVols.push_back(std::move(vol));
     g_mftPendingRoots.erase(std::remove_if(g_mftPendingRoots.begin(), g_mftPendingRoots.end(),
         [&](const std::wstring& r) { return MftRootKey(r) == key; }), g_mftPendingRoots.end());
     MftRecountLocked();
     MftUnlockExcl();
+    MftWatchEnsure(pubRoot, pubLetter, pubType, pubFromMft);   // 4.76.0 live tail
     InterlockedExchange(&g_mftReady, 1);
     if (g_evEvent && !g_evQuit) SetEvent(g_evEvent);   // refresh any open search
 }
 static void MftDropVol(const std::wstring& rootPath) {
+    MftWatchStopRoot(rootPath);   // 4.76.0: volume gone, tail stops with it
     std::vector<MftVol> dropOld;
     MftLockExcl();
     std::wstring key = MftRootKey(rootPath);
@@ -4953,6 +4970,7 @@ static void MftBuildIndexAll() {
     MftUnlockExcl();
     InterlockedExchange(&g_mftReady, 1);
     InterlockedExchange(&g_mftIndexing, 0);
+    MftWatchEnsureAllWalkVols();   // 4.76.0: live tail for cache-kept walk volumes too
     if (g_evEvent && !g_evQuit) SetEvent(g_evEvent);
 }
 
@@ -5421,6 +5439,7 @@ static void EvQueueRunCount(const std::wstring& path) {
 }
 static void EvStop() {
     InterlockedExchange(&g_evQuit, 1);
+    MftWatchStopAll();   // 4.76.0: stop walk-volume live tails
     if (g_evThread) {
         SetEvent(g_evEvent);
         WaitForSingleObject(g_evThread, 1500);
@@ -9535,6 +9554,8 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v468_sys.h"
 #include "feat_v468_drop.h"
 #include "feat_v475_search.h"   // 4.75.0: boolean/content/duplicate parity helpers (before UltraSearch window)
+#include "feat_v476_search.h"   // 4.76.0: walk-volume live tail, bulk ops, saved searches
+#include "feat_v476_airbridge.h" // 4.76.0: AirBridge-style room/vault/clipboard/chat + drag flyout
 #include "feat_v470_perf.h"
 #include "feat_v475_dim.h"      // 4.75.0: dim inactive windows immediately (configurable)
 #include "feat_v472_spaces.h"
@@ -10341,6 +10362,7 @@ static const LCmd g_lcmds[] = {
     { L"tweaks", L"", L"Instant Windows toggles (Extensions, Hidden, Dark mode, Mouse accel, God Mode)", LC_LIST },
     { L"drop", L"[file]", L"StarDrop Radar: LocalSend v2 LAN discovery/transfer + QR Web Drop + Ctrl+V send", LC_ACT },
     { L"share", L"[file]", L"Instant LAN QR file share & phone browser upload/download server (:8974)", LC_ACT },
+    { L"airbridge", L"[on|off|status|pin|room|flyout]", L"AirBridge room: PIN vault, clipboard sync, peer chat, drag-drop flyout (:8974)", LC_ACT },
     { L"relay", L"[add <src> <folder|peer> <dst>]", L"Auto-forward incoming StarDrop files to a folder or peer", LC_LIST },
     { L"portcheck", L"<host:port>", L"Check TCP port reachability & connect latency in ms", LC_LIST },
     { L"perf", L"", L"Open live Performance Profiler HUD (search ms, paint us, RAM, handles, compact)", LC_ACT },
@@ -10433,6 +10455,7 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"wintweaks" || w == L"godmode") return L"tweaks";
     if (w == L"radar" || w == L"nekodrop" || w == L"localsend" || w == L"airdrop") return L"drop";
     if (w == L"qrshare" || w == L"webdrop") return L"share";
+    if (w == L"bridge") return L"airbridge";
     if (w == L"tcp" || w == L"tcping") return L"portcheck";
     if (w == L"profiler" || w == L"perfhud" || w == L"benchmark") return L"perf";
     if (w == L"powersaver") return L"eco";
@@ -12832,6 +12855,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         ShareStartFile(Trim(a));
         return;
     }
+    if (n == L"airbridge") { AirBridgeCommand(a); return; }
     if (n == L"relayadd") {
         size_t t1 = a.find(L'\t'), t2 = (t1 == std::wstring::npos) ? std::wstring::npos : a.find(L'\t', t1 + 1);
         if (t1 != std::wstring::npos && t2 != std::wstring::npos && RelayAddRule(a.substr(0, t1), a.substr(t1 + 1, t2 - t1 - 1), a.substr(t2 + 1)))
@@ -35420,6 +35444,7 @@ static bool OpenTerminal() {
 static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (g_wmShellHook && m == g_wmShellHook) return ShellHookMsg(w, l);
     switch (m) {
+    case WM_APP_AIRFLYOUT: AirBridgeFlyoutShow(); return 0;
     case WM_CREATE:
         SetTimer(h, 1, 600, nullptr); SetTimer(h, 2, 100, nullptr); SetTimer(h, 5, 900, nullptr);
         AddClipboardFormatListener(h);
@@ -42051,7 +42076,14 @@ static int RunSelfTest() {
         bool alphaOk = DimWinTargetAlpha(75) == 191 && DimWinClampOpacityPct(200) == 100 &&
                        DimWinClampDelayMs(-5) == 0;
         bool aliasOk = LcAlias(L"diminactive") == L"dimwindows";
-        STCheck(parseOk && decideOk && alphaOk && aliasOk,
+        // 4.76.0: persisted dimmed list round-trips (force-kill/upgrade restore)
+        DimWinState dw; dw.w = (HWND)(uintptr_t)0x1234; dw.pid = 4242; dw.addedLayer = true;
+        dw.origAlpha = 200; dw.origFlags = 2; dw.origKey = 0x112233; dw.dimmed = true;
+        auto dwBack = DimWinParse(DimWinSerialize({ dw }));
+        bool persistOk = dwBack.size() == 1 && dwBack[0].w == dw.w && dwBack[0].pid == 4242 &&
+                         dwBack[0].addedLayer && dwBack[0].origAlpha == 200 && dwBack[0].origKey == 0x112233 &&
+                         DimWinParse(L"garbage;;").empty();
+        STCheck(parseOk && decideOk && alphaOk && aliasOk && persistOk,
                 L"4.75.0 dim-inactive-windows: immediate by default, delay/opacity parsing and decisions",
                 L"");
     }
@@ -42072,6 +42104,220 @@ static int RunSelfTest() {
                   vIn[0].stale;
         DeleteFileW(cacheTmp.c_str());
         STCheck(ok, L"4.75.0 SDMFT3 cache round-trip preserves removable root/type/serial, marked stale", L"");
+    }
+
+    STAdd(L"");
+    STAdd(L"4.76.0 Live Walk Tail, Streaming Containers, PDF ToUnicode & Bulk Ops");
+    {
+        // Watcher batch coalescing: dedupe + add/remove pair cancellation.
+        std::vector<WatchEvent> ev = {
+            { FILE_ACTION_ADDED, L"a.txt" },
+            { FILE_ACTION_ADDED, L"a.txt" },
+            { FILE_ACTION_ADDED, L"tmp.tmp" },
+            { FILE_ACTION_REMOVED, L"tmp.tmp" },
+            { FILE_ACTION_MODIFIED, L"b.txt" },
+            { FILE_ACTION_RENAMED_OLD_NAME, L"old.txt" },
+            { FILE_ACTION_RENAMED_NEW_NAME, L"new.txt" },
+        };
+        auto co = WatchCoalesce(ev);
+        bool ok = co.size() == 5 && co[0].rel == L"a.txt" && co[1].rel == L"b.txt" &&
+                  co[2].action == FILE_ACTION_RENAMED_OLD_NAME &&
+                  co[3].action == FILE_ACTION_RENAMED_NEW_NAME;
+        // Coalesce keeps order: a, b, old, new = 4 after tmp pair cancels.
+        ok = co.size() == 4 && co[0].rel == L"a.txt" && co[1].rel == L"b.txt";
+        STCheck(ok, L"4.76.0 walk-volume watcher coalesces bursts (dedupe, temp add/remove cancel)", L"");
+    }
+    {
+        // Streaming inflate through a sink (constant memory path).
+        static const BYTE kDeflate[] = { 203,72,205,201,201,87,200,64,34,51,243,210,114,18,75,82,21,202,243,139,114,82,0 };
+        struct MemSource : InflateSource {
+            const BYTE* d; size_t n, at = 0;
+            MemSource(const BYTE* dd, size_t nn) : d(dd), n(nn) {}
+            bool Read(BYTE* buf, size_t want, size_t& got) override {
+                got = imin(want, n - at);
+                // Feed 3 bytes at a time to prove chunk-boundary handling.
+                got = imin(got, (size_t)3);
+                memcpy(buf, d + at, got);
+                at += got;
+                return true;
+            }
+        } src{ kDeflate, sizeof(kDeflate) };
+        CollectSink sink(1 << 20);
+        int r = InflateStreamRaw(src, sink, 0);
+        bool ok = r == 1 && sink.data == "hello hello hello inflate world";
+        STCheck(ok, L"4.76.0 streaming inflate decodes across tiny input chunks", L"");
+    }
+    {
+        // >64 MB container with a >32 MB stored entry; needle spans the
+        // 1 MB read-chunk boundary inside the entry. Old caps rejected both.
+        wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+        std::wstring fp = std::wstring(td) + L"sd_selftest_476.zip";
+        bool built = false;
+        {
+            HANDLE fh = CreateFileW(fp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                    FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (fh != INVALID_HANDLE_VALUE) {
+                auto put16 = [&](uint32_t v) {
+                    BYTE b[2] = { (BYTE)v, (BYTE)(v >> 8) };
+                    DWORD w = 0; WriteFile(fh, b, 2, &w, nullptr);
+                };
+                auto put32 = [&](uint32_t v) {
+                    BYTE b[4] = { (BYTE)v, (BYTE)(v >> 8), (BYTE)(v >> 16), (BYTE)(v >> 24) };
+                    DWORD w = 0; WriteFile(fh, b, 4, &w, nullptr);
+                };
+                auto header = [&](const char* name, uint32_t size) {
+                    put32(0x04034b50u); put16(20); put16(0); put16(0);   // stored
+                    put16(0); put16(0x21); put32(0);                     // crc unchecked by reader
+                    put32(size); put32(size);
+                    put16((uint32_t)strlen(name)); put16(0);
+                    DWORD w = 0; WriteFile(fh, name, (DWORD)strlen(name), &w, nullptr);
+                };
+                std::vector<BYTE> chunk(1 << 20, 'a');
+                header("filler.bin", 30u * 1024 * 1024);
+                for (int i = 0; i < 30; ++i) { DWORD w = 0; WriteFile(fh, chunk.data(), (DWORD)chunk.size(), &w, nullptr); }
+                const uint32_t bigSize = 40u * 1024 * 1024;
+                header("big.txt", bigSize);
+                const char* needle = "StreamNeedle476";
+                size_t needleAt = (1u << 20) - 5;   // spans the 1 MB chunk boundary
+                for (uint32_t off = 0; off < bigSize; off += (1u << 20)) {
+                    std::fill(chunk.begin(), chunk.end(), (BYTE)'a');
+                    // needle spans the 1 MB chunk boundary: part in this chunk, rest in the next
+                    size_t nlen = strlen(needle);
+                    if (off <= needleAt && needleAt < off + chunk.size()) {
+                        size_t part = chunk.size() - (needleAt - off);
+                        if (part > nlen) part = nlen;
+                        memcpy(chunk.data() + (needleAt - off), needle, part);
+                    } else if (off > needleAt && off < needleAt + nlen) {
+                        size_t skip = off - needleAt;
+                        memcpy(chunk.data(), needle + skip, nlen - skip);
+                    }
+                    DWORD w = 0; WriteFile(fh, chunk.data(), (DWORD)chunk.size(), &w, nullptr);
+                }
+                CloseHandle(fh);
+                built = true;
+            }
+        }
+        int ln = 0; std::wstring snip, where;
+        bool ok = built && UltraGrepFileEx(fp, L"streamneedle476", UltraGrepOpts(), ln, snip, where) &&
+                  where == L"big.txt";
+        DeleteFileW(fp.c_str());
+        STCheck(ok, L"4.76.0 streaming ZIP grep: >64MB container, >32MB entry, needle across chunk boundary", L"");
+    }
+    {
+        // PDF subset-font ToUnicode: bfchar + bfrange + hex-string Tj.
+        std::string pdf =
+            "%PDF-1.4\n"
+            "3 0 obj<</Type/Font/Subtype/Type0/BaseFont/ABCDEE+Subset/ToUnicode 4 0 R>>endobj\n"
+            "4 0 obj<</Length 220>>stream\n"
+            "/CIDInit /ProcSet findresource begin\n"
+            "12 dict begin\nbegincmap\n"
+            "2 beginbfchar\n<0001> <0048>\n<0002> <0065>\nendbfchar\n"
+            "2 beginbfchar\n<0003> <006C>\n<0004> <006F>\nendbfchar\n"
+            "1 beginbfrange\n<0010> <0012> <0058>\nendbfrange\n"
+            "endcmap\nend\nend\n"
+            "endstream\nendobj\n"
+            "5 0 obj<</Type/Page/Resources<</Font<</F1 3 0 R>>>>>>endobj\n"
+            "6 0 obj<</Length 60>>stream\n"
+            "BT /F1 12 Tf <00010002000300030004001000110012> Tj ET\n"
+            "endstream\nendobj\n%%EOF";
+        std::wstring text = PdfExtractText(pdf);
+        bool ok = text.find(L"HelloXYZ") != std::wstring::npos;
+        // Literal-string Tj with 2-byte codes through the same map.
+        std::string pdf2 =
+            "%PDF-1.4\n"
+            "4 0 obj<</Length 120>>stream\n"
+            "1 beginbfchar\n<0001> <0048>\nendbfchar\n"
+            "1 beginbfchar\n<0002> <0069>\nendbfchar\n"
+            "endstream\nendobj\n"
+            "6 0 obj<</Length 40>>stream\n"
+            "BT /F1 12 Tf (\\000\\001\\000\\002) Tj ET\n"
+            "endstream\nendobj\n%%EOF";
+        std::wstring text2 = PdfExtractText(pdf2);
+        ok = ok && text2.find(L"Hi") != std::wstring::npos;
+        STCheck(ok, L"4.76.0 PDF ToUnicode CMap (bfchar/bfrange) decodes hex + literal Tj strings", L"");
+    }
+    {
+        bool renameOk = BulkRenameName(L"Report-{n:000}{ext}", L"notes.txt", 7) == L"Report-007.txt" &&
+                        BulkRenameName(L"{name} ({n}){ext}", L"a.b.pdf", 2) == L"a.b (2).pdf" &&
+                        BulkRenameName(L"{name}/bad:name{ext}", L"x.txt", 1) == L"x_bad_name.txt";
+        std::set<std::wstring> taken = { L"a.txt", L"a (2).txt" };
+        bool uniqOk = BulkUniqueName(L"a.txt", taken) == L"a (3).txt" &&
+                      BulkUniqueName(L"b.txt", taken) == L"b.txt";
+        std::vector<SavedSearch> saved = {
+            { L"Reports", L"report AND 2026", L"not:draft", 1, L"CE", 5 },
+            { L"Tab\tName", L"\"quoted\"", L"", 0, L"", 0 },
+        };
+        auto round = SavedParse(SavedSerialize(saved));
+        bool savedOk = round.size() == 2 && round[0].nameQ == L"report AND 2026" &&
+                       round[0].contentQ == L"not:draft" && round[0].chip == 1 &&
+                       round[0].drives == L"CE" && round[0].toggles == 5 &&
+                       round[1].name == L"Tab\tName";
+        bool crcOk = UltraCrc32((const BYTE*)"123456789", 9) == 0xCBF43926u;
+        ZipStoreWriter zw;
+        zw.Add("xl/worksheets/sheet1.xml", "<worksheet/>");
+        std::string xlsx = zw.Finish();
+        std::vector<ZipEntryInfo> ents;
+        bool zipOk = ZipListEntries(xlsx, ents) && ents.size() == 1 &&
+                     ents[0].name == "xl/worksheets/sheet1.xml";
+        bool rtfOk = RtfEscape(L"a{b}\\c") == "a\\{b\\}\\\\c";
+        STCheck(renameOk && uniqOk && savedOk && crcOk && zipOk && rtfOk,
+                L"4.76.0 bulk rename pattern/unique names, saved searches, XLSX zip writer, RTF escape",
+                L"");
+    }
+
+    STAdd(L"4.76.0 AirBridge room security + flyout logic");
+    {
+        bool hmacOk = AbHmacSha256Hex("key", "The quick brown fox jumps over the lazy dog") ==
+                      "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
+        std::string cookie = AbSessionMake("secret", "dev123", 2000000000LL);
+        std::string devOut;
+        bool sessOk = AbSessionVerify("secret", cookie, 1900000000LL, devOut) && devOut == "dev123";
+        std::string tampered = cookie; tampered[tampered.size() - 1] ^= 1;
+        bool tamperOk = !AbSessionVerify("secret", tampered, 1900000000LL, devOut) &&
+                        !AbSessionVerify("secret", cookie, 2000000001LL, devOut) &&
+                        !AbSessionVerify("wrong", cookie, 1900000000LL, devOut);
+        bool ctOk = AbConstTimeEq("1234", "1234") && !AbConstTimeEq("1234", "1235") && !AbConstTimeEq("123", "1234");
+        AbPinRate rate; ULONGLONG now = 100000;
+        bool rateOk = true;
+        for (int i = 0; i < 5; ++i) rateOk = rateOk && AbPinAttempt(rate, false, now) == 0;
+        rateOk = rateOk && AbPinAttempt(rate, true, now) == -1;          // locked even with right PIN
+        rateOk = rateOk && AbPinAttempt(rate, true, now + 6000) == 1;    // lock expires, success resets
+        std::wstring resolved;
+        bool vaultOk = AbVaultResolve(L"C:\\Vault", L"a\\b\\c.txt", resolved) && resolved == L"C:\\Vault\\a\\b\\c.txt" &&
+                       !AbVaultResolve(L"C:\\Vault", L"..\\evil.txt", resolved) &&
+                       !AbVaultResolve(L"C:\\Vault", L"a\\..\\..\\evil", resolved) &&
+                       !AbVaultResolve(L"C:\\Vault", L"C:\\Windows\\x", resolved) &&
+                       !AbVaultResolve(L"C:\\Vault", L"\\server\\share", resolved) &&
+                       AbVaultResolve(L"C:\\Vault", L"", resolved) && resolved == L"C:\\Vault";
+        bool admitOk = AbRoomAdmit(2, 1, false, true, false, false) == AB_ADMIT_OK &&
+                       AbRoomAdmit(2, 2, false, true, false, false) == AB_ADMIT_FULL &&
+                       AbRoomAdmit(2, 2, false, true, false, true) == AB_ADMIT_OK &&
+                       AbRoomAdmit(0, 99, true, false, false, false) == AB_ADMIT_PENDING &&
+                       AbRoomAdmit(0, 0, false, true, true, false) == AB_ADMIT_KICKED;
+        AbClipState cs; cs.lastAppliedHash = "aaa"; cs.lastSentHash = "bbb";
+        bool clipOk = !AbClipHostShouldSync(cs, "aaa") && !AbClipPeerShouldApply(cs, "bbb") &&
+                      AbClipHostShouldSync(cs, "ccc") && AbClipPeerShouldApply(cs, "ccc");
+        const wchar_t dropList[] = L"C:\\a.txt\0D:\\folder\0\0";
+        auto dropped = AbParseDropList(dropList, 24);
+        bool dropOk = dropped.size() == 2 && dropped[0] == L"C:\\a.txt" && dropped[1] == L"D:\\folder";
+        std::string payload = "hello vault";
+        uint32_t crc = UltraCrc32((const uint8_t*)payload.data(), payload.size());
+        std::string zip = AbZipLocalHeader("dir/a.txt", crc, payload.size()) + payload;
+        std::string cent = AbZipCentralHeader("dir/a.txt", crc, payload.size(), 0);
+        std::string eocd; eocd.resize(22);
+        uint32_t sig = 0x06054b50u; memcpy(&eocd[0], &sig, 4);
+        uint16_t one = 1; memcpy(&eocd[8], &one, 2); memcpy(&eocd[10], &one, 2);
+        uint32_t cs32 = (uint32_t)cent.size(), co32 = (uint32_t)zip.size();
+        memcpy(&eocd[12], &cs32, 4); memcpy(&eocd[16], &co32, 4);
+        zip += cent + eocd;
+        std::vector<ZipEntryInfo> zents;
+        bool zipDlOk = ZipListEntries(zip, zents) && zents.size() == 1 && zents[0].name == "dir/a.txt" &&
+                       zents[0].uncompSize == payload.size();
+        bool privOk = AbIsPrivateIp("192.168.1.5") && AbIsPrivateIp("10.0.0.2") && AbIsPrivateIp("127.0.0.1") &&
+                      !AbIsPrivateIp("8.8.8.8") && !AbIsPrivateIp("172.32.0.1");
+        STCheck(hmacOk && sessOk && tamperOk && ctOk && rateOk && vaultOk && admitOk && clipOk && dropOk && zipDlOk && privOk,
+                L"4.76.0 AirBridge HMAC session/PIN lockout/vault traversal/room admit/clipboard echo/drop-list/ZIP download",
+                L"");
     }
 
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
