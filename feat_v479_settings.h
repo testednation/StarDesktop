@@ -141,6 +141,11 @@ struct SettingsGlobalsSnap {
     bool searchOnLaunch, ctrlVolAdjust, remoteServerOn, autoAllowLocation;
     bool dimOn, dimLoaded;
     bool dockFloating;
+    // 4.80.0 era-theme state (the theme cycle row drives ThemeApply)
+    int themeId, themeLabelStyle, themeStartStyle, themeBtnStyle, barSkin, menuScheme, menuMode, wallKind, wallGradDir;
+    bool barCenter, barAero, menuAero, dockMag, dockOn;
+    COLORREF barCustom, menuCustom, wallColor, wallGradA, wallGradB;
+    std::wstring themeFont;
     DWORD hk[HK_N];
     std::wstring updateUrl;
     std::map<HWND, int> vdOf;
@@ -168,6 +173,15 @@ static SettingsGlobalsSnap SettingsSnapGlobals() {
     s.remoteServerOn = g_remoteServerOn; s.autoAllowLocation = g_autoAllowLocation;
     s.dimOn = g_dimWinOn; s.dimLoaded = g_dimWinLoaded;
     s.dockFloating = DockGetFloating();
+    s.themeId = g_themeId; s.themeLabelStyle = g_themeLabelStyle;
+    s.themeStartStyle = g_themeStartStyle; s.themeBtnStyle = g_themeBtnStyle;
+    s.barSkin = g_barSkin; s.menuScheme = g_menuScheme; s.menuMode = g_menuMode;
+    s.wallKind = g_wallKind; s.wallGradDir = g_wallGradDir;
+    s.barCenter = g_barCenter; s.barAero = g_barAero; s.menuAero = g_menuAero;
+    s.dockMag = DockGetMag(); s.dockOn = DockAnyOnFwd();
+    s.barCustom = g_barCustom; s.menuCustom = g_menuCustom;
+    s.wallColor = g_wallColor; s.wallGradA = g_wallGradA; s.wallGradB = g_wallGradB;
+    s.themeFont = g_themeFont;
     for (int i = 0; i < HK_N; ++i) s.hk[i] = g_hk[i];
     s.updateUrl = g_updateUrl;
     s.vdOf = g_vdOf; s.vdHid = g_vdHid;
@@ -197,6 +211,15 @@ static void SettingsRestoreGlobals(const SettingsGlobalsSnap& s) {
     g_remoteServerOn = s.remoteServerOn; g_autoAllowLocation = s.autoAllowLocation;
     g_dimWinOn = s.dimOn; g_dimWinLoaded = s.dimLoaded;
     DockSetFloating(s.dockFloating);
+    g_themeId = s.themeId; g_themeLabelStyle = s.themeLabelStyle;
+    g_themeStartStyle = s.themeStartStyle; g_themeBtnStyle = s.themeBtnStyle;
+    g_barSkin = s.barSkin; g_menuScheme = s.menuScheme; g_menuMode = s.menuMode;
+    g_wallKind = s.wallKind; g_wallGradDir = s.wallGradDir;
+    g_barCenter = s.barCenter; g_barAero = s.barAero; g_menuAero = s.menuAero;
+    g_barCustom = s.barCustom; g_menuCustom = s.menuCustom;
+    g_wallColor = s.wallColor; g_wallGradA = s.wallGradA; g_wallGradB = s.wallGradB;
+    g_themeFont = s.themeFont;
+    DockSetMag(s.dockMag); DockShow(s.dockOn); FreeWallCache();
     for (int i = 0; i < HK_N; ++i) g_hk[i] = s.hk[i];
     g_vdOf = s.vdOf; g_vdHid = s.vdHid;
     g_updateUrl = s.updateUrl;
@@ -216,7 +239,7 @@ static const wchar_t* SettingsRowRegKey(int tab, int row) {
         case 0: return L"ThemeMode"; case 1: return L"AccentFollow"; case 2: return L"Dnd";
         case 3: return L"TaskbarPreviews"; case 4: return L"Previews"; case 5: return L"DragSnap";
         case 6: return L"FileManagerMode"; case 7: return L"Lang"; case 10: return L"RecentCount";
-        case 11: return L"UIMode"; default: return nullptr;
+        case 11: return L"UIMode"; case 13: return L"ThemeId"; case 14: return L"ThemeSound"; default: return nullptr;
     }
     if (tab == 1) switch (row) {
         case 0: return L"BarHeight"; case 1: return L"BarTop"; case 2: return L"AutoHide";
@@ -251,7 +274,7 @@ static SettingsTestResult SettingsTestRun() {
     // excluded -> 11, 6 Taskbar, 27 Desktop incl. 5 buttons excluded -> 22)
     // + 45 hotkeys + registry-only settings table below. docs/settings-test.md
     // carries the full classified list; keep this number in sync with it.
-    r.inventoried = 39 + HK_N;
+    r.inventoried = 41 + HK_N;   // 4.80.0: +era theme +theme sounds rows
 
     RegKeySnap snapMain; snapMain.path = REGKEY;
     RegKeySnap snapRun; snapRun.path = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -395,6 +418,7 @@ static SettingsTestResult SettingsTestRun() {
         { L"AbPinInQr", 1, 0 }, { L"AbUploads", 0, 1 }, { L"AbWhitelist", 1, 0 },
         { L"AbDragFlyout", 0, 1 }, { L"IndexServerPort", 8978, 1024 },
         { L"IndexServerTlsPort", 8979, 1025 },
+        { L"ThemeAccentOverride", 0x0A84FF, 0x000000 },   // 4.80.0
     };
     for (const RegSetting& s : kRegSettings) {
         ++r.regTested; ++r.inventoried;
