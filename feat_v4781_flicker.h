@@ -161,7 +161,7 @@ static bool SelfTest4781Flicker(std::wstring& detail) {
     ok = ok && !FlickerPresentUnchanged(c, b, 64, 0, 1, 8, 2);   // moved
     ok = ok && FlickerPresentUnchanged(c, b, 64, 0, 1, 8, 2);
     unsigned long long stamps[4] = { 1000, 3000, 5000, 0 };
-    double rate = FlickerRateCalc(stamps, 4, 11001, 10000);      // 2 in window -> 0.2/s
+    double rate = FlickerRateCalc(stamps, 4, 11001, 10000);      // 2 in window -> 0.2/s (1000 stamp just aged out)
     ok = ok && rate > 0.19 && rate < 0.21;
     ok = ok && FlickerRateCalc(stamps, 4, 100000, 10000) == 0.0;
     RECT r1 = { 0, 0, 10, 10 }, r2 = { 0, 0, 10, 10 }, r3 = { 0, 0, 11, 10 };
