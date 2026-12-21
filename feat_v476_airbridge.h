@@ -58,6 +58,26 @@ static std::string Ab478BuildSanExtension();
 static bool Ab478CertHasSans(const void* certCtx);
 static std::wstring Ab478CertSansText();
 static bool Ab478DeletePath(const std::wstring& path);
+// 4.81.0 feat_v481_airbridge.h hooks
+static bool Ab481ExtAuth(const std::string& head, const std::string& ip,
+                         std::string& devIdOut);
+static bool Ab481Command(const std::wstring& low, const std::wstring& arg);
+static bool Ab481HandleRoute(SOCKET s, const std::string& method,
+    const std::string& path, const std::string& target,
+    const std::string& head, const std::string& ip, bool isHost,
+    bool authed, const std::string& devId,
+    const std::function<std::string(long long)>& readBody);
+static void Ab481OnServerStart();
+static void Ab481OnServerStop();
+static std::wstring Ab481StatusExtra();
+static std::string Ab481StateJsonExtra(bool isHost);
+static bool Ab481DragEval(struct Ab477DragInputs in, POINT down,
+                          unsigned long long downTick);
+static bool Ab481OnDeviceApproved(const std::string& id);
+static bool Ab481OnDeviceKicked(const std::string& id);
+static bool Ab481OnDeviceLeave(const std::string& id);
+static std::string Ab481ExtTokenIssue(const std::string& label,
+    bool approved, const std::string& ip, std::string& idOut);
 static void Ab477DragGather(struct Ab477DragInputs& in, POINT down, POINT cur, HCURSOR& firstCursor);
 static void Ab478PureSelfTest(int& checks, int& fails);   // pure section of feat_v478
 static std::string Ab478TokenMake(const std::string& secret, const std::string& devId, long long expiry);
@@ -1097,13 +1117,19 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
     }
     if (!authed) {   // 4.78: extension bearer token (paired via /api/ext-pair)
         std::string extDev;
-        if (Ab478ExtAuth(head, ip, extDev)) { authed = true; devId = extDev; }
+        if (Ab481ExtAuth(head, ip, extDev)) { authed = true; devId = extDev; }   // 4.81 persistent + legacy
     }
     auto needAuth = [&]() -> bool {
         if (authed) return true;
         AbJson(s, 401, "{\"error\":\"join required\"}"); return false;
     };
     AbEnsureInit();
+    if (Ab481HandleRoute(s, method, path, target, head, ip, isHost, authed, devId, readBody)) {   // 4.81 ext-tokens
+        if (tls) Ab477TlsClose(tls);
+        closesocket(s);
+        CoUninitialize();
+        return 0;
+    }
     if (Ab478HandleRoute(s, method, path, target, head, ip, isHost, authed, devId, readBody)) {
         if (tls) Ab477TlsClose(tls);
         closesocket(s);
@@ -1474,7 +1500,8 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 else if (action == "kick") { it->second.kicked = true; hit = true; }
             }
             LeaveCriticalSection(&g_abCs);
-            if (hit && action == "kick") Ab477CloseDevice(id);
+            if (hit && action == "approve") Ab481OnDeviceApproved(id);   // 4.81.0
+            if (hit && action == "kick") { Ab481OnDeviceKicked(id); Ab477CloseDevice(id); }
             if (hit) { Ab477PresenceChanged(); Ab477Broadcast("{\"type\":\"state\"}"); }
             AbJson(s, hit ? 200 : 404, hit ? "{\"ok\":true}" : "{\"error\":\"no such device\"}");
         }
@@ -1487,6 +1514,7 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
             else AbJson(s, 200, "{\"ok\":true,\"ws\":" + std::to_string(sent) + "}");
         }
     } else if (method == "POST" && path == "/api/leave") {
+        Ab481OnDeviceLeave(devId);   // 4.81.0 unpair must not resurrect
         EnterCriticalSection(&g_abCs); g_abDevices.erase(devId); LeaveCriticalSection(&g_abCs);
         Ab477CloseDevice(devId);
         Ab477PresenceChanged();
@@ -1810,6 +1838,7 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
         LeaveCriticalSection(&g_abCs);
         s += Ab477StatusExtra();
         s += Ab478StatusExtra();
+        s += Ab481StatusExtra();   // 4.81 ext pairings
         tip(s);
     };
     if (low.empty() || low == L"status") { status(); return; }
@@ -1864,27 +1893,30 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
         bool approve = starts(L"approve");
         std::wstring who = Lower(rest(approve ? 7 : 4));
         int hit = 0;
-        std::vector<std::string> kickedIds;
+        std::vector<std::string> kickedIds, approvedIds;   // 4.81
         EnterCriticalSection(&g_abCs);
         for (auto& kv : g_abDevices) {
             if (Lower(StFromUtf8(kv.second.name)) == who || Lower(StFromUtf8(kv.second.id)) == who) {
-                if (approve) { kv.second.approved = true; kv.second.kicked = false; }
+                if (approve) { kv.second.approved = true; kv.second.kicked = false; approvedIds.push_back(kv.second.id); }
                 else { kv.second.kicked = true; kickedIds.push_back(kv.second.id); }
                 hit++;
             }
         }
         LeaveCriticalSection(&g_abCs);
-        for (auto& id : kickedIds) Ab477CloseDevice(id);
+        for (auto& id : approvedIds) Ab481OnDeviceApproved(id);   // 4.81
+        for (auto& id : kickedIds) { Ab481OnDeviceKicked(id); Ab477CloseDevice(id); }
         if (hit) { Ab477PresenceChanged(); Ab477Broadcast("{\"type\":\"state\"}"); }
         tip(hit ? (approve ? L"Approved." : L"Kicked — their session no longer works.")
                 : L"No device named that. :airbridge status lists devices.");
         return;
     }
+    if (Ab481Command(low, arg)) return;   // 4.81 exttokens, service refresh (before 4.78 service prefix)
     if (Ab477Command(low, arg)) return;
     tip(L"Usage: :airbridge on|off|status|qr|flyout|vault|hub · pin 1234|pin off · room <name> · "
         L"capacity <n> · uploads|clip|chat|whitelist on/off · approve <name> · kick <name> · "
         L"find <name> · accent #rrggbb · theme dark|light · confetti on/off · "
         L"dragflyout on/off · autostart on/off/windows · https on/off/qr · "
         L"mdns on/off · dragapps allow|deny|list · push status|test <name> · cert · pwa · "
-        L"service install [auto]|uninstall|start|stop|status");
+        L"service install [auto]|uninstall|start|stop|status|refresh · "
+        L"exttokens list|revoke <name|id|all>|expiry <days|never>");
 }
