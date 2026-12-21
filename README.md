@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0"><img src="https://img.shields.io/badge/release-v4.78.0-blue?style=flat-square" alt="Release v4.75.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1"><img src="https://img.shields.io/badge/release-v4.78.1-blue?style=flat-square" alt="Release v4.75.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -23,16 +23,16 @@
 
 ---
 
-## Download (`v4.78.0`)
+## Download (`v4.78.1`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.78.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `cedbcfaefe299298c11de4a89a3d2c9009fe00e314bc9db81258ef6eb0b39e08` |
-| [`StarDesktop-Portable-4.78.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `9d21b889eecbfa48b5c78971324e877dbe9b4a9f0ec6a25e6b187ec760f68900` |
-| [`StarDesktop-Portable-x86-4.78.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `29884855753c412c9434610d47219788ac5574f5c328089c72061d19b7a47188` |
-| [`StarDesktop-AirBridge-Extension-4.78.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `39ef8ebfb7911a3988287e70e9cb60b1e9b90d2a7c23f0767e27ba1518c15368` |
+| [`StarDesktop-Setup-4.78.1.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
+| [`StarDesktop-Portable-4.78.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
+| [`StarDesktop-Portable-x86-4.78.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
+| [`StarDesktop-AirBridge-Extension-4.78.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
