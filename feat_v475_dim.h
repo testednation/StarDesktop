@@ -1,8 +1,8 @@
 #pragma once
 // ---- 4.75.0: Dim inactive windows (per-window, distinct from the :spotlight overlay) ----
 // Every visible top-level window that is not the foreground window is faded to a
-// configurable opacity (default 75%, i.e. 25% dim) as soon as it loses foreground
-// (default delay 0 ms = immediate; configurable), and restored instantly when it
+// configurable opacity (default 75%, i.e. 25% dim) after it loses foreground
+// (default delay 0 ms once enabled; configurable), and restored instantly when it
 // becomes foreground again. Original style/alpha state is tracked per window and
 // restored exactly; windows we cannot safely restore are never touched:
 //   - already layered with alpha < 255 or a colour key (their own transparency)
@@ -12,7 +12,8 @@
 //   - elevated windows whose style we cannot change (UIPI) fail gracefully
 // Clean restore of every tracked window happens on feature-off and on shell exit.
 // Command: :dimwindows on|off|toggle|status|<seconds>s|<percent>%   (alias :diminactive)
-// Registry: HKCU\Software\StarDesktop  DimWindows (1), DimWindowsDelayMs (0),
+// Registry: HKCU\Software\StarDesktop  DimWindows (0 = off by default since 4.79.0;
+//           an explicit DimWindows=1 opt-in is preserved), DimWindowsDelayMs (0),
 //           DimWindowsOpacityPct (75)
 
 static bool WinFxHasOpacity(HWND w);   // defined with WinFx in main.cpp (window-rules opacity)
@@ -30,8 +31,8 @@ struct DimWinState {
     bool dimmed = false;
 };
 
-static bool g_dimWinOn = true;
-static int g_dimWinDelayMs = 0;          // 0 = dim immediately (user-specified default)
+static bool g_dimWinOn = false;   // 4.79.0: off by default (explicit DimWindows=1 still honoured)
+static int g_dimWinDelayMs = 0;          // 0 = dim immediately once the feature is enabled
 static int g_dimWinOpacityPct = 75;      // inactive windows fade to 75% opacity
 static std::vector<DimWinState> g_dimWins;
 static HWND g_dimWinMsgWnd = nullptr;    // message-only window owning the timers
@@ -77,7 +78,7 @@ static int DimWinParseArg(const std::wstring& argIn, int& value) {
 static bool DimWinShouldDim(bool featureOn, bool isForeground, ULONGLONG inactiveSince,
                             ULONGLONG now, int delayMs) {
     if (!featureOn || isForeground) return false;
-    if (delayMs <= 0) return true;                       // immediate (default)
+    if (delayMs <= 0) return true;                       // immediate once enabled
     if (inactiveSince == 0) return false;
     return now - inactiveSince >= (ULONGLONG)delayMs;
 }
@@ -85,7 +86,7 @@ static bool DimWinShouldDim(bool featureOn, bool isForeground, ULONGLONG inactiv
 static void DimWinLoadSettings() {
     if (g_dimWinLoaded) return;
     g_dimWinLoaded = true;
-    g_dimWinOn = RegGetDword(L"DimWindows", 1) != 0;
+    g_dimWinOn = RegGetDword(L"DimWindows", 0) != 0;   // 4.79.0: absent value = off; explicit 1 stays on
     g_dimWinDelayMs = DimWinClampDelayMs((int)RegGetDword(L"DimWindowsDelayMs", 0));
     g_dimWinOpacityPct = DimWinClampOpacityPct((int)RegGetDword(L"DimWindowsOpacityPct", 75));
 }
