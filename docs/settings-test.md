@@ -1,4 +1,4 @@
-# Settings inventory & function test (4.79.0)
+# Settings inventory & function test (4.81.0)
 
 StarDesktop's settings were inventoried from the code (Settings-window rows in
 `ST_ROWS`, the hotkey table `HK_TABLE`, and every `RegGetDword` / `RegSetDword`
@@ -45,9 +45,9 @@ tested; dimming is stopped after its checks.
 | Settings window — Taskbar | 6 | 6 | UI apply path, full cycle |
 | Settings window — Desktop (22 settings; 5 buttons are actions) | 22 | 21 | UI apply path; auto-allow-location excluded (below) |
 | Hotkey bindings (Keys tab) | 45 | 45 | rebind (Shift+Ctrl+F24) → clear → restore exact original incl. "shipped default" |
-| Registry settings outside the Settings window (DWORD) | 59 | 59 | alternate + boundary persistence round-trip |
-| Registry settings outside the Settings window (string) | 9 | 9 | alternate + empty persistence round-trip |
-| **Total inventoried user-facing settings** | **154** | **153** | + 4 dim-default sub-checks (4.80.0: +era theme, +theme sounds, +accent override) |
+| Registry settings outside the Settings window (DWORD) | 67 | 67 | alternate + boundary persistence round-trip |
+| Registry settings outside the Settings window (string) | 10 | 10 | alternate + empty persistence round-trip |
+| **Total inventoried user-facing settings** | **163** | **162** | + 4 dim-default sub-checks (4.80.0: +era theme, +theme sounds, +accent override; 4.81.0: +MacMenuBar/MacGenie/MacGenieMs/MacSpotlightPill, ContentIndexUsnOn/PollMs, GraphLoopbackPort, AbExtTokenDays, IndexUsers481) |
 
 Settings-window settings tested: theme mode, accent-follow, do-not-disturb,
 taskbar previews, launcher previews, drag-snap, file-manager mode, language,
@@ -157,12 +157,11 @@ StartIconPath, UpdateUrl, WxPlace, WallFeed, NtpHost, IndexRemoteHost.
 
 ## Results
 
-Wine `--self-test` (Xvfb, 1280x800) for 4.79.0: **485 ok / 4 FAIL** of 489
-checks. The 4 failures are pre-existing/environmental: Start-menu index
-(0 programs under Wine), Quick Uninstaller (0 apps), power plans/TCP
-(0 under Wine), and the `IconForPathFast` timing check (75 ms under heavy
-parallel load; it is load-dependent). All 5 new settings checks pass
-(dim-default 4/4, Settings rows 38/38, hotkeys 45/45, registry settings
-67/67, restore-exactly), as do all 7 new drag-&-drop checks. Baselines:
-4.78.0 472 ok / 4 FAIL, 4.78.1 474 ok / 3 FAIL — no new failures; the
-12 new 4.79 checks account for the increase.
+Wine `--self-test` (Xvfb, 1280x800) for 4.81.0: **588 ok / 4 FAIL**.
+The 4 failures are the same pre-existing/environmental ones as 4.79.0/4.80.0
+(Start-menu index 0 programs under Wine, Quick Uninstaller 0 apps, power
+plans/TCP 0 under Wine, `IconForPathFast` timing). Settings: inventoried
+163, Settings window 40/40, hotkeys 45/45, registry settings 77/77,
+dim-default 4/4, restored exactly — 162/163 tested, auto-allow-location
+still inventoried-not-driven (above). Baselines: 4.80.0 491 ok / 4 FAIL —
+no new failures; 97 new 4.81 checks account for the increase.
