@@ -424,11 +424,22 @@ static void FillRectC(Graphics& g, COLORREF c, int x, int y, int w, int h, BYTE 
     SolidBrush b(ToColor(c, a)); g.FillRectangle(&b, x, y, w, h);
 }
 
+// 4.80.0: era-theme presentation state (set by feat_v480_themes.h ThemeApply).
+// Declared early because DrawTextC's default font follows the theme.
+static int g_themeId = 0;                    // ThemeId: 0 StarDesktop, 1 win95 ... 10 win11
+static std::wstring g_themeFont = L"Segoe UI";
+static int g_themeLabelStyle = 0;            // desktop labels: 0 transparent, 1 classic opaque, 2 macOS pill
+static int g_themeStartStyle = 0;            // 0 glyph, 1 classic Start button, 2 orb, 3 macOS menu bar
+static int g_themeBtnStyle = 0;              // task buttons: 0 flat, 1 bevel, 2 glass, 3 macOS
 static void DrawTextC(Graphics& g, const std::wstring& s, COLORREF c, RectF r, float size = 11.f,
                       bool bold = false, StringAlignment al = StringAlignmentNear, bool wrap = false,
-                      const wchar_t* family = L"Segoe UI") {
-    FontFamily ff(family);
-    Font f(&ff, size, bold ? FontStyleBold : FontStyleRegular, UnitPoint);
+                      const wchar_t* family = nullptr) {
+    if (!family) family = g_themeFont.empty() ? L"Segoe UI" : g_themeFont.c_str();
+    FontFamily ff(family), fb(L"Segoe UI");
+    const FontFamily* useFf = &ff;
+    if (ff.GetLastStatus() != Ok)   // 4.80.0: era font missing -> graceful substitute, never invisible text
+        useFf = fb.GetLastStatus() == Ok ? &fb : FontFamily::GenericSansSerif();
+    Font f(useFf, size, bold ? FontStyleBold : FontStyleRegular, UnitPoint);
     StringFormat sf;
     sf.SetAlignment(al);
     sf.SetLineAlignment(wrap ? StringAlignmentNear : StringAlignmentCenter);
@@ -1277,7 +1288,10 @@ static const BarSkinCols g_barSkins[] = {
                                    RGB(0,0,0), RGB(0,0,0), RGB(0,0,0), RGB(0,0,0), RGB(0,0,0) },
     { L"Windows Vista",            RGB(0x5A,0x5E,0x64), RGB(0x3A,0x3E,0x44), RGB(0x24,0x28,0x2E), RGB(0x12,0x14,0x18),
                                    RGB(0xF0,0xF3,0xF7), RGB(0x4A,0x52,0x5C),
-                                   RGB(0,0,0), RGB(0,0,0), RGB(0,0,0) },
+                                   RGB(0x3E,0x6E,0xA8), RGB(0x8F,0xBE,0xE8), RGB(0x1E,0x3E,0x5E) },
+    { L"Windows 7 - Aero",         RGB(0xC8,0xDC,0xEE), RGB(0x8E,0xB8,0xD8), RGB(0x5E,0x8E,0xBE), RGB(0x3E,0x6E,0x9E),
+                                   RGB(0x10,0x20,0x30), RGB(0xE8,0xF2,0xFA),
+                                   RGB(0x3E,0x6E,0xA8), RGB(0x8F,0xBE,0xE8), RGB(0x1E,0x3E,0x5E) },
 };
 static int g_barSkin = 0;                               // 0 the colour scheme, 1 Luna Blue, 2 Luna Silver, 3 Luna Olive, 4 Windows 11 (BarSkin)
 static bool g_barCenter = false;                        // centre the taskbar buttons - the Windows 11 layout (BarCenter)
@@ -1407,6 +1421,18 @@ static void PaintLunaStartOrb(Graphics& g, int x, int y, int w, int h, bool hot)
     g.FillPath(&gl, &gloss);
 }
 
+// 4.80.0: classic raised/sunken bevel (Win95/2000), drawn procedurally.
+static void PaintBevel(Graphics& g, int x, int y, int w, int h, bool sunken, COLORREF face) {
+    FillRectC(g, face, x, y, w, h);
+    COLORREF hi = sunken ? RGB(0x40,0x40,0x40) : RGB(0xFF,0xFF,0xFF);
+    COLORREF lo = sunken ? RGB(0xFF,0xFF,0xFF) : RGB(0x40,0x40,0x40);
+    COLORREF hi2 = sunken ? RGB(0x80,0x80,0x80) : RGB(0xDF,0xDF,0xDF);
+    COLORREF lo2 = sunken ? RGB(0xDF,0xDF,0xDF) : RGB(0x80,0x80,0x80);
+    FillRectC(g, hi, x, y, w, 1); FillRectC(g, hi, x, y, 1, h);
+    FillRectC(g, lo, x, y + h - 1, w, 1); FillRectC(g, lo, x + w - 1, y, 1, h);
+    FillRectC(g, hi2, x + 1, y + 1, w - 2, 1); FillRectC(g, hi2, x + 1, y + 1, 1, h - 2);
+    FillRectC(g, lo2, x + 1, y + h - 2, w - 2, 1); FillRectC(g, lo2, x + w - 2, y + 1, 1, h - 2);
+}
 static void SetBarOpacity(int pct, bool remember, bool persist = true) {
     pct = pct < 10 ? 10 : (pct > 100 ? 100 : pct);
     g_barOpacity = pct; if (persist) RegSetDword(L"BarOpacity", (DWORD)pct);
@@ -2396,9 +2422,10 @@ static void LayoutBtns(int barW) {
         } else center = false;
     }
     if (!center) {
-        g_startRect = { 0, 0, START_W, TASKBAR_H };
-        g_vdOrigin = START_W + 6;
-        x = START_W + 8 + VdStripW();
+        int startW = g_themeStartStyle == 1 ? 76 : (g_themeStartStyle == 3 ? 500 : START_W);   // 4.80.0 classic Start / mac menu bar
+        g_startRect = { 0, 0, startW, TASKBAR_H };
+        g_vdOrigin = startW + 6;
+        x = startW + 8 + VdStripW();
     }
     int avail = right - x - npin * (PIN_W + 2) - nsp * (SPACER_W + 2);
     int w = center ? PIN_W : (nun ? avail / nun - 2 : 0);
@@ -10277,6 +10304,9 @@ struct SettingsTestResult {
     std::wstring failures;    // "; "-joined names of anything that failed
 };
 static SettingsTestResult SettingsTestRun();
+static int ThemeCount(); static const wchar_t* ThemeName(int i); static int ThemeIdByKey(const std::wstring& k);
+static void ThemeApply(int id, bool persist = true); static void ThemeLoad();
+static std::wstring ThemeExportText(); static bool ThemeImportText(const std::wstring& text, std::wstring& err);
 static std::wstring SettingsTestSummary(const SettingsTestResult&);
 enum { LC_ACT = 0, LC_NUM, LC_PASS, LC_LIST, LC_CMD };       // run at once / needs a number / is handed to a plugin / shows results / a command line
 struct LCmd { const wchar_t* name; const wchar_t* usage; const wchar_t* desc; int type; };
@@ -10312,6 +10342,7 @@ static const LCmd g_lcmds[] = {
     { L"settings", L"", L"Windows Settings", LC_ACT },
     { L"shellsettings", L"", L"StarDesktop settings (window)", LC_ACT },
     { L"settingstest", L"", L"Function-test every setting and restore it exactly (non-destructive)", LC_ACT },
+    { L"theme", L"[win95|win2000|xp-blue|xp-olive|xp-silver|vista|win7|macos-light|macos-dark|win11|default|list|export|import <file>|accent RRGGBB|sound on|off]", L"Era theme (RetroBar / macOS): layout, metrics, font and labels together", LC_ACT },
     { L"menusize", L"<auto|small|medium|large|px>", L"Size the start menu, or reset it to auto", LC_ACT },
     { L"ui", L"<classic|metro|win7>", L"Switch the start menu layout (classic, Metro or Windows 7)", LC_ACT },   // 4.19.0
     { L"dock", L"[<profile>]", L"Show or hide the dock (Win+Shift+D), or switch to a saved profile", LC_ACT },   // 4.22.0
@@ -12654,6 +12685,46 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         TipShow(L"Focus Spotlight", g_spotFocusMode ? L"Dimming everything behind the active foreground window." : L"Focus Spotlight turned off.", 0, false, nullptr, 0, nullptr);
         return;
     }
+    if (n == L"theme") {                                     // 4.80.0 era themes
+        std::wstring v = Trim(a), lv = Lower(v);
+        if (lv.empty() || lv == L"list") {
+            std::wstring s = L"Current: " + std::wstring(ThemeName(g_themeId)) + L". Themes:";
+            for (int i = 0; i < ThemeCount(); ++i) s += L"\n" + std::to_wstring(i) + L" " + ThemeName(i);
+            s += L"\n:theme win95 | macos-dark | default (restores your layout) | export | import <file> | accent RRGGBB | sound on";
+            TipShow(L"Era theme", s, 0, false, nullptr, 0, nullptr);
+        } else if (lv == L"export") {
+            TipShow(L"Era theme export", ThemeExportText() + L"Save as a .sdtheme text file; :theme import <file> reads it back.", 0, false, nullptr, 0, nullptr);
+        } else if (lv.rfind(L"import ", 0) == 0) {
+            std::wstring path = Trim(v.substr(7));
+            HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            std::wstring text, err; bool ok = false;
+            if (f != INVALID_HANDLE_VALUE) {
+                char buf[8192]; DWORD rd = 0;
+                if (ReadFile(f, buf, sizeof(buf) - 1, &rd, nullptr)) {
+                    buf[rd] = 0; int wn = MultiByteToWideChar(CP_UTF8, 0, buf, (int)rd, nullptr, 0);
+                    text.resize(wn); MultiByteToWideChar(CP_UTF8, 0, buf, (int)rd, &text[0], wn);
+                    ok = ThemeImportText(text, err);
+                }
+                CloseHandle(f);
+            } else err = L"cannot open " + path;
+            TipShow(L"Era theme import", ok ? L"Applied: " + std::wstring(ThemeName(g_themeId)) : L"Failed: " + err, 0, false, nullptr, 0, nullptr);
+        } else if (lv.rfind(L"accent ", 0) == 0) {
+            long c = wcstol(Trim(v.substr(7)).c_str(), nullptr, 16);
+            RegSetDword(L"ThemeAccentOverride", (DWORD)c);
+            RegSetDword((L"ThemeAccent" + std::to_wstring(g_themeId)).c_str(), (DWORD)c);
+            ThemeApply(g_themeId);
+            TipShow(L"Era theme", L"Custom accent applied on top of " + std::wstring(ThemeName(g_themeId)) + L".", 0, false, nullptr, 0, nullptr);
+        } else if (lv == L"sound on" || lv == L"sound off") {
+            RegSetDword(L"ThemeSound", lv == L"sound on" ? 1 : 0);
+            TipShow(L"Era theme", lv == L"sound on" ? L"Classic theme sounds on (system sound on switch)." : L"Classic theme sounds off.", 0, false, nullptr, 0, nullptr);
+        } else {
+            int id = ThemeIdByKey(v);
+            if (id < 0) TipShow(L"Era theme", L"Unknown theme. :theme list shows them all.", 0, false, nullptr, 0, nullptr);
+            else { ThemeApply(id); TipShow(L"Era theme", L"Applied: " + std::wstring(ThemeName(id)) +
+                (id == 0 ? L" (your previous layout restored)." : L". :theme default restores your previous layout."), 0, false, nullptr, 0, nullptr); }
+        }
+        return;
+    }
     if (n == L"settingstest") {
         SettingsTestResult sr = SettingsTestRun();
         TipShow(L"Settings test", SettingsTestSummary(sr), 0, false, nullptr, 0, nullptr);
@@ -13552,6 +13623,7 @@ enum {
     T_D_AUTOLOC, T_D_AUTOLOC_H, T_D_NETREPAIR, T_D_NETREPAIR_H,                                                 // 4.64.0: location & internet repair
     T_D_DIMWIN, T_D_DIMWIN_H,                                                                                   // 4.75.0: dim inactive windows
     T_A_TOUR,
+    T_G_ERA, T_G_ERA_H, T_G_THEME_SOUND, T_G_THEME_SOUND_H,   // 4.80.0 era themes
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 45
 };
@@ -13722,6 +13794,10 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_DIMWIN        */ { L"Dim inactive windows", L"\u6697\u5316\u975e\u6d3b\u52a8\u7a97\u53e3" },
     /* T_D_DIMWIN_H      */ { L"off by default; fade non-active windows to 75% opacity when on (:dimwindows on, 3s / 60% to adjust)", L"\u7acb\u5373\u5c06\u975e\u6d3b\u52a8\u7a97\u53e3\u6de1\u5316\u5230 75% \u4e0d\u900f\u660e\u5ea6" },
     /* T_A_TOUR          */ { L"Open Tutorial & Walkthrough (F2)", L"\u6253\u5f00\u4ea4\u4e92\u5f0f\u6559\u7a0b (F2)" },
+    /* T_G_ERA           */ { L"Era theme", L"\u65f6\u4ee3\u4e3b\u9898" },
+    /* T_G_ERA_H         */ { L"RetroBar / macOS: layout, font, labels together (:theme)", L"RetroBar / macOS" },
+    /* T_G_THEME_SOUND   */ { L"Classic theme sounds", L"\u7ecf\u5178\u4e3b\u9898\u97f3\u6548" },
+    /* T_G_THEME_SOUND_H */ { L"system sound when switching era themes", L"\u5207\u6362\u4e3b\u9898\u65f6\u64ad\u653e\u7cfb\u7edf\u97f3\u6548" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -20271,7 +20347,7 @@ enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 
        // 4.13.0: Aero / Metro. 240..244 are free (245-248 are the start-icon ids, 260..299 the Windows themes).
        ID_BAR_AERO = 237, ID_MENU_AERO = 238, ID_METRO = 239, ID_ANIM = 240, ID_AERO_TINT0 = 410, ID_AERO_TINT_MAX = 5,
        // 4.39.0: the taskbar skins (None + four) and the centred Windows 11 layout
-       ID_SKIN0 = 440, ID_SKIN_MAX = 5, ID_BAR_CENTER = 445,
+       ID_SKIN0 = 440, ID_SKIN_MAX = 7, ID_BAR_CENTER = 447, ID_ERA0 = 460, ID_ERA_MAX = 16,
        // 4.20.0: window effects on the foreground window
        ID_FX_AOT = 240, ID_FX_OP_UP = 241, ID_FX_OP_DOWN = 242, ID_FX_CLAMP = 243 };
 
@@ -20320,6 +20396,7 @@ static void SetWindowsAppMode(bool light) {
 static int PackCount();
 static const wchar_t* PackName(int i);
 static void ApplyThemePack(int i);
+static int ThemeCount(); static const wchar_t* ThemeName(int i); static void ThemeApply(int id, bool persist);
 
 // the "Personalize" submenu (desktop menu and taskbar menu share it)
 static HMENU BuildPersonalizeMenu() {
@@ -20350,6 +20427,11 @@ static HMENU BuildPersonalizeMenu() {
     HMENU pk = CreatePopupMenu();
     for (int i = 0; i < PackCount(); ++i) AppendMenuW(pk, MF_STRING, ID_PACK0 + i, PackName(i));
     AppendMenuW(p, MF_POPUP, (UINT_PTR)pk, L"Windows XP / 11 looks");
+    // 4.80.0: full era themes (RetroBar-style + macOS) - layout, metrics, font and labels together
+    HMENU er = CreatePopupMenu();
+    for (int i = 0; i < ThemeCount(); ++i)
+        AppendMenuW(er, MF_STRING | (g_themeId == i ? MF_CHECKED : 0), ID_ERA0 + i, ThemeName(i));
+    AppendMenuW(p, MF_POPUP, (UINT_PTR)er, L"Era theme (RetroBar / macOS)");
     // 4.39.0: the taskbar's own skin (the Luna gradients, the Windows 11 flat look) and the centred layout
     HMENU km = CreatePopupMenu();
     for (int i = 0; i <= SkinCount(); ++i) AppendMenuW(km, MF_STRING | (g_barSkin == i ? MF_CHECKED : 0), ID_SKIN0 + i, SkinName(i));
@@ -20379,6 +20461,7 @@ static bool HandlePersonalize(HWND desk, int id) {
         return true;
     }
     if (id >= ID_PACK0 && id < ID_PACK0 + ID_PACK_MAX) { ApplyThemePack(id - ID_PACK0); return true; }   // 4.37.0
+    if (id >= ID_ERA0 && id < ID_ERA0 + ID_ERA_MAX && id - ID_ERA0 < ThemeCount()) { ThemeApply(id - ID_ERA0); return true; }   // 4.80.0
     if (id >= ID_SKIN0 && id < ID_SKIN0 + ID_SKIN_MAX) { SetBarSkin(id - ID_SKIN0); return true; }       // 4.39.0
     switch (id) {
     case ID_BAR_CENTER: SetBarCenter(!g_barCenter); return true;   // 4.39.0
@@ -21838,9 +21921,19 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 for (auto& d : g_icons) {
                     if (d.hid) continue;
                     RectF lr((REAL)(d.rc.left + Sc(5)), (REAL)(d.rc.top + DeskLabelTop()), (REAL)(CellW() - Sc(10)), (REAL)DeskLabelH());
-                    RectF sh = lr; sh.X += 1.f; sh.Y += 1.f;
-                    DrawTextC(g, d.name, RGB(0, 0, 0), sh, 9.f, false, StringAlignmentCenter, true);
-                    DrawTextC(g, d.name, RGB(255, 255, 255), lr, 9.f, false, StringAlignmentCenter, true);
+                    if (g_themeLabelStyle == 1) {            // 4.80.0 classic: opaque label background
+                        FillRectC(g, d.sel ? RGB(0x00,0x00,0x80) : RGB(0x00,0x80,0x80),
+                                  (int)lr.X, (int)lr.Y, (int)lr.Width, (int)lr.Height);
+                        DrawTextC(g, d.name, RGB(255, 255, 255), lr, 9.f, false, StringAlignmentCenter, true);
+                    } else if (g_themeLabelStyle == 2) {     // 4.80.0 macOS: translucent pill label
+                        GraphicsPath pp; RoundRectPath(pp, lr.X, lr.Y, lr.Width, lr.Height, 8.f);
+                        SolidBrush pb(Color(d.sel ? 200 : 110, 30, 30, 34)); g.FillPath(&pb, &pp);
+                        DrawTextC(g, d.name, RGB(255, 255, 255), lr, 9.f, false, StringAlignmentCenter, true);
+                    } else {
+                        RectF sh = lr; sh.X += 1.f; sh.Y += 1.f;
+                        DrawTextC(g, d.name, RGB(0, 0, 0), sh, 9.f, false, StringAlignmentCenter, true);
+                        DrawTextC(g, d.name, RGB(255, 255, 255), lr, 9.f, false, StringAlignmentCenter, true);
+                    }
                 }
             }
             if (!g_wall && g_icons.empty() && !g_deskHideIcons)
@@ -25829,6 +25922,8 @@ static const SetRow ST_ROWS[3][28] = {
         { T_RECENT,       T_RECENT_H,       4, 5 },   // 4.31.0: the Recent strip: hidden / 3 / 6 / 9 / 12
         { T_G_UIMODE,     T_G_UIMODE_H,     4, 7 },   // 4.19.0 / 4.59.0: all 7 start menu layouts
         { T_G_FM_PICK,    T_G_FM_H,         1, 0 },
+        { T_G_ERA,        T_G_ERA_H,        3, 11 },   // 4.80.0: era themes (ThemeCount)
+        { T_G_THEME_SOUND, T_G_THEME_SOUND_H, 0, 0 },  // 4.80.0
         { -1,             -1,               0, 0 },
     },
     {   // Taskbar
@@ -25881,6 +25976,7 @@ static int ST_MaxScroll(int tab) {                    // every tab scrolls now, 
 static void HideSettings() { SmoothScrollReset(); if (g_setWnd && IsWindowVisible(g_setWnd)) { ShowWindow(g_setWnd, SW_HIDE); g_setHiddenAt = GetTickCount64(); } }
 static RECT ST_Content() { RECT r = { ST_TABW, 0, StW(), StH() }; return r; }
 static const wchar_t* ST_OptText(int tab, int row, int v);
+static int ThemeCount(); static const wchar_t* ThemeName(int i); static void ThemeApply(int id, bool persist);   // 4.80.0
 static int ST_Value(int tab, int row);
 // 4.20.0: the search field. Label, hint and (for the General/Taskbar/Desktop rows) the current value are
 // matched, lowercase, so "opac" finds the transparency rows.
@@ -25932,6 +26028,7 @@ static const wchar_t* ST_OptText(int tab, int row, int v) {
     if (tab == 0 && row == 7) return Tr(T_O_ENGLISH + (v >= 0 && v < LANG_COUNT ? v : 0));
     if (tab == 0 && row == 9) { static const wchar_t* t[4] = { L"Auto", L"Small", L"Medium", L"Large" }; return t[v < 4 ? v : 0]; }
     if (tab == 0 && row == 10) { static const wchar_t* t[5] = { L"Hidden", L"3", L"6", L"9", L"12" }; return t[v < 5 ? v : 2]; }   // 4.31.0
+    if (tab == 0 && row == 13) return ThemeName(v);   // 4.80.0
     if (tab == 0 && row == 11) { static const wchar_t* t[7] = { L"Classic", L"Metro", L"Windows 7", L"Windows XP", L"Windows Vista", L"Windows 11", L"Windows 10" }; return t[(v >= 0 && v < 7) ? v : 0]; }
     if (tab == 1 && row == 0) { static const wchar_t* t[6] = { L"32 px", L"40 px", L"48 px", L"56 px", L"64 px", L"80 px" }; return t[v < 6 ? v : 1]; }
     if (tab == 1 && row == 1) return v ? Tr(T_O_BOTTOM) : Tr(T_O_TOP);
@@ -25961,6 +26058,8 @@ static int ST_Value(int tab, int row) {
             return (m == d0) ? 1 : ((m == d1) ? 2 : 3);
         }
         if (row == 11) return UIMode();                               // 4.19.0: classic / Metro / Windows 7
+        if (row == 13) return g_themeId;                              // 4.80.0 era theme
+        if (row == 14) return RegGetDword(L"ThemeSound", 0) ? 1 : 0;
         if (row == 10) {                                            // 4.31.0: the Recent strip
             static const int rc[5] = { 0, 3, 6, 9, 12 };
             for (int i = 0; i < 5; ++i) if (rc[i] == g_recentCount) return i;
@@ -26007,6 +26106,7 @@ static void ST_ApplyToggle(int tab, int row) {
         case 2: g_dnd = !g_dnd; RegSetDword(L"Dnd", g_dnd ? 1 : 0); break;
         case 3: g_thumbOn = !g_thumbOn; RegSetDword(L"TaskbarPreviews", g_thumbOn ? 1 : 0); if (!g_thumbOn) HideThumb(); break;
         case 4: g_preview = !g_preview; RegSetDword(L"Previews", g_preview ? 1 : 0); break;
+        case 14: RegSetDword(L"ThemeSound", RegGetDword(L"ThemeSound", 0) ? 0 : 1); break;   // 4.80.0
         case 5: g_dragSnap = !g_dragSnap; RegSetDword(L"DragSnap", g_dragSnap ? 1 : 0); if (!g_dragSnap) PvStop(); break;
         }
     } else if (tab == 1) {
@@ -26047,6 +26147,7 @@ static void ST_ApplyCycle(int tab, int row) {
         else if (row == 7) { g_lang = v; RegSetDword(L"Lang", (DWORD)v); LangApply(); }
         else if (row == 9) { if (v == 0) MenuSizeAuto(); else MenuSizeApply(MENU_PRESET_W[v - 1], MENU_PRESET_H[v - 1]); }
         else if (row == 11) SetUIMode(v);                             // 4.19.0 / 4.59.0: all 7 layouts
+        else if (row == 13) ThemeApply(v);                            // 4.80.0 era theme, live preview on select
         else if (row == 10) {                                       // 4.31.0: the Recent strip
             static const int rc[5] = { 0, 3, 6, 9, 12 };
             int nv = rc[v < 5 ? v : 2];
@@ -26066,6 +26167,7 @@ static void ST_ApplyCycle(int tab, int row) {
         else if (row == 22) DockSetEdge(v);
     }
 }
+#include "feat_v480_themes.h"   // 4.80.0 era themes (before the settings test, which covers them)
 #include "feat_v479_settings.h"   // 4.79.0: :settingstest - function-test every setting, restore exactly
 static void ST_Run(int tab, int row) {
     if (tab == 4) {           // About: the buttons
@@ -30619,6 +30721,9 @@ static void DockSetStyle(int s) { Dk().style = (s >= 0 && s <= 3) ? s : 0; DockR
 static int  DockGetEdge() { return Dk().edge; }
 static void DockSetEdge(int e) { Dk().edge = (e >= 0 && e <= 3) ? e : 0; Dk().floating = false; DockRefresh(); }
 static bool DockGetSpaceAware() { return Dk().spaceAware; }
+static bool DockGetMag() { return Dk().mag; }               // 4.80.0: era themes (macOS magnification)
+static void DockSetMag(bool on) { Dk().mag = on; DockRefresh(); }
+static bool DockAnyOnFwd() { for (auto& d : g_docks) if (d.on) return true; return false; }
 static bool DockGetFloating() { return Dk().floating; }   // 4.79.0: settings-test snapshot/restore
 static void DockSetFloating(bool on) { Dk().floating = on; DockRefresh(); }
 static void DockSetSpaceAware(bool on) { Dk().spaceAware = on; DockRefresh(); }
@@ -34759,6 +34864,10 @@ static void BarRender(HWND h) {
         };
         // pass 1: backgrounds
         FillRectC(g, c.bg, 0, 0, W, H, A);
+        if (g_themeBtnStyle == 1) {                                  // 4.80.0 classic: raised top edge
+            FillRectC(g, RGB(0xFF,0xFF,0xFF), 0, 0, W, 1);
+            FillRectC(g, RGB(0xDF,0xDF,0xDF), 0, 1, W, 1);
+        }
         if (BarSkinGradient()) PaintLunaBar(g, W, H, g_barSkin);     // the Luna / Vista gradient over the scheme fill
         else if (g_barSkin == 4) AeroSheen(g, 0, 0, W, H, c.bg, 35, true);   // Windows 11: a faint top-light ramp
         else if (g_barAero) {                              // Aero: glass sheen + glow border + specular sweep, painted over the flat fill
@@ -34768,8 +34877,9 @@ static void BarRender(HWND h) {
         }
         FillRectC(g, c.border, 0, g_barTop ? H - 1 : 0, W, 1, BA);
         const int sx = g_startRect.left;                   // the start tile follows the centred group when BarCenter is on
-        if (BarLunaOn()) PaintLunaStartOrb(g, sx, 0, START_W, H, g_hotStart != 0);
-        else if (g_barSkin != 4) {
+        if (g_themeStartStyle == 1) PaintBevel(g, sx + 2, 3, 72, H - 6, g_hotStart != 0, c.bg);   // 4.80.0 classic Start
+        else if (BarLunaOn() || g_barSkin == 5 || g_barSkin == 6) PaintLunaStartOrb(g, sx, 0, START_W, H, g_hotStart != 0);
+        else if (g_barSkin != 4 && g_themeStartStyle != 3) {
             FillRectC(g, g_hotStart ? Lighten(C_ACCENT) : C_ACCENT, sx + 4, 4, START_W - 4, H - 8);
             if (g_barAero) AeroBtnGlass(g, sx + 4, 4, START_W - 4, H - 8, g_hotStart ? 100 : 70, g_hotStart);
         }                                                  // the Windows 11 skin: no tile - the bare logo is drawn in pass 3
@@ -34799,6 +34909,7 @@ static void BarRender(HWND h) {
             else if (hot) btnFill(c.control, b.rc.left, b.rc.top, bw, bh, HA);
             else if (b.pin < 0) btnFill(c.dark, b.rc.left, b.rc.top, bw, bh, HA);
             if (g_barAero && !BarLunaOn()) AeroBtnGlass(g, b.rc.left, b.rc.top, bw, bh, (active || hot) ? 100 : 62, active || hot);      // the lit cap Aero put on buttons
+            if (g_themeBtnStyle == 1) PaintBevel(g, b.rc.left + 1, 3, bw - 2, H - 6, active, active ? Mix(c.bg, RGB(0xFF,0xFF,0xFF), 35) : c.bg);   // 4.80.0 raised/sunken
         }
         if (!g_btnOver.empty()) {                                         // 4.31.0: the overflow chevron: what did not fit lives here
             int cw = g_chevRect.right - g_chevRect.left, ch = g_chevRect.bottom - g_chevRect.top;
@@ -34855,8 +34966,23 @@ static void BarRender(HWND h) {
         }
         // pass 3: text and indicators
         const wchar_t* icf = L"Segoe MDL2 Assets";
+        if (g_themeStartStyle == 1) {                        // 4.80.0: flag glyph + bold "Start"
+            DrawStartGlyph(g, sx + 2, 4, 22, H - 8, c.text);
+            DrawTextC(g, L"Start", c.text, RectF((REAL)(sx + 24), 0, 44, (REAL)H), 10.f, true);
+        } else if (g_themeStartStyle == 3) {                 // 4.80.0 macOS menu bar: star, app name, menus
+            DrawTextC(g, L"\u2605", c.text, RectF((REAL)(sx + 6), 0, 22, (REAL)H), 13.f, true, StringAlignmentCenter);
+            wchar_t app[128] = L"StarDesktop";
+            HWND fgApp = GetForegroundWindow();
+            if (fgApp && fgApp != h) { wchar_t wt[128] = {}; if (GetWindowTextW(fgApp, wt, 128) && wt[0]) wcscpy_s(app, wt); }
+            DrawTextC(g, app, c.text, RectF((REAL)(sx + 32), 0, 150, (REAL)H), 10.f, true);
+            DrawTextC(g, L"File    Edit    View    Window    Help", c.text,
+                      RectF((REAL)(sx + 190), 0, 300, (REAL)H), 10.f);
+            const COLORREF tl[3] = { RGB(0xFF,0x5F,0x57), RGB(0xFE,0xBC,0x2E), RGB(0x28,0xC8,0x40) };
+            for (int i = 0; i < 3; ++i) { SolidBrush tb(ToColor(tl[i]));
+                g.FillEllipse(&tb, (REAL)(W - SHOWD_W - 66 + i * 20), (REAL)(H / 2 - 6), 12.f, 12.f); }   // traffic lights (StarDesktop surface)
+        } else
         DrawStartGlyph(g, sx, 4, START_W - 4, H - 8,
-                       BarLunaOn() ? RGB(0xFF, 0xFF, 0xFF) : (g_barSkin == 4 ? c.text : RGB(0x20, 0x20, 0x20)));
+                       (BarLunaOn() || g_barSkin == 5 || g_barSkin == 6) ? RGB(0xFF, 0xFF, 0xFF) : (g_barSkin == 4 ? c.text : RGB(0x20, 0x20, 0x20)));
         for (auto& b : g_btns) {
             if (b.over) continue;                                          // 4.31.0: behind the chevron
             bool active = b.hwnd && b.hwnd == fg;
@@ -38509,6 +38635,47 @@ static void RunSelfTestRender() {
         g_barSkin = sk; g_barCenter = ctr; g_barAero = aero; BarBlurSync(); g_vdCount = vd; g_barH = bh;
         g_btns = svBtns; g_pins = svPins; g_startRect = sr; g_vdOrigin = vo;
     }
+    // 4.80.0: era-theme bar renders (ST_THEME_SHOT_DIR=<dir> keeps pictures, simulated state under Wine)
+    {
+        int sk = g_barSkin, vd = g_vdCount, bh = g_barH, tid = g_themeId;
+        bool ctr = g_barCenter, aero = g_barAero, top = g_barTop;
+        int ls = g_themeLabelStyle, ss = g_themeStartStyle, bs = g_themeBtnStyle;
+        std::wstring font = g_themeFont; COLORREF bc = g_barCustom; int scheme = g_barScheme;
+        std::vector<Btn> svBtns = g_btns; std::vector<Pin> svPins = g_pins; RECT sr = g_startRect;
+        g_vdCount = 1; g_pins.clear(); g_btns.clear();
+        const wchar_t* demo[3] = { L"C:\\Windows\\explorer.exe", L"C:\\Windows\\System32\\notepad.exe", L"C:\\Windows\\System32\\cmd.exe" };
+        for (int i = 0; i < 3; ++i) {
+            Pin pn; pn.launch = demo[i]; pn.exe = Lower(demo[i]); g_pins.push_back(pn);
+            Btn b = {}; b.pin = i; b.icon = IconForPath(demo[i], true); g_btns.push_back(b);
+        }
+        Btn run = {}; run.pin = -1; run.title = L"Notepad - notes.txt"; run.icon = IconForPath(demo[1], true); g_btns.push_back(run);
+        wchar_t shotDir[MAX_PATH] = {};
+        bool wantShots = GetEnvironmentVariableW(L"ST_THEME_SHOT_DIR", shotDir, MAX_PATH) != 0;
+        struct Shot { int theme; const wchar_t* file; };
+        const Shot shots[6] = { {1, L"theme-win95.png"}, {2, L"theme-win2000.png"}, {3, L"theme-xp-blue.png"},
+                                {7, L"theme-win7.png"}, {8, L"theme-macos-light.png"}, {9, L"theme-macos-dark.png"} };
+        bool allOk = true;
+        for (auto& sh : shots) {
+            const EraTheme& th = g_eraThemes[sh.theme];
+            g_themeId = sh.theme; g_themeFont = th.font; g_themeLabelStyle = th.labelStyle;
+            g_themeStartStyle = th.startStyle; g_themeBtnStyle = th.btnStyle;
+            g_barSkin = th.skin; g_barCenter = th.center != 0; g_barTop = th.barTop != 0;
+            g_barH = th.barH; g_barAero = th.barAero; g_barCustom = th.barCustom; g_barScheme = 9;
+            MoveWindow(hbar, 0, 0, 1280, th.barH, FALSE);
+            bool ok = STRenderBar(hbar);
+            allOk = allOk && ok;
+            if (ok && wantShots) {
+                Bitmap barBmp(g_barDibW, g_barDibH, g_barDibW * 4, PixelFormat32bppPARGB, (BYTE*)g_barBits);
+                SavePng(&barBmp, (std::wstring(shotDir) + L"\\" + sh.file).c_str());
+            }
+        }
+        STCheck(allOk, L"render pass: era-theme bars render (classic/XP/Win7/macOS light+dark)", allOk ? L"" : L"a theme bar failed to render");
+        if (allOk) ++pass; else ++fail;
+        g_themeId = tid; g_themeFont = font; g_themeLabelStyle = ls; g_themeStartStyle = ss; g_themeBtnStyle = bs;
+        g_barSkin = sk; g_barCenter = ctr; g_barTop = top; g_barH = bh; g_barAero = aero;
+        g_barCustom = bc; g_barScheme = scheme; g_vdCount = vd;
+        g_btns = svBtns; g_pins = svPins; g_startRect = sr;
+    }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
     g_metro = true; BuildWallCache(1920, 1080);    STCheck(g_wallCache && g_wallCache->GetWidth() == 1920 && g_wallCache->GetHeight() == 1080,
             L"the Metro desktop wallpaper is built (teal gradient + bokeh)", L"");
@@ -40782,10 +40949,10 @@ static int RunSelfTest() {
         bool off = RegGetDword(L"BarSkin", 9) == 0 && RegGetDword(L"BarCenter", 9) == 0;
         SetBarSkin(osk); SetBarCenter(octr);                  // the user's own choice goes back (memory and registry)
         STCheck(on && off, L"the taskbar skin and the centre flag round-trip through the registry", L"");
-        STCheck(SkinCount() == 5 && wcscmp(SkinName(0), L"None (the colour scheme)") == 0 && wcscmp(SkinName(1), L"Windows XP - Luna Blue") == 0
+        STCheck(SkinCount() == 6 && wcscmp(SkinName(0), L"None (the colour scheme)") == 0 && wcscmp(SkinName(1), L"Windows XP - Luna Blue") == 0
                 && wcscmp(SkinName(2), L"Windows XP - Luna Silver") == 0 && wcscmp(SkinName(3), L"Windows XP - Luna Olive") == 0
-                && wcscmp(SkinName(4), L"Windows 11") == 0 && wcscmp(SkinName(5), L"Windows Vista") == 0,
-                L"the skin table names None and the five skins", L"");
+                && wcscmp(SkinName(4), L"Windows 11") == 0 && wcscmp(SkinName(5), L"Windows Vista") == 0 && wcscmp(SkinName(6), L"Windows 7 - Aero") == 0,
+                L"the skin table names None and the six skins", L"");
     }
     {
         // the packs now carry the faithful geometry: Luna wears the gradient skin, Windows 11 centres the buttons
@@ -42879,6 +43046,54 @@ static int RunSelfTest() {
                 SettingsTestSummary(sr));
     }
 
+    STAdd(L"4.80.0 Era Themes (RetroBar + macOS)");
+    {
+        // Non-destructive: remember the exact starting point, restore at the end.
+        int origTheme = g_themeId;
+        std::wstring origSaved = RegGetStr(L"ThemeSavedLayout");
+        DWORD origAccent1 = RegGetDword(L"ThemeAccent1", 0xFFFFFFFF);
+        int oBarH = g_barH; bool oBarTop = g_barTop, oCenter = g_barCenter;
+        int oSkin = g_barSkin, oUi = UIMode();
+        ThemeApply(0);   // known starting point: default theme, layout snapshot = current
+        int dBarH = g_barH; bool dBarTop = g_barTop, dCenter = g_barCenter;
+        int dSkin = g_barSkin, dUi = UIMode();
+        ThemeApply(1);   // Windows 95 classic
+        bool classic = g_themeId == 1 && g_barH == 32 && !g_barTop && g_themeStartStyle == 1 &&
+                       g_themeBtnStyle == 1 && g_themeLabelStyle == 1 && g_themeFont == L"MS Sans Serif" &&
+                       RegGetDword(L"ThemeId", 99) == 1;
+        STCheck(classic, L"4.80.0 classic theme changes metrics+font+labels+Start together",
+                L"barH=" + std::to_wstring(g_barH) + L" font=" + g_themeFont);
+        ThemeApply(9);   // macOS Dark
+        bool mac = g_themeId == 9 && g_barTop && g_barH == 28 && g_themeStartStyle == 3 &&
+                   g_themeLabelStyle == 2 && DockGetMag() && DockAnyOnFwd();
+        STCheck(mac, L"4.80.0 macOS theme: top menu bar + bottom dock with magnification",
+                L"barTop=" + std::to_wstring(g_barTop ? 1 : 0) + L" mag=" + std::to_wstring(DockGetMag() ? 1 : 0));
+        ThemeApply(0);   // back to default: exact layout round-trip
+        bool round = g_themeId == 0 && g_barH == dBarH && g_barTop == dBarTop &&
+                     g_barCenter == dCenter && g_barSkin == dSkin && UIMode() == dUi &&
+                     g_themeStartStyle == 0 && g_themeLabelStyle == 0;
+        STCheck(round, L"4.80.0 switching back to default restores prior layout exactly",
+                L"barH=" + std::to_wstring(g_barH) + L"/" + std::to_wstring(dBarH));
+        // per-theme accent + import/export round-trip
+        RegSetDword(L"ThemeAccent1", 0x123456);
+        ThemeApply(1);
+        bool accent = (RegGetDword(L"Accent", 0) & 0xFFFFFF) == 0x123456;
+        std::wstring exported = ThemeExportText(), err;
+        bool imp = ThemeImportText(exported, err) && g_themeId == 1;
+        STCheck(accent && imp, L"4.80.0 per-theme accent + theme export/import round-trip",
+                accent ? exported.substr(0, 60) : L"accent not applied");
+        bool badImp = !ThemeImportText(L"theme=nope\n", err);
+        STCheck(badImp, L"4.80.0 theme import refuses unknown theme honestly", err);
+        // restore the exact starting point
+        ThemeApply(0);
+        if (origAccent1 == 0xFFFFFFFF) { HKEY k; if (RegOpenKeyExW(HKEY_CURRENT_USER, REGKEY, 0, KEY_WRITE, &k) == ERROR_SUCCESS) { RegDeleteValueW(k, L"ThemeAccent1"); RegCloseKey(k); } }
+        else RegSetDword(L"ThemeAccent1", origAccent1);
+        if (origTheme != 0) ThemeApply(origTheme);
+        RegSetStr(L"ThemeSavedLayout", origSaved);
+        g_barH = oBarH; g_barTop = oBarTop; g_barCenter = oCenter; g_barSkin = oSkin;
+        (void)oUi;
+    }
+
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -42991,6 +43206,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_aeroTint = (int)RegGetDword(L"AeroTint", 0); if (g_aeroTint < 0 || g_aeroTint >= 5) g_aeroTint = 0;
     g_barSkin = (int)RegGetDword(L"BarSkin", 0); if (g_barSkin < 0 || g_barSkin > SkinCount()) g_barSkin = 0;   // 4.39.0
     g_barCenter = RegGetDword(L"BarCenter", 0) != 0;                                                            // 4.39.0
+    ThemeLoad();                                                                                                // 4.80.0 era-theme presentation
     g_ntpHost = RegGetStr(L"NtpHost"); if (g_ntpHost.empty()) g_ntpHost = L"pool.ntp.org";                      // 4.40.0
     g_ntpOffsetMs = (double)(int)RegGetDword(L"NtpOffsetMs", 0);
     g_ntpLastCheck = RegGetDword(L"NtpLastCheck", 0);
