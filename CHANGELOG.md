@@ -1,5 +1,19 @@
 # StarDesktop changelog
 
+## 4.79.0
+- **Taskbar drag & drop, complete** (drag files/folders from Explorer onto the taskbar):
+  - **Every taskbar accepts drops**: secondary-monitor taskbars now register the same window-aware drop target as the main bar (revoked on rebuild/destroy, no leaks), with the same semantics against that bar's buttons — drop on a running program for its shell open-with target, hover 600 ms to bring its window forward, drop on empty space to pin.
+  - **Pin at the drop position**: dropping on empty space, between buttons, or on a button that cannot accept files inserts the pins there instead of always appending, with an accent insertion marker painted on the bar while dragging (centred Windows 11 layout and secondary bars included). Multi-file drops insert in order and dedupe against existing pins and within the drop. Dropping on a program/folder button keeps open-with/copy-into-folder; dropping on a menu button still appends menu items.
+  - **Already pinned is not a silent no-op**: the existing pin button flashes (also while hovering with only already-pinned files).
+  - **Auto-hide**: dragging over the hidden bar's 2 px edge strip reveals it and keeps it revealed until the drag leaves or drops; secondary bars now auto-hide to the same 2 px strip instead of vanishing entirely, and reveal the same way.
+  - **Long paths and shell items**: `CF_HDROP` extraction uses per-file dynamic buffers (paths over `MAX_PATH` survive), with a `CFSTR_SHELLIDLIST` ("Shell IDList Array") fallback so shell/virtual items that resolve to a filesystem path can be pinned/opened; items with no filesystem path are skipped, never faked into a pin.
+  - **Hit-testing fixed**: the drop target uses the real Start rect (centred layout), checks y inside the bar, and treats Start, the desktop strip, tray/clock/indicators, show-desktop and the overflow chevron as no-drop controls (previously they pinned at the end, and centred-layout drops left of Start mis-hit).
+  - **Desktop icons**: dragging a desktop icon (or a multi-selection) onto a taskbar pins it at the marker and leaves the icon where it was; virtual icons with no filesystem path (Recycle Bin etc.) are skipped. Drop Shelf drag-out already spoke OLE `CF_HDROP`, so it now lands on secondary bars and at a pin position too.
+- **Dim inactive windows is now OFF by default**: a fresh install / absent `DimWindows` registry value no longer dims anything and no dimming sweep runs; Settings shows the toggle off and `:dimwindows` reports OFF. An existing explicit `DimWindows=1` opt-in is preserved (not force-migrated). Enable it any time in Settings -> Desktop or with `:dimwindows on` (delay/opacity defaults unchanged once enabled).
+- **Settings function test** (`:settingstest`, also in `--self-test`): every Settings toggle/choice and every hotkey binding is driven through the same apply path the UI uses, asserted in memory and in the registry, then restored exactly (including values that were absent); registry-backed settings outside the Settings window are inventoried and persistence/clamp-tested, with genuinely untestable items (live servers, system location consent, shell registration, hardware) listed with reasons in `docs/settings-test.md`. The test snapshots and restores the whole `HKCU\Software\StarDesktop` key plus the autostart Run value, so it leaves the profile unchanged. It found and this release fixes one dead setting: Taskbar size did nothing while the screen height was not yet known (the height cap collapsed to the minimum).
+  - Honest limits: secondary bars show running windows only, so pin position there is relative to the visible running pinned buttons (non-running pins are not shown on that bar); internal desktop-icon drag always pins (it does not open-with or append to menus); Explorer-to-secondary-bar drag, auto-hide reveal during a real OLE drag, and long-path pinning are Wine/self-test verified only, not yet real-Windows verified.
+- Installer keeps auto-overwrite/force-close/relaunch; standalone x86 portable asset kept. Fixed the 4.78.1 flicker self-test's window-boundary expectation (it counted 3 stamps, expected 2).
+
 ## 4.78.1
 - **Shell flicker fixes** (audit of every repaint path; behavior otherwise identical):
   - **Dim-inactive no longer pulses**: the 1 s sweep saw its own 75% alpha, declared the window "already transparent: theirs", restored it, and the next sweep re-dimmed it - every inactive window oscillated 191<->255 on a ~2 s cycle. Tracked dimmed windows are now exempt from that self-check.
@@ -12,7 +26,6 @@
   - Quick Settings/Calendar/Launchpad/string+snippet editors get `WS_CLIPCHILDREN`; QS password edit gets dark `WM_CTLCOLOREDIT` (was white flash every tick); tray-overflow + spotlight suppress background erase; Launchpad double animation (AW_SLIDE + alpha ramp) reduced to one.
   - **`:flicker`** diagnostic: per-window invalidate/paint rates (last 10 s), full-vs-rect invalidates, presents vs skipped-identical; copied to clipboard. `:flicker reset` clears.
 - Installer keeps auto-overwrite/force-close/relaunch; standalone x86 portable asset kept.
-
 
 ## 4.78.0
 - **Next parity slice** (honest matrices in `docs/search-parity.md` + `docs/airbridge.md`):
