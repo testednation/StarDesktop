@@ -313,7 +313,9 @@ static const UINT WM_APP_BARPAINT = WM_APP + 31;
 static bool g_barPaintQueued = false;
 static const UINT WM_APP_SECPAINT = WM_APP + 43, WM_APP_SECREBUILD = WM_APP + 44;      // other monitors: repaint a taskbar / rebuild the monitor windows
 static const UINT WM_APP_CWDATA = WM_APP + 50;      // 4.23.0: a custom widget's command finished (wParam = widget index)
+#include "feat_v4781_flicker.h"   // 4.78.1: flicker counters / present-skip / :flicker
 static BOOL MsInvalidate(HWND h, const RECT* r, BOOL e) {
+    FlickerNoteInvalidate(h, r, e);
     if (h && h == g_taskbar) { if (!g_barPaintQueued) { g_barPaintQueued = true; if (!PostMessageW(h, WM_APP_BARPAINT, 0, 0)) g_barPaintQueued = false; } return TRUE; }
     return (InvalidateRect)(h, r, e);
 }
@@ -1154,10 +1156,19 @@ static void PlaceBar() {
     if (!g_taskbar) return;
     int y = BarY();
     if (g_autoHide && g_barHidden) y = g_barTop ? -(TASKBAR_H - 2) : g_scrH - 2;     // leave a 2px strip to catch the pointer
-    SetWindowPos(g_taskbar, HWND_TOPMOST, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE);
+    // 4.78.1: skip the SetWindowPos/topmost churn when already placed there.
+    RECT cur = {}; GetWindowRect(g_taskbar, &cur);
+    RECT want = { 0, y, g_scrW, y + TASKBAR_H };
+    if (!FlickerRectEq(cur, want))
+        SetWindowPos(g_taskbar, HWND_TOPMOST, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE | SWP_NOCOPYBITS);
     if (g_barBlur) {
-        if (g_autoHide && g_barHidden) ShowWindow(g_barBlur, SW_HIDE);
-        else { SetWindowPos(g_barBlur, g_taskbar, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE); BarBlurSync(); }
+        if (g_autoHide && g_barHidden) { if (IsWindowVisible(g_barBlur)) ShowWindow(g_barBlur, SW_HIDE); }
+        else {
+            RECT bc = {}; GetWindowRect(g_barBlur, &bc);
+            if (!FlickerRectEq(bc, want))
+                SetWindowPos(g_barBlur, g_taskbar, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE | SWP_NOCOPYBITS);
+            BarBlurSync();
+        }
     }
     InvalidateRect(g_taskbar, nullptr, FALSE);
 }
@@ -1228,8 +1239,15 @@ static BarCols GetBarCols() { return ColsForScheme(g_barThemeOn ? g_barScheme : 
 static void BarBlurSync() {
     if (!g_barBlur) return;
     bool want = g_barAero && g_barOpacity < 100;
+    // 4.78.1: re-applying acrylic / ShowWindow on every sync recomposes the
+    // blur companion; only touch it when visibility or tint actually change.
+    static int s_lastWant = -1; static COLORREF s_lastBg = 0; static int s_lastOp = -1;
+    COLORREF bg = want ? GetBarCols().bg : 0;
+    if ((int)want == s_lastWant && bg == s_lastBg && g_barOpacity == s_lastOp &&
+        IsWindowVisible(g_barBlur) == (want ? TRUE : FALSE)) return;
+    s_lastWant = (int)want; s_lastBg = bg; s_lastOp = g_barOpacity;
     ShowWindow(g_barBlur, want ? SW_SHOWNOACTIVATE : SW_HIDE);
-    if (want) ApplyAcrylic(g_barBlur, true, GetBarCols().bg, (BYTE)(g_barOpacity * 255 / 100));
+    if (want) ApplyAcrylic(g_barBlur, true, bg, (BYTE)(g_barOpacity * 255 / 100));
     else ApplyAcrylic(g_barBlur, false, 0, 0);
 }
 
@@ -1928,6 +1946,7 @@ static void ToggleTrayOverflow() {
 
 static LRESULT CALLBACK TrayOverflowProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_ERASEBKGND: return 1;   // 4.78.1: was default-erase flash
     case WM_KILLFOCUS:
     case WM_ACTIVATE:
         if (m == WM_KILLFOCUS || (m == WM_ACTIVATE && LOWORD(w) == WA_INACTIVE)) {
@@ -2861,6 +2880,7 @@ static LRESULT CALLBACK SnapBarProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_MOUSEACTIVATE: return MA_NOACTIVATE;
     case WM_ERASEBKGND: return 1;
     case WM_PAINT: {
+        FlickerNotePaint(h);
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
         HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
         HGDIOBJ old = SelectObject(mem, bmp);
@@ -8822,6 +8842,7 @@ static int g_spotDimPct = 0;          // 0..80
 static bool g_spotFocusMode = false;  // true = dim behind foreground window
 
 static LRESULT CALLBACK SpotProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) return 1;   // 4.78.1
     if (m == WM_PAINT) {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
         FillRect(dc, &r, (HBRUSH)GetStockObject(BLACK_BRUSH));
@@ -8842,22 +8863,29 @@ static void SpotEnsureWnd() {
 }
 
 static void SpotUpdate() {
+    // 4.78.1: called every 600 ms tick; cache fg/alpha/visibility and skip
+    // identical alpha writes + z-order re-insertion (full-desktop recomposite).
+    static HWND s_spotFg = nullptr; static int s_spotAlpha = -1; static bool s_spotShown = false;
     if (g_spotDimPct <= 0 && !g_spotFocusMode) {
         if (g_spotWnd && IsWindowVisible(g_spotWnd)) ShowWindow(g_spotWnd, SW_HIDE);
+        s_spotFg = nullptr; s_spotAlpha = -1; s_spotShown = false;
         return;
     }
     SpotEnsureWnd();
     if (!g_spotWnd) return;
     int pct = g_spotDimPct > 0 ? imin(80, g_spotDimPct) : 45;
-    SetLayeredWindowAttributes(g_spotWnd, 0, (BYTE)(pct * 255 / 100), LWA_ALPHA);
+    int alpha = pct * 255 / 100;
+    HWND fg = nullptr;
     if (g_spotFocusMode) {
-        HWND fg = GetForegroundWindow();
-        if (fg && fg != g_spotWnd && fg != g_desktop && fg != g_taskbar && IsWindowVisible(fg)) {
-            SetWindowPos(g_spotWnd, fg, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            return;
-        }
+        HWND f = GetForegroundWindow();
+        if (f && f != g_spotWnd && f != g_desktop && f != g_taskbar && IsWindowVisible(f)) fg = f;
     }
-    SetWindowPos(g_spotWnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    bool shown = IsWindowVisible(g_spotWnd) != FALSE;
+    if (shown && s_spotShown && alpha == s_spotAlpha && fg == s_spotFg) return;
+    if (alpha != s_spotAlpha) SetLayeredWindowAttributes(g_spotWnd, 0, (BYTE)alpha, LWA_ALPHA);
+    SetWindowPos(g_spotWnd, fg ? fg : HWND_TOPMOST, 0, 0, 0, 0,
+                 SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    s_spotFg = fg; s_spotAlpha = alpha; s_spotShown = true;
 }
 
 // 2.4 20-20-20 Eye-Break Reminder (:eyebreak)
@@ -10370,6 +10398,7 @@ static const LCmd g_lcmds[] = {
     { L"relay", L"[add <src> <folder|peer> <dst>]", L"Auto-forward incoming StarDrop files to a folder or peer", LC_LIST },
     { L"portcheck", L"<host:port>", L"Check TCP port reachability & connect latency in ms", LC_LIST },
     { L"perf", L"", L"Open live Performance Profiler HUD (search ms, paint us, RAM, handles, compact)", LC_ACT },
+    { L"flicker", L"[reset|copy]", L"Flicker diagnostic: per-window repaint rates, full/rect invalidates, skipped identical presents (copied)", LC_ACT },
     { L"eco", L"[on|off]", L"Toggle Idle Power-Saver Mode (slows background polling when idle / on battery)", LC_ACT },
     { L"proclimit", L"[app|pid]", L"Throttle noisy background app with Windows 11 EcoQoS Efficiency Mode", LC_LIST },
     { L"ultrasearch", L"[query]", L"Open UltraSearch all-drives search (boolean, chips, regex, content in ZIP/Office/PDF, duplicates, export)", LC_ACT },
@@ -10467,6 +10496,7 @@ static std::wstring LcAlias(const std::wstring& w) {
     if (w == L"bridge") return L"airbridge";
     if (w == L"tcp" || w == L"tcping") return L"portcheck";
     if (w == L"profiler" || w == L"perfhud" || w == L"benchmark") return L"perf";
+    if (w == L"repaint" || w == L"repaints") return L"flicker";
     if (w == L"powersaver") return L"eco";
     if (w == L"efficiency" || w == L"ecoqos" || w == L"throttle") return L"proclimit";
     if (w == L"us" || w == L"everything" || w == L"findfiles") return L"ultrasearch";
@@ -12887,6 +12917,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         return;
     }
     if (n == L"perf") { ShowPerfHud(); return; }
+    if (n == L"flicker") { FlickerCommand(a); return; }
     if (n == L"eco") {
         std::wstring v = Lower(Trim(a));
         if (v == L"on" || v == L"1") g_ecoIdle = true;
@@ -17065,7 +17096,10 @@ static void IslandRender(HWND h) {
         POINT pos = { wr.left, wr.top }, src = { 0, 0 };
         SIZE sz = { w, ht };
         BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA);
+        { static FlickerPresentCache s_islPresent;   // 4.78.1 present-skip
+          bool unchanged = FlickerPresentUnchanged(s_islPresent, bits, (size_t)w * ht * 4, wr.left, wr.top, w, ht);
+          FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
+          if (!unchanged) UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA); }
         SelectObject(mdc, old);
 
         {
@@ -21740,7 +21774,10 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             Graphics g(mem);
             DrawWidgets(g);
         }
-        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
+        FlickerNotePaint(h);
+        BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top,
+               ps.rcPaint.right - ps.rcPaint.left, ps.rcPaint.bottom - ps.rcPaint.top,
+               mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
         EndPaint(h, &ps); return 0; }
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEMOVE: {
@@ -21769,6 +21806,8 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (g_band && (w & MK_LBUTTON)) {
+            RECT oldBand = { imin(g_bandA.x, g_bandB.x), imin(g_bandA.y, g_bandB.y),
+                             imax(g_bandA.x, g_bandB.x), imax(g_bandA.y, g_bandB.y) };
             g_bandB = p;
             if (GetKeyState(VK_MENU) < 0) g_bandAlt = true;
             RECT br = { imin(g_bandA.x, p.x), imin(g_bandA.y, p.y), imax(g_bandA.x, p.x), imax(g_bandA.y, p.y) };
@@ -26410,8 +26449,8 @@ static void ShowCalendar() {
 // renders it into a bitmap - a hidden window keeps no pixels worth copying.
 static void CalPaint(HDC dc, int W, int H) {
     if (W <= 0 || H <= 0) return;
-    HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
-    HGDIOBJ old = SelectObject(mem, bmp);
+    static BackBuf s_calBb; HDC mem = s_calBb.Ensure(dc, W, H);   // 4.78.1 reuse
+    if (!mem) return;
     {
         Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
         FillRectC(g, C_PANEL, 0, 0, W, H);
@@ -26472,12 +26511,12 @@ static void CalPaint(HDC dc, int W, int H) {
         DrawGrip(mem, cg.w - GRIP, cg.h - GRIP, GRIP, C_MUTED);
     }
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
 }
 static LRESULT CALLBACK CalProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
-    case WM_TIMER: if (w == 1) InvalidateRect(h, nullptr, FALSE); return 0;
+    case WM_TIMER: if (w == 1) { RECT cr; GetClientRect(h, &cr); RECT clk = { 0, 0, cr.right, 104 };
+        InvalidateRect(h, &clk, FALSE); } return 0;   // 4.78.1: seconds tick dirties clock header only
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE) HideCalendar(); return 0;
     case WM_KEYDOWN:
         if (w == VK_ESCAPE) HideCalendar();
@@ -27069,7 +27108,8 @@ static void ShowQuickSettings() {
     QueueBrightnessRead();
     int hgt = QsWinH();
     int x = g_scrW - QsW() - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - hgt - 8;
-    SetWindowPos(g_qsWnd, HWND_TOPMOST, x, y, QsW(), hgt, SWP_NOACTIVATE);
+    SetWindowPos(g_qsWnd, HWND_TOPMOST, x, y, QsW(), hgt, SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    InvalidateRect(g_qsWnd, nullptr, FALSE);   // 4.78.1: no stale frame in the fade
     AnimShow(g_qsWnd);
     ForceForeground(g_qsWnd);
     EnsureSmtc();
@@ -27187,6 +27227,11 @@ static void QsClick(HWND h, int hit) {
 static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
+    case WM_CTLCOLOREDIT: {   // 4.78.1: dark pw edit (was default white flash)
+        HDC d = (HDC)w; SetTextColor(d, C_TEXT); SetBkColor(d, C_CONTROL);
+        static HBRUSH s_qsEditBrush = nullptr;
+        if (!s_qsEditBrush) s_qsEditBrush = CreateSolidBrush(C_CONTROL);
+        return (LRESULT)s_qsEditBrush; }
     case WM_MOUSEACTIVATE: return MA_ACTIVATE;
     case WM_ACTIVATE: if (LOWORD(w) == WA_INACTIVE && !g_qsDrag && !g_fg.on) HideQuickSettings(); return 0;
     case WM_SETCURSOR: { POINT p; GetCursorPos(&p); ScreenToClient(h, &p); GripCursorOrArrow(p.x, p.y, QsW(), QsWinH(), true, g_barTop); return TRUE; }
@@ -27196,7 +27241,18 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             PollIndicators(false, true);
             QueueBrightnessRead();
             if (++tk % 6 == 0) { WifiRefresh(); QsFit(h); }
-            InvalidateRect(h, nullptr, FALSE);
+            // 4.78.1: 500 ms full repaint only when a displayed value changed
+            static unsigned long long s_qsSig = 0;
+            unsigned long long sig = 1469598103934665603ull;
+            auto mix = [&sig](unsigned long long v) { sig ^= v + 0x9e3779b97f4a7c15ull; sig *= 1099511628211ull; };
+            mix((unsigned long long)(g_volPct + 2)); mix(g_volMute ? 1 : 0);
+            mix((unsigned long long)(g_batPct + 2)); mix(g_batChg ? 1 : 0); mix(g_hasBattery ? 1 : 0);
+            mix((unsigned long long)g_netKind); mix((unsigned long long)(g_brPct + 2)); mix((unsigned long long)g_brState);
+            mix(g_wifiNets.size()); mix(g_wifi.radioOff ? 1 : 0); mix(g_qsMixerOpen ? 1 : 0);
+            mix(g_appAudioSessions.size());
+            for (auto& s2 : g_appAudioSessions) { mix((unsigned long long)(s2.volume * 100)); mix(s2.muted ? 1 : 0); }
+            mix((unsigned long long)QsWinH());
+            if (sig != s_qsSig) { s_qsSig = sig; InvalidateRect(h, nullptr, FALSE); }
         }
         return 0;
     case WM_APP_BRIGHT:
@@ -27306,9 +27362,10 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (hit >= 0 && hit != 21 && hit != 31) QsClick(h, hit);
         return 0; }
     case WM_PAINT: {
+        FlickerNotePaint(h);
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
-        HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
+        static BackBuf s_qsBb; HDC mem = s_qsBb.Ensure(dc, r.right, r.bottom);
+        if (!mem) { EndPaint(h, &ps); return 0; }
         {
             Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
             auto glyph = [&](const wchar_t* gl, COLORREF col, REAL x, REAL y, REAL gw, REAL gh, float sz) {
@@ -27338,8 +27395,8 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                               RectF((REAL)br.left, (REAL)br.top, (REAL)(br.right - br.left), (REAL)(br.bottom - br.top)), 9.f, i == 0, StringAlignmentCenter);
                 }
                 DrawGrip(mem, r.right - GRIP, r.bottom - GRIP, GRIP, C_MUTED);
-                BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-                SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+                BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+                /* BackBuf reused */
                 EndPaint(h, &ps); return 0;
             }
             DrawTextC(g, L"Quick settings", C_TEXT, RectF(20.f, 12.f, 200.f, 26.f), 11.5f, true);
@@ -27451,8 +27508,8 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             DrawGrip(mem, r.right - GRIP, r.bottom - GRIP, GRIP, C_MUTED);   // 4.20.0: resize handle
         }
-        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        /* BackBuf reused */
         EndPaint(h, &ps); return 0; }
     }
     return DefWindowProcW(h, m, w, l);
@@ -28721,7 +28778,7 @@ static void ShowLaunchpad() {
     g_lpAnim = true; g_lpAnimT0 = GetTickCount64();                 // up before the show: a stray deactivate must not close it
     SetLayeredWindowAttributes(g_lpWnd, 0, 0, LWA_ALPHA);           // transparent until the first fade step
     SetWindowPos(g_lpWnd, HWND_TOPMOST, wa.left, wa.top, w, h, SWP_NOACTIVATE);
-    AnimShow(g_lpWnd, AW_SLIDE | AW_VER_NEGATIVE, 190);   // the launchpad rises from the bottom edge
+    AnimShow(g_lpWnd, 0, 190);   // 4.78.1: was AW_SLIDE|BLEND + own alpha ramp (double animation flicker)
     ForceForeground(g_lpWnd);
     SetTimer(g_lpWnd, 1, 15, nullptr);
     InvalidateRect(g_lpWnd, nullptr, FALSE);
@@ -30448,8 +30505,10 @@ static void DockPlace(bool show) {
         Dk().x = imax(mr.left, imin(Dk().x, imax(mr.left, mr.right - (t.right - t.left))));
         Dk().y = imax(mr.top,  imin(Dk().y, imax(mr.top,  mr.bottom - (t.bottom - t.top))));
     }
+    { RECT cur; GetWindowRect(Dk().wnd, &cur);   // 4.78.1 rect-eq skip
+      if (FlickerRectEq(cur, t) && (!show || IsWindowVisible(Dk().wnd))) return; }
     SetWindowPos(Dk().wnd, HWND_TOPMOST, t.left, t.top, t.right - t.left, t.bottom - t.top,
-                 SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0));
+                 SWP_NOACTIVATE | SWP_NOCOPYBITS | (show ? SWP_SHOWWINDOW : 0));
     InvalidateRect(Dk().wnd, nullptr, FALSE);
 }
 static void DockRefresh() { DockSave(); if (Dk().on) DockPlace(false); }
@@ -31198,15 +31257,15 @@ static void DockPaintImpl(HWND h, HDC dc, const RECT& cr) {
     (void)h;
     AccentSwap accSwap(Dk().mon);                                  // 4.31.0: a dock on another display wears that display's accent
     int W = cr.right, H = cr.bottom;
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
-    HGDIOBJ old = SelectObject(mem, bmp);
+    static BackBuf s_dockBb; HDC mem = s_dockBb.Ensure(dc, W, H);   // 4.78.1 reuse
+    if (!mem) return;
     BarCols bc = GetBarCols();
     const int rad = Sc(13), base = DockBaseY();
     int style = Dk().style;
     if (style < 0 || style > 3) style = 0;
     {
         Graphics g(mem);
+        { BarCols bc0 = GetBarCols(); SolidBrush clr(ToColor(bc0.bg, 255)); g.FillRectangle(&clr, 0, 0, W, H); }   // 4.78.1: was alpha over uninitialized bitmap
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
         auto path = [&](GraphicsPath& p, int x, int y, int w, int hh, int rr) {
@@ -31431,7 +31490,6 @@ static void DockPaintImpl(HWND h, HDC dc, const RECT& cr) {
         }
     }
     BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
-    SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
 }
 static void DockSnapAfterDrag(HWND h) {                     // dropped near an edge it docks, anywhere else it floats
     RECT wr; GetWindowRect(h, &wr);
@@ -33948,15 +34006,26 @@ static LRESULT CALLBACK StubProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 static void LayoutTrayChildren(int barW) {
     if (!g_trayNotify) return;
+    // 4.78.1: this ran on every taskbar render and issued 4 SetWindowPos even
+    // when nothing moved; only reposition a stub whose rect actually changed.
+    auto place = [](HWND w, int x, int y, int cw, int ch) {
+        if (!w) return;
+        RECT cur = {}; GetWindowRect(w, &cur);
+        HWND par = GetParent(w);
+        if (par) { POINT tl = { cur.left, cur.top }; ScreenToClient(par, &tl); cur.left = tl.x; cur.top = tl.y; cur.right = tl.x + (cur.right - cur.left); cur.bottom = tl.y + (cur.bottom - cur.top); }
+        RECT want = { x, y, x + cw, y + ch };
+        if (!FlickerRectEq(cur, want))
+            SetWindowPos(w, nullptr, x, y, cw, ch, SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOCOPYBITS);
+    };
     int rw = RightW() + SHOWD_W, nx = barW - rw;
-    SetWindowPos(g_trayNotify, nullptr, nx, 0, rw, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
+    place(g_trayNotify, nx, 0, rw, TASKBAR_H);
     RightRects R = LayoutRight(barW);
-    SetWindowPos(g_trayClock, nullptr, R.clock.left - nx, 0, CLOCK_W, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
+    place(g_trayClock, R.clock.left - nx, 0, CLOCK_W, TASKBAR_H);
     bool center = g_startRect.left > 0;                // 4.39.0: the centred group frees the left strip (the stubs are invisible, only their rects matter)
     int sx = center ? 0 : START_W;
     int rb = center ? nx - 1 : nx - START_W; if (rb < 1) rb = 1;
-    SetWindowPos(g_rebar, nullptr, sx, 0, rb, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
-    SetWindowPos(g_taskSw, nullptr, 0, 0, rb, TASKBAR_H, SWP_NOZORDER | SWP_NOACTIVATE);
+    place(g_rebar, sx, 0, rb, TASKBAR_H);
+    place(g_taskSw, 0, 0, rb, TASKBAR_H);
 }
 
 // ------------------------------------------------------------------ appbars (SHAppBarMessage), tray icon rectangles, shell hook
@@ -34710,7 +34779,10 @@ static void BarRender(HWND h) {
     HDC sdc = GetDC(nullptr);
     POINT pos = { wr.left, wr.top }, src = { 0, 0 }; SIZE sz = { W, H };
     BLENDFUNCTION bf = {}; bf.BlendOp = AC_SRC_OVER; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
-    UpdateLayeredWindow(h, sdc, &pos, &sz, g_barDibDC, &src, 0, &bf, ULW_ALPHA);
+    { static FlickerPresentCache s_barPresent;   // 4.78.1 present-skip
+      bool unchanged = FlickerPresentUnchanged(s_barPresent, g_barBits, (size_t)W * H * 4, wr.left, wr.top, W, H);
+      FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
+      if (!unchanged) UpdateLayeredWindow(h, sdc, &pos, &sz, g_barDibDC, &src, 0, &bf, ULW_ALPHA); }
     ReleaseDC(nullptr, sdc);
 }
 
@@ -34964,7 +35036,10 @@ static void SecRender(SecMon* s) {
     HDC sdc = GetDC(nullptr);
     POINT pos = { wr.left, wr.top }, src = { 0, 0 }; SIZE sz = { W, H };
     BLENDFUNCTION bf = {}; bf.BlendOp = AC_SRC_OVER; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
-    UpdateLayeredWindow(h, sdc, &pos, &sz, s->dc, &src, 0, &bf, ULW_ALPHA);
+    { static std::map<HWND, FlickerPresentCache> s_secPresent;   // 4.78.1 present-skip
+      bool unchanged = FlickerPresentUnchanged(s_secPresent[h], s->bits, (size_t)W * H * 4, wr.left, wr.top, W, H);
+      FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
+      if (!unchanged) UpdateLayeredWindow(h, sdc, &pos, &sz, s->dc, &src, 0, &bf, ULW_ALPHA); }
     ReleaseDC(nullptr, sdc);
 }
 
@@ -36155,8 +36230,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         break; }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
-        HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
+        static BackBuf s_menuBb; HDC mem = s_menuBb.Ensure(dc, r.right, r.bottom);   // 4.78.1 reuse
+        if (!mem) { EndPaint(h, &ps); return 0; }
         bool showRes = ShowingResults();
         int fit = BodyRows();                                            // 4.20.0: the rows that physically fit above the footer
         int vis = showRes ? imax(0, imin((int)g_results.size() - g_resTop, imin(VisRows(), fit))) : 0;
@@ -36286,8 +36361,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); DrawTextC(g, g_power[i].label, C_TEXT, RectF((REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top)), 10, false, StringAlignmentCenter); }
                 DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, C_MUTED);   // 4.17.0: resize handle
             }
-            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
         if (g_xp && !g_launch && !showRes) {                                   // 4.42.0: the Windows XP two-column start menu
@@ -36429,9 +36504,9 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, XP_LINE);
             }
             { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUXP_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUXP_SHOT=<file.png>: a picture for eyeballing
-                Bitmap* shot = Bitmap::FromHBITMAP(bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
-            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+                Bitmap* shot = Bitmap::FromHBITMAP(s_menuBb.bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
         if (g_win10 && !g_launch && !showRes) { // 4.48.0: the Windows 10 Start Menu
@@ -36531,8 +36606,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     DrawTextC(g, lbl, RGB(255, 255, 255), RectF((REAL)qt.left + 8, (REAL)qt.bottom - 22, (REAL)(qt.right - qt.left - 16), 18.f), 8.5f, false, StringAlignmentNear);
                 }
             }
-            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
         if (g_win11 && !g_launch && !showRes) { // 4.45.0: the Windows 11 centered start menu
@@ -36637,8 +36712,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 RECT pr = Win11PowerRect();
                 DrawTextC(g, L"\uE7E8", W11_TXT, RectF((REAL)pr.left, (REAL)pr.top + 2, (REAL)(pr.right - pr.left), (REAL)(pr.bottom - pr.top - 4)), 13.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
             }
-            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
         if (g_vista && !g_launch && !showRes) {                                // 4.42.0: the Windows Vista dark-glass panel
@@ -36716,9 +36791,9 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, V_MUT);
             }
             { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUVISTA_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUVISTA_SHOT=<file.png>
-                Bitmap* shot = Bitmap::FromHBITMAP(bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
-            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+                Bitmap* shot = Bitmap::FromHBITMAP(s_menuBb.bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
         if (g_metro && !g_launch && !showRes) {                                // 4.16.0 Metro start-menu paint: tile grid on a teal bokeh background
@@ -36798,8 +36873,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); DrawTextC(g, g_power[i].label, C_TEXT, RectF((REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top)), 10, false, StringAlignmentCenter); }
             }
             DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, RGB(0xC9, 0xE4, 0xF0));   // resize handle
-            BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-            SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+            BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+            /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
         {   // pass 1: backgrounds
@@ -36933,8 +37008,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, C_MUTED);   // 4.17.0: resize handle
             }
         }
-        BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
+        /* BackBuf reused */
         EndPaint(h, &ps); return 0; }
     case WM_ERASEBKGND: return 1;
     case WM_MOUSEWHEEL: {
@@ -42361,6 +42436,9 @@ static int RunSelfTest() {
         STCheck(pdfOk, L"4.77.0 PDF export re-parsed by own PDF extractor finds the row", L"");
     }
 
+    STAdd(L"4.78.1 Shell Flicker Fixes");
+    { std::wstring fd; bool flickOk = SelfTest4781Flicker(fd);
+      STCheck(flickOk, L"4.78.1 flicker present-skip hash/cache, repaint rate, dirty-rect + alpha churn guards", fd); }
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -42599,7 +42677,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     }
     g_menuWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_MENU, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, MenuW(), MenuHeight(), nullptr, nullptr, hi, nullptr);
     if (g_menuWnd) SetLayeredWindowAttributes(g_menuWnd, 0, 255, LWA_ALPHA);
-    g_lpWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_LP, L"", WS_POPUP, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);   // 4.26.0: the launchpad, sized when it opens
+    g_lpWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_LP, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, g_scrW, g_scrH, nullptr, nullptr, hi, nullptr);   // 4.26.0: the launchpad, sized when it opens
     if (g_lpWnd) { SetLayeredWindowAttributes(g_lpWnd, 0, 238, LWA_ALPHA); DragAcceptFiles(g_lpWnd, TRUE); }   // 4.29.0: accept dropped files
     LpLoadFolderLinks();                                           // 4.29.0: restore folders' dropped-file shortcuts
     g_lpEdit = RegGetDword(L"LpEdit", 0) != 0;                    // 4.30.0: resume visual edit mode if it was left on
@@ -42613,16 +42691,16 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_trayOfWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_TRAYOVERFLOW, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr); // 4.48.0: tray overflow drawer
 
     g_swWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, CLS_SWITCH, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
-    g_trWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_TR, L"", WS_POPUP, 0, 0, Sc(620), Sc(520), nullptr, nullptr, hi, nullptr);   // 4.31.0: the string editor, sized when it opens
-    g_snipWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_SNIP, L"", WS_POPUP, 0, 0, Sc(480), Sc(430), nullptr, nullptr, hi, nullptr);   // 4.31.0: the snippet picker
+    g_trWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_TR, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, Sc(620), Sc(520), nullptr, nullptr, hi, nullptr);   // 4.31.0: the string editor, sized when it opens
+    g_snipWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_SNIP, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, Sc(480), Sc(430), nullptr, nullptr, hi, nullptr);   // 4.31.0: the snippet picker
     g_ruleWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_RULE, L"", WS_POPUP, 0, 0, Sc(620), Sc(430), nullptr, nullptr, hi, nullptr);   // 4.31.0: the window rules manager
     g_snapWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_SNAP, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     g_pvWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT, CLS_SNAPPV, L"", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, hi, nullptr);
     g_lookWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_LOOK, L"", WS_POPUP, 0, 0, LkW(), LkH(), nullptr, nullptr, hi, nullptr);
     if (g_lookWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_lookWnd, 33, &pref, sizeof(pref)); }
-    g_calWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_CAL, L"", WS_POPUP, 0, 0, CAL_W, CAL_H, nullptr, nullptr, hi, nullptr);
+    g_calWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_CAL, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, CAL_W, CAL_H, nullptr, nullptr, hi, nullptr);
     if (g_calWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_calWnd, 33, &pref, sizeof(pref)); }
-    g_qsWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_QS, L"", WS_POPUP, 0, 0, QS_W, 400, nullptr, nullptr, hi, nullptr);
+    g_qsWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_QS, L"", WS_POPUP | WS_CLIPCHILDREN, 0, 0, QS_W, 400, nullptr, nullptr, hi, nullptr);   // 4.78.1 CLIPCHILDREN
     if (g_qsWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_qsWnd, 33, &pref, sizeof(pref)); }
     g_qlWnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_QL, L"", WS_POPUP, 0, 0, 640, 480, nullptr, nullptr, hi, nullptr);
     if (g_qlWnd) { DWORD pref = 2; DwmSetWindowAttribute(g_qlWnd, 33, &pref, sizeof(pref)); }
