@@ -1,5 +1,19 @@
 # StarDesktop changelog
 
+## 4.78.1
+- **Shell flicker fixes** (audit of every repaint path; behavior otherwise identical):
+  - **Dim-inactive no longer pulses**: the 1 s sweep saw its own 75% alpha, declared the window "already transparent: theirs", restored it, and the next sweep re-dimmed it - every inactive window oscillated 191<->255 on a ~2 s cycle. Tracked dimmed windows are now exempt from that self-check.
+  - Taskbar/secondary bars/Dynamic Island: identical rendered pixels are no longer re-presented with `UpdateLayeredWindow` on the 600 ms tick (DIB hash present-skip).
+  - Spotlight focus overlay: unchanged foreground/alpha no longer re-applies alpha + z-order every 600 ms (full-desktop recomposite). Dock: back-buffer cleared opaque (alpha styles were painted over uninitialized bitmap), `DockPlace` rect-eq skip.
+  - `LayoutTrayChildren` no longer issues 4x `SetWindowPos` per render; `PlaceBar`/`BarBlurSync` compare-and-skip instead of topmost/acrylic churn.
+  - Dim-inactive: foreground restore no longer removes `WS_EX_LAYERED` (+`SWP_FRAMECHANGED`) and re-adds it next dim; alpha-only restore, exact style restore on feature-off/exit. No redundant alpha writes.
+  - Desktop hover/mouse-leave/rubber-band/icon-drag dirty-rect invalidation (was full-screen repaint); paint blits only `ps.rcPaint`.
+  - Start menu / UltraSearch / Quick Settings / Calendar / Perf HUD reuse a persistent back-buffer (was bitmap alloc per paint); QS 500 ms timer and Calendar 1 s tick only repaint what changed (QS state signature, calendar clock header).
+  - Quick Settings/Calendar/Launchpad/string+snippet editors get `WS_CLIPCHILDREN`; QS password edit gets dark `WM_CTLCOLOREDIT` (was white flash every tick); tray-overflow + spotlight suppress background erase; Launchpad double animation (AW_SLIDE + alpha ramp) reduced to one.
+  - **`:flicker`** diagnostic: per-window invalidate/paint rates (last 10 s), full-vs-rect invalidates, presents vs skipped-identical; copied to clipboard. `:flicker reset` clears.
+- Installer keeps auto-overwrite/force-close/relaunch; standalone x86 portable asset kept.
+
+
 ## 4.78.0
 - **Next parity slice** (honest matrices in `docs/search-parity.md` + `docs/airbridge.md`):
   - **PDF**: AES-256 Standard handler **R5+R6** decryption (Algorithm 2.B, /Perms validation, user+owner password; registry `PdfPassword`/`SearchPassword`), **LZWDecode** filter, Type3 glyph text (Encoding Differences/ToUnicode/glyph names + CharProc text). Still Partial: image filters DCT/JPX/CCITT/JBIG2 (no OCR), R7/AES-GCM.
