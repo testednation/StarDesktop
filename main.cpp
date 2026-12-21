@@ -348,6 +348,9 @@ static void JLNoteOpen(const std::wstring& path);     // jump lists: remember an
 static bool PickFolderPath(HWND owner, std::wstring& out, const wchar_t* title);   // "choose a folder" dialog
 static void ToggleNotifCenter();
 static void ToggleDock();                                 // 4.22.0: the second dock (see "dock" further down)
+static bool MacMinimizeWindow(HWND w);    // 4.81.0 macOS Genie (feat_v481_macos.h)
+static bool MacRestoreWindow(HWND w);     // 4.81.0
+static bool MacSpotlightToggle();         // 4.81.0
 static HWND g_lpWnd;                                      // 4.26.0: the launchpad window (created in wWinMain, laid out when it opens)
 static void ToggleLaunchpad();                            // 4.26.0: the full-screen app grid (see "launchpad" further down)
 static void ShowLaunchpad();
@@ -2515,11 +2518,11 @@ static void ActivateBtn(int i) {
         int at = -1;
         for (size_t k = 0; k < b.wins.size(); ++k) if (b.wins[k] == cur) { at = (int)k; break; }
         HWND t = b.wins[(at + 1) % b.wins.size()];
-        if (t == GetForegroundWindow() && !IsIconic(t)) ShowWindow(t, SW_MINIMIZE);
+        if (t == GetForegroundWindow() && !IsIconic(t)) MacMinimizeWindow(t);   // 4.81.0 Genie-aware
         else ActivateWindow(t);
         return;
     }
-    if (b.hwnd == GetForegroundWindow() && !IsIconic(b.hwnd)) ShowWindow(b.hwnd, SW_MINIMIZE);
+    if (b.hwnd == GetForegroundWindow() && !IsIconic(b.hwnd)) MacMinimizeWindow(b.hwnd);   // 4.81.0
     else ActivateWindow(b.hwnd);
 }
 
@@ -9612,11 +9615,15 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v475_search.h"   // 4.75.0: boolean/content/duplicate parity helpers (before UltraSearch window)
 #include "feat_v476_search.h"   // 4.76.0: walk-volume live tail, bulk ops, saved searches
 #include "feat_v477_formats.h"  // 4.77.0: PDF ObjStm/encrypted, legacy Office, CAB/7z/RAR/TAR/GZ/XZ
+#include "feat_v481_pdfimg.h"   // 4.81.0: PDF CCITT/DCT image filters + OCR text
 #include "feat_v477_net.h"      // 4.77.0: FTP/WebDAV search, PDF export, content + central index
 #include "feat_v476_airbridge.h" // 4.76.0: AirBridge-style room/vault/clipboard/chat + drag flyout
 #include "feat_v477_airbridge.h" // 4.77.0: WebSocket, drag-start flyout, hub customization, HTTPS
+#include "feat_v481_airbridge.h" // 4.81.0: persistent ext tokens, service refresh, drag tracker
 #include "feat_v470_perf.h"
 #include "feat_v477_integrate.h" // 4.77.0: content-index/FTP/WebDAV/central commands + result merging
+#include "feat_v481_net2.h"     // 4.81.0: central-index user accounts + Graph PKCE browser sign-in
+#include "feat_v481_index.h"    // 4.81.0: cab/7z/rar entries into content index + USN tail
 #include "feat_v475_dim.h"      // 4.75.0: dim inactive windows immediately (configurable)
 #include "feat_v472_spaces.h"
 
@@ -10449,9 +10456,9 @@ static const LCmd g_lcmds[] = {
     { L"ultrafind", L"[text]", L"Open UltraFind full-file content grep window with line numbers & match snippets", LC_ACT },
     { L"ftpsearch", L"[ftps://]host[/root] [query] [content:text]", L"Search an FTP/FTPS server by name/content (results merge into UltraSearch)", LC_ACT },
     { L"davsearch", L"<url> [query] [content:text] | auth", L"Search a WebDAV / SharePoint library by name/content, DASL SEARCH + PROPFIND fallback (results merge into UltraSearch)", LC_ACT },
-    { L"graphsearch", L"[query] [content:text] | auth | clientid <id> | tenant <t> | status | signout", L"Microsoft Graph (OneDrive/SharePoint) search via OAuth device code", LC_ACT },
+    { L"graphsearch", L"[query] [content:text] | auth [browser] | login [browser|device] | clientid <id> | tenant <t> | status | signout", L"Microsoft Graph (OneDrive/SharePoint) search via OAuth browser PKCE or device code", LC_ACT },
     { L"contentindex", L"[on|off|rebuild|status|roots|docs|archives|exts|watch|cap|compact]", L"Opt-in full-text content index (live watcher, stemming/prefix/fuzzy) merged into content search", LC_ACT },
-    { L"indexserver", L"[on|off|token|remotes|tls|content|admin|rotate]", L"Central LAN index server / multi-host remote merging, optional TLS + shared full-text (token, LAN-only)", LC_ACT },
+    { L"indexserver", L"[on|off|token|users|remotes|tls|content|admin|rotate]", L"Central LAN index server / multi-host remote merging, per-user tokens, optional TLS + shared full-text (LAN-only)", LC_ACT },
     { L"gallery", L"", L"Add the network, battery, calendar, screen-time and USB widgets", LC_ACT },
     { L"backup", L"", L"Save every StarDesktop setting to one file", LC_ACT },
     { L"restore", L"", L"Restore all settings from a backup file", LC_ACT },
@@ -12234,6 +12241,7 @@ static void ToggleMenu(bool fromClick = true) {      // start button (fromClick=
     OpenMenu(false, !fromClick || g_searchOnLaunch);
 }
 static void ToggleLauncher() {  // Alt+Space, Win+S
+    if (MacSpotlightToggle()) return;   // 4.81.0: mac Spotlight pill (false = not mac / setting off)
     if (IsWindowVisible(g_menuWnd) && g_launch) { HideMenu(); return; }
     OpenMenu(true, true);
 }
@@ -26168,6 +26176,7 @@ static void ST_ApplyCycle(int tab, int row) {
     }
 }
 #include "feat_v480_themes.h"   // 4.80.0 era themes (before the settings test, which covers them)
+#include "feat_v481_macos.h"    // 4.81.0 macOS menu bar / Genie / Spotlight
 #include "feat_v479_settings.h"   // 4.79.0: :settingstest - function-test every setting, restore exactly
 static void ST_Run(int tab, int row) {
     if (tab == 4) {           // About: the buttons
@@ -34534,6 +34543,29 @@ static bool FillMinRect(MsShellHookInfo* si) {
     }
     return false;
 }
+static bool MacDockIconRectFor(HWND target, RECT* out) {   // 4.81.0 dock-first Genie target
+    if (!target || !out) return false;
+    std::wstring exe = Lower(ExeOfWindow(target));
+    int save = g_dockCur;
+    for (int di = 0; di < (int)g_docks.size(); ++di) {
+        const DockInst& d = g_docks[(size_t)di];
+        if (!d.wnd || !IsWindowVisible(d.wnd)) continue;
+        for (int i = 0; i < (int)d.items.size(); ++i) {
+            if (d.items[i].kind != DK_APP) continue;
+            std::wstring b = DockBase(d.items[i].ref);
+            if (b.empty() || exe.find(b) == std::wstring::npos) continue;
+            g_dockCur = di;
+            RECT ir = DockItemRect(i);
+            g_dockCur = save;
+            POINT a = { ir.left, ir.top }, c = { ir.right, ir.bottom };
+            ClientToScreen(d.wnd, &a); ClientToScreen(d.wnd, &c);
+            *out = { a.x, a.y, c.x, c.y };
+            return true;
+        }
+    }
+    g_dockCur = save;
+    return false;
+}
 
 // ------------------------------------------------------------------ 4.47.0: DWM Genie Minimize & Restore Animation
 static const wchar_t* CLS_GENIE = L"StarDesktopGenie";
@@ -34622,6 +34654,7 @@ static LRESULT CALLBACK GenieProc(HWND h, UINT m, WPARAM w, LPARAM l) {
 }
 
 static void GenieStart(HWND hwnd, bool minimizing) {
+    if (MacThemeActive() && MacGenieEnabled()) return;   // 4.81.0: mac Genie owns it
     if (!g_anim || !hwnd || !IsWindow(hwnd)) return;
     BOOL comp = FALSE;
     if (FAILED(DwmIsCompositionEnabled(&comp)) || !comp) return;
@@ -36200,6 +36233,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (s_hwheelAccum <= -WHEEL_DELTA) { VdWheelSwitch(-1); s_hwheelAccum = 0; }
         }
         return 0; }
+    case WM_APP_MACEDIT: MacEditFlush(); return 0;       // 4.81.0 mac Edit-menu key delivery
     case WM_LBUTTONDOWN: {
         int x = (short)LOWORD(l);
         { RECT er; GetClientRect(h, &er);
@@ -36207,6 +36241,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
               POINT sp; GetCursorPos(&sp); g_barResize = true; g_barRzY0 = sp.y; g_barRzH0 = g_barH; SetCapture(h); HideThumb(); TipHideHover();
               return 0;
           } }
+        if (MacBarClick(h, x, (short)HIWORD(l))) return 0;   // 4.81.0 mac menu bar
         g_tipDead = g_tipKey; TipHideHover();
         g_dragPin = -1; g_barDragging = false;
         for (auto& b : g_btns)
@@ -42889,6 +42924,12 @@ static int RunSelfTest() {
         STCheck(netOk, L"4.78.0 content-index stemming/prefix/fuzzy/compact, central multi-host/TLS-cache, Graph/DASL/device-code parsers", d2);
         bool abOk = SelfTest477AirBridge(d3);
         STCheck(abOk, L"4.78.0 PWA/WebPush VAPID+aes128gcm, drag-v2, SAN cert, mDNS, extension tokens", d3);
+        STAdd(L"4.81.0 Partial-row closure");
+        V481PdfSelfTest();
+        V481IndexSelfTest();
+        V481NetSelfTest();
+        V481AirSelfTest();
+        V481MacSelfTest();
         // PDF export round-trip through our own PDF extractor.
         UltraRow rr; rr.name = L"PdfExportNeedle477.txt"; rr.dir = L"C:\\Docs";
         rr.fullPath = L"C:\\Docs\\PdfExportNeedle477.txt"; rr.ext = L"txt"; rr.size = 1234;
@@ -43386,6 +43427,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     SignalShellReadyEvents();                     // 4.74.0: immediately dismiss Windows 30-second logon screen wait!
     if (RegGetDword(L"TourDone", 0) == 0) ShowTour();     // 4.34.0: the first-run page, once
     GenieInit();                                  // 4.47.0: DWM Genie Minimize & Restore Animation
+    MacGenieInit();                               // 4.81.0: mac Genie external-minimize hook
     NotesInit();                                  // 4.20.0: the sticky notes from the last session
     DockLoad();                                   // 4.23.0: every dock's items, size and position from the registry
     DockBuildWindows();                           // one window per dock, and the ones that were on are shown
@@ -43436,6 +43478,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     EvStop();
     IconWorkerStop();
     RevokeDragDrop(g_desktop); RevokeDragDrop(g_taskbar);
+    MacGenieDone();   // 4.81.0
     GenieDone();
     ShellHookDone();
     if (g_nightLight) ApplyNightLight(false);
