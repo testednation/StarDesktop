@@ -30,8 +30,11 @@ only to the room address you pair with.
 
 - Pairing (`POST /api/ext-pair`) exchanges the room PIN — with the same
   lockout as web joins — for a 30-day bearer token stored in
-  `chrome.storage.local`. The server is LAN-only; tokens die when the room
-  server restarts, so re-pair then (options page keeps the address).
+  `chrome.storage.local`. The server is LAN-only; since StarDesktop
+  4.81.0 pairing tokens survive room/process restarts (stored hash-only
+  server-side, revocable with `:airbridge exttokens`), so re-pairing is
+  only needed after expiry (30 days by default), revocation, or when
+  upgrading a pre-4.81 pairing.
 - Permissions: `contextMenus`, `storage`, `activeTab`, `clipboardRead`
   (popup clipboard button), and *optional* host permission requested for
   exactly the paired room origin at pair time.
