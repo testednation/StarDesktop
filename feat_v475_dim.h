@@ -125,7 +125,7 @@ static bool DimWinIsFullscreen(HWND w) {
 }
 
 // Can we dim this window and restore it exactly later?
-static bool DimWinEligible(HWND w) {
+static bool DimWinEligible(HWND w, const DimWinState* tracked = nullptr) {   // 4.78.1 tracked: our own dim must not self-exempt
     if (!w || !IsWindow(w) || !IsWindowVisible(w) || IsIconic(w)) return false;
     if (GetAncestor(w, GA_ROOT) != w) return false;                 // top-level only
     DWORD pid = 0; GetWindowThreadProcessId(w, &pid);
@@ -149,13 +149,20 @@ static bool DimWinEligible(HWND w) {
         COLORREF key = 0; BYTE alpha = 255; DWORD flags = 0;
         if (!GetLayeredWindowAttributes(w, &key, &alpha, &flags)) return false;
         if (flags & LWA_COLORKEY) return false;                     // colour-keyed: don't clobber
-        if ((flags & LWA_ALPHA) && alpha < 255) return false;       // already transparent: theirs
+        // 4.78.1 CRITICAL: alpha WE set while dimming is not "theirs" - without
+        // this the 1 s sweep restored every dimmed window and the next sweep
+        // re-dimmed it: a 191<->255 pulse on a ~2 s cycle, forever (the flicker).
+        bool ours = tracked && tracked->dimmed && (int)alpha == tracked->curAlpha;
+        if ((flags & LWA_ALPHA) && alpha < 255 && !ours) return false;   // already transparent: theirs
     }
     return true;
 }
 
 static bool DimWinApplyAlpha(DimWinState& s, int alpha) {
     if (!IsWindow(s.w)) return false;
+    // 4.78.1: no alpha churn when already at the target on a layered window.
+    if (!FlickerAlphaShouldApply(s.curAlpha, alpha,
+            (GetWindowLongPtrW(s.w, GWL_EXSTYLE) & WS_EX_LAYERED) != 0)) return true;
     LONG_PTR ex = GetWindowLongPtrW(s.w, GWL_EXSTYLE);
     if (!(ex & WS_EX_LAYERED)) {
         SetLastError(0);
@@ -175,8 +182,26 @@ static bool DimWinApplyAlpha(DimWinState& s, int alpha) {
     return true;
 }
 
+// 4.78.1 flicker: foreground restore used to REMOVE WS_EX_LAYERED with
+// SWP_FRAMECHANGED, and the next dim re-added it - a DWM recomposition
+// flicker on every alt-tab. Restore now only returns alpha to the original
+// value and KEEPS the layer bit we added; exact style restore happens in
+// DimWinRestoreExact (feature off / shell exit / persisted cleanup).
 static void DimWinRestoreOne(DimWinState& s) {
     if (!IsWindow(s.w)) { s.dimmed = false; s.curAlpha = 255; return; }
+    int want = s.addedLayer ? 255 : (s.origFlags ? (int)s.origAlpha : 255);
+    if (FlickerAlphaShouldApply(s.curAlpha, want, true)) {
+        if (!s.addedLayer && s.origFlags)
+            SetLayeredWindowAttributes(s.w, s.origKey, s.origAlpha, s.origFlags);
+        else
+            SetLayeredWindowAttributes(s.w, 0, (BYTE)want, LWA_ALPHA);
+    }
+    s.dimmed = false;
+    s.curAlpha = want;
+    s.targetAlpha = 255;
+}
+static void DimWinRestoreExact(DimWinState& s) {
+    if (!IsWindow(s.w)) { s.dimmed = false; s.curAlpha = 255; s.addedLayer = false; return; }
     if (s.addedLayer) {
         LONG_PTR ex = GetWindowLongPtrW(s.w, GWL_EXSTYLE);
         SetWindowLongPtrW(s.w, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
@@ -245,11 +270,11 @@ static void DimWinRestorePersisted() {
         if (!IsWindow(s.w)) continue;
         DWORD pid = 0; GetWindowThreadProcessId(s.w, &pid);
         if (pid != s.pid) continue;              // HWND reused by another process
-        DimWinRestoreOne(s);
+        DimWinRestoreExact(s);
     }
 }
 static void DimWinRestoreAll() {
-    for (auto& s : g_dimWins) if (s.dimmed || s.addedLayer) DimWinRestoreOne(s);
+    for (auto& s : g_dimWins) if (s.dimmed || s.addedLayer) DimWinRestoreExact(s);
     g_dimWins.clear();
     DimWinPersist();
 }
@@ -289,7 +314,7 @@ static void DimWinSweep() {
             }
             continue;
         }
-        if (!DimWinEligible(w)) {
+        if (!DimWinEligible(w, s)) {
             if (s && s->dimmed) DimWinRestoreOne(*s);               // became exempt/fullscreen
             continue;
         }
