@@ -41,13 +41,13 @@ tested; dimming is stopped after its checks.
 
 | Group | Inventoried | Function-tested | How |
 |---|---|---|---|
-| Settings window — General (11 settings; 2 buttons are actions) | 11 | 11 | UI apply path, full cycle |
+| Settings window — General (13 settings; 2 buttons are actions) | 13 | 13 | UI apply path, full cycle |
 | Settings window — Taskbar | 6 | 6 | UI apply path, full cycle |
 | Settings window — Desktop (22 settings; 5 buttons are actions) | 22 | 21 | UI apply path; auto-allow-location excluded (below) |
 | Hotkey bindings (Keys tab) | 45 | 45 | rebind (Shift+Ctrl+F24) → clear → restore exact original incl. "shipped default" |
-| Registry settings outside the Settings window (DWORD) | 58 | 58 | alternate + boundary persistence round-trip |
+| Registry settings outside the Settings window (DWORD) | 59 | 59 | alternate + boundary persistence round-trip |
 | Registry settings outside the Settings window (string) | 9 | 9 | alternate + empty persistence round-trip |
-| **Total inventoried user-facing settings** | **151** | **150** | + 4 dim-default sub-checks |
+| **Total inventoried user-facing settings** | **154** | **153** | + 4 dim-default sub-checks (4.80.0: +era theme, +theme sounds, +accent override) |
 
 Settings-window settings tested: theme mode, accent-follow, do-not-disturb,
 taskbar previews, launcher previews, drag-snap, file-manager mode, language,
@@ -57,7 +57,8 @@ desktop count (1–9), auto-restart, hang-restart, safe shell extensions, icon
 overlays, update check, Dynamic Island, Alt+Tab Flip3D, Metro desktop tiles,
 power guard, instant power keys, smooth scroll, autostart, search-on-launch,
 Ctrl+volume, island position, island style, Remote Companion toggle, dock
-style (all 4), dock edge (all 4), dock space-aware, dim inactive windows.
+style (all 4), dock edge (all 4), dock space-aware, dim inactive windows,
+era theme (all 11, 4.80.0), classic theme sounds (4.80.0).
 
 Registry-only settings tested (persistence): Accent, AeroTint, Animations,
 AutoMuteLock, AutoTheme, BarAero, BarCenter, BarCustom, BarOpacitySaved,
