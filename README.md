@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1"><img src="https://img.shields.io/badge/release-v4.78.1-blue?style=flat-square" alt="Release v4.75.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0"><img src="https://img.shields.io/badge/release-v4.79.0-blue?style=flat-square" alt="Release v4.79.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -21,24 +21,30 @@
 
 <p align="center"><em>StarDesktop 4.77.0 UltraSearch (captured under Wine).</em></p>
 
+![StarDesktop taskbar drag and drop](screenshots/stardesktop-4.79.0.png)
+
+<p align="center"><em>StarDesktop 4.79.0 taskbar pin insertion marker + already-pinned flash (simulated drag state, captured under Wine).</em></p>
+
 ---
 
-## Download (`v4.78.1`)
+## Download (`v4.79.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.78.1.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
-| [`StarDesktop-Portable-4.78.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
-| [`StarDesktop-Portable-x86-4.78.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
-| [`StarDesktop-AirBridge-Extension-4.78.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.1) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
+| [`StarDesktop-Setup-4.79.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
+| [`StarDesktop-Portable-4.79.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
+| [`StarDesktop-Portable-x86-4.79.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
+| [`StarDesktop-AirBridge-Extension-4.79.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
 ---
 
 ## Highlights
+
+- **Taskbar Drag & Drop, Complete (`4.79`):** Drag files/folders from Explorer (or a desktop icon, or the Drop Shelf) onto **any** taskbar — main or secondary-monitor. Drop on a program to open with it, on a folder to copy into it, on a menu button to add menu items, or on empty space / between buttons to **pin at that exact position** (accent insertion marker while you drag; multi-file drops keep their order and skip duplicates). An already-pinned file flashes its existing button instead of silently doing nothing. Auto-hide bars reveal from their edge strip and stay up while you drag over them; long paths (>260 chars) and Shell IDList items that resolve to a real path work; Start/tray/clock/show-desktop are no-drop controls.
 
 - **Single Executable, Zero Runtime & Instant Logon (`4.74`):** Pure Win32 + GDI+ with no .NET, Electron, WebView2, or third-party DLLs. Signals Windows `ShellDesktopSwitchEvent` / `ShellReadyEvent`, satisfies `userinit.exe`'s `WaitForInputIdle()` in `< 1 ms`, uses non-blocking work-area broadcasts, and defers heavy I/O/COM startup so the desktop appears immediately on logon with zero 30-second delay. Settings live in `HKCU\Software\StarDesktop`; logs and caches in `%LOCALAPPDATA%\StarDesktop`.
 - **Crisp Per-Monitor DPI Typography & Instant Clean Desktop (`4.73`):**
@@ -55,7 +61,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 - **All-Drives Search, UltraSearch/UltraFind Parity & Dim Inactive Windows (`4.75`):**
   - **Every file on every drive, no startup lag:** fixed + removable + mapped network (+ opt-in UNC via `:searchroots`) volumes are indexed automatically with hot-plug handling; NTFS via MFT, everything else via a whole-root parallel walk with no skip-list/caps (exclusions opt-in via `:searchexclude`). The `SDMFT3` cache publishes instantly and reconciles with present drives while per-volume workers rescan in the background; searches use a shared lock with unlocked stat/grep and honest result totals.
   - **UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** boolean `AND`/`OR`/`NOT`, whole-word/case toggles, `size:`/`dm:`/`ext:`/`drive:`/`attr:`/`dup:` filters, drive multi-select, content search inside ZIP/Office/PDF (PDF partial), duplicate finder, highlighted snippets, CSV/TSV/HTML/JSON export, search history. Honest parity matrix: [`docs/search-parity.md`](docs/search-parity.md).
-  - **Dim inactive windows (`:dimwindows`):** non-active windows fade to 75% opacity immediately (configurable delay/opacity, `:dimwindows off` disables), restore instantly on activation and fully on exit.
+  - **Dim inactive windows (`:dimwindows`):** off by default (an existing explicit `DimWindows=1` stays on). When enabled with `:dimwindows on` or Settings, non-active windows fade to 75% opacity (configurable delay/opacity), restore instantly on activation and fully on exit.
 - **Zero-Freeze NTFS MFT Search, Persistent Disk Cache & UltraSearch / UltraFind (`4.61–4.71`):**
   - Reads the NTFS Master File Table directly (`FSCTL_ENUM_USN_DATA`), streams `mft.cache` to disk completely outside `g_mftCs` (~30 ms cold-boot restore + live `FSCTL_READ_USN_JOURNAL` catch-up + O(1) move volume publish), and uses a **64-bit char+bigram bloom pre-filter**, **bounded top-K zero-allocation scanning**, **cooperative keystroke cancellation**, **zero UI-thread disk/shell icon I/O** (`IconWorkerThread`), and **Prefix Frecency Memory**.
   - **Async UltraSearch & UltraFind (`:ultrasearch` / `:us`, `:ultrafind` / `:uf`):** Non-blocking background multi-column NTFS MFT & full-file content grep window with clickable filter chips (`All`, `Docs`, `Images`, `Video`, `Audio`, `Code`, `Archives`, `Apps`, `Folders`, `>50MB`, `Today`), Regex (`std::wregex`), UTF-8/UTF-16LE line-number + match-snippet preview, sortable columns, right-click actions, and one-click CSV export.
@@ -91,7 +97,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 | `b <query>` / `:bookmarks` | Search local BrowserOS, Chrome, Edge, Brave & Vivaldi bookmarks |
 | `f <q>`, `d <q>`, `p <q>`, `s <q>` | Scoped search: folders only, user docs/downloads, running processes (EcoQoS), Windows/StarDesktop Settings |
 | `:ultrasearch` / `:us`, `:ultrafind` / `:uf` | All-drives visual search (boolean, chips, regex, content in ZIP/Office/PDF, duplicates, CSV/TSV/HTML/JSON export) & content grep with highlighted snippets |
-| `:dimwindows` | Dim inactive windows immediately to 75% opacity (`on`/`off`/`3s`/`60%`) |
+| `:dimwindows` | Dim inactive windows to 75% opacity, off by default (`on`/`off`/`3s`/`60%`) |
 | `:searchroots`, `:searchexclude` | Extra UNC search roots; opt-in search exclusions (default: index everything) |
 | `:perf`, `:eco`, `:proclimit` | Live Performance Profiler HUD (search ms, paint µs, RAM, compact), Idle Power-Saver, Windows 11 EcoQoS throttler |
 | `> dir` / `>> Get-Process` | Run in Command Prompt or PowerShell, or preview hidden output |
@@ -190,17 +196,3 @@ Right-click the taskbar → **Default shell and alternate shell** → **Make Sta
 ## License
 
 Open source under the **MIT License** — see [LICENSE](LICENSE). Built by Nossy Drelich.
-
-<!-- latest-release:start -->
-## Latest release: StarDesktop 4.78.0
-
-Released 2026-12-20. [Release notes](https://gitlab.com/ibay770/stardesktop/-/releases/v4.78.0)
-
-Downloads:
-- [SHA256SUMS](https://gitlab.com/-/project/89930332/uploads/92e0c06ca0cfd6a29c507dff2c087177/SHA256SUMS)
-- [StarDesktop-AirBridge-Extension-4.78.0.zip](https://gitlab.com/-/project/89930332/uploads/09bcba1711eef69ca9829ba798bcb20b/StarDesktop-AirBridge-Extension-4.78.0.zip)
-- [StarDesktop-Portable-x86-4.78.0.zip](https://gitlab.com/-/project/89930332/uploads/4e4ee2e11616fcedad3e08933d7a854f/StarDesktop-Portable-x86-4.78.0.zip)
-- [StarDesktop-Portable-4.78.0.zip](https://gitlab.com/-/project/89930332/uploads/a5a31af2feef348b6d8e9b98053266b7/StarDesktop-Portable-4.78.0.zip)
-- [StarDesktop-Setup-4.78.0.exe](https://gitlab.com/-/project/89930332/uploads/460895869fca3ef011e412d9149749f3/StarDesktop-Setup-4.78.0.exe)
-
-<!-- latest-release:end -->
