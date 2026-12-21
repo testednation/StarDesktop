@@ -328,11 +328,12 @@ static LRESULT CALLBACK PerfHudProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0;
     case WM_LBUTTONUP: if (g_perfDrag) { g_perfDrag = false; ReleaseCapture(); } return 0;
     case WM_PAINT: {
+        FlickerNotePaint(h);
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
+        static BackBuf s_perfBb;   // 4.78.1: was CreateCompatibleBitmap per paint
+        HDC mem = s_perfBb.Ensure(dc, rc.right, rc.bottom);
+        if (!mem) { EndPaint(h, &ps); return 0; }
         {
             Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
             FillRectC(g, C_PANEL, 0, 0, rc.right, rc.bottom);
@@ -362,8 +363,8 @@ static LRESULT CALLBACK PerfHudProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             FillRectC(g, C_CONTROL, 18 + bw, by, bw, 26);
             DrawTextC(g, L"Rebuild MFT Cache", C_TEXT, RectF((REAL)(18 + bw), (REAL)by, (REAL)bw, 26.f), 8.5f, true, StringAlignmentCenter);
         }
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+               ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
         EndPaint(h, &ps); return 0; }
     case WM_NCDESTROY: KillTimer(h, 1); g_perfWnd = nullptr; g_perfDrag = false; return 0;
     }
@@ -1476,9 +1477,9 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT rc; GetClientRect(h, &rc);
-        HDC mem = CreateCompatibleDC(dc);
-        HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
-        HGDIOBJ old = SelectObject(mem, bmp);
+        static BackBuf s_usBb;   // 4.78.1: reuse, was alloc-per-paint
+        HDC mem = s_usBb.Ensure(dc, rc.right, rc.bottom);
+        if (!mem) { EndPaint(h, &ps); return 0; }
         {
             Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
             FillRectC(g, C_PANEL, 0, 0, rc.right, rc.bottom);
@@ -1608,8 +1609,9 @@ static LRESULT CALLBACK UltraSearchProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawTextC(g, foot, C_MUTED, RectF(14.f, (REAL)(rc.bottom - 24), (REAL)rc.right - 28.f, 18.f), 8.f);
             }
         }
-        BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
-        SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
+        FlickerNotePaint(h);
+        BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right - ps.rcPaint.left,
+               ps.rcPaint.bottom - ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
         EndPaint(h, &ps); return 0; }
     case WM_NCDESTROY:
         KillTimer(h, 1);
