@@ -547,7 +547,7 @@ static std::string Ab477StateJsonExtra(bool isHost, const std::string& devId) {
            ",\"dragflyout\":" + std::string(g_ab477Set.dragFlyout ? "true" : "false") +
            ",\"hub\":{\"accent\":\"" + Ab477HexColor(th.accent) + "\",\"theme\":\"" +
            (th.light ? "light" : "dark") + "\",\"confetti\":" + (th.confetti ? "true" : "false") + "}" +
-           Ab478StateJsonExtra();
+           Ab478StateJsonExtra() + Ab481StateJsonExtra(isHost);   // 4.81 extTokens (host-only)
 }
 static std::wstring Ab477StatusExtra() {
     Ab477EnsureSettings();
@@ -872,7 +872,7 @@ static DWORD WINAPI Ab477DragThread(LPVOID) {
                 in.flyoutVisible = g_abFlyWnd && IsWindowVisible(g_abFlyWnd);
                 in.alreadyShownThisDrag = shownThisDrag;
                 Ab477DragGather(in, down, cur, firstCursor);   // 4.78 evidence v2
-                if (Ab477DragDecision(in)) {   // sourceDenied covers the never-list
+                if (Ab481DragEval(in, down, g_ab477DownTick)) {   // 4.81 evidence tracker; sourceDenied covers the never-list
                     shownThisDrag = true;
                     if (g_taskbar) PostMessageW(g_taskbar, WM_APP_AIRFLYOUT, 0, 0);
                 }
@@ -1277,8 +1277,10 @@ static void Ab477OnServerStart() {
     if (g_ab477Set.dragFlyout && !Ab478ServiceMode()) Ab477EnsureDragThread();
     Ab477HttpsSync();
     Ab478OnServerStart();   // 4.78: mDNS responder (opt-in)
+    Ab481OnServerStart();   // 4.81: persistent ext tokens + service watcher
 }
 static void Ab477OnServerStop() {
+    Ab481OnServerStop();   // 4.81: flush token last-used
     Ab477CloseAllWs();
     Ab478OnServerStop();
     // Drag + HTTPS + mDNS threads notice AirBridgeRunning()==false and exit.
