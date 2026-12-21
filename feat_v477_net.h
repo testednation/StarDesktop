@@ -2981,7 +2981,8 @@ static bool Idx478ParseTarget(const std::string& target, std::string& path,
     size_t q = target.find('?');
     path = q == std::string::npos ? target : target.substr(0, q);
     if (path != "/index/search" && path != "/index/ping" && path != "/admin" &&
-        path != "/admin/rotate")
+        path != "/admin/rotate" &&
+        path != "/admin/users/add" && path != "/admin/users/revoke")
         return false;
     if (q == std::string::npos) return true;
     std::string qs = target.substr(q + 1);
@@ -3127,6 +3128,17 @@ static void Idx478SendJson(const Idx478SendFn& sendFn, int code,
                            const std::string& body) {
     Idx478SendResponse(sendFn, code, "application/json; charset=utf-8", body);
 }
+#define SD481_IDXAUTH_DEFINED
+enum class Idx481Auth : int { Deny, Master, User };   // 4.81.0 feat_v481_net2.h
+static Idx481Auth Idx481Authorize(const std::string&,
+    const std::wstring&, const std::string&, std::wstring*);
+static std::string Net481BearerToken(const std::string&);
+static std::string Idx481AdminHtmlWithUsers(const std::wstring&,
+    int, bool, bool, const std::wstring&,
+    const std::vector<Idx478ClientSeen>&, const std::wstring&);
+static bool Idx481HandleAdminUsersPost(const std::string&,
+    const std::string&, const std::wstring&,
+    const std::function<bool(const char*, size_t)>&);
 static void Idx478HandleConnection(const Idx478RecvFn& recvFn,
                                    const Idx478SendFn& sendFn,
                                    const std::string& ip, bool tls) {
@@ -3200,7 +3212,9 @@ static void Idx478HandleConnection(const Idx478RecvFn& recvFn,
     tlsPort = g_idx478TlsPort;
     plainPort = g_idx477Port;
     LeaveCriticalSection(&g_idx477Cs);
-    if (!Idx477TokenOk(token, StToUtf8(expectToken))) {
+    if (token.empty()) token = Net481BearerToken(req);   // 4.81.0 Bearer alternative
+    std::wstring authUser;
+    if (Idx481Authorize(token, expectToken, path, &authUser) == Idx481Auth::Deny) {
         Idx478SendJson(sendFn, 401, "{\"ok\":false,\"error\":\"bad token\"}");
         return;
     }
@@ -3223,9 +3237,18 @@ static void Idx478HandleConnection(const Idx478RecvFn& recvFn,
         GetComputerNameW(hostBuf, &hostLen);
         Idx478SendResponse(
             sendFn, 200, "text/html; charset=utf-8",
-            Idx478AdminHtml(hostBuf, tls ? tlsPort : plainPort, tls,
+            Idx481AdminHtmlWithUsers(hostBuf, tls ? tlsPort : plainPort, tls,
                             contentProvider != nullptr, fingerprint,
                             Idx478ClientsSeen(), expectToken));
+        return;
+    }
+    if (path == "/admin/users/add" || path == "/admin/users/revoke") {   // 4.81.0
+        if (method != "POST") {
+            Idx478SendJson(sendFn, 405, "{\"ok\":false,\"error\":\"POST only\"}");
+            return;
+        }
+        Idx478NoteClient(ip, "admin");
+        Idx481HandleAdminUsersPost(path, body, expectToken, sendFn);
         return;
     }
     if (path == "/admin/rotate") {
