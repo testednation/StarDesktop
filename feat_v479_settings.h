@@ -419,6 +419,10 @@ static SettingsTestResult SettingsTestRun() {
         { L"AbDragFlyout", 0, 1 }, { L"IndexServerPort", 8978, 1024 },
         { L"IndexServerTlsPort", 8979, 1025 },
         { L"ThemeAccentOverride", 0x0A84FF, 0x000000 },   // 4.80.0
+        { L"MacMenuBar", 0, 1 }, { L"MacGenie", 0, 1 },          // 4.81.0
+        { L"MacGenieMs", 500, 120 }, { L"MacSpotlightPill", 0, 1 },
+        { L"ContentIndexUsnOn", 0, 1 }, { L"ContentIndexUsnPollMs", 3000, 250 },
+        { L"GraphLoopbackPort", 8978, 0 }, { L"AbExtTokenDays", 7, 0 },
     };
     for (const RegSetting& s : kRegSettings) {
         ++r.regTested; ++r.inventoried;
@@ -434,6 +438,7 @@ static SettingsTestResult SettingsTestRun() {
     static const wchar_t* kStrSettings[] = {
         L"FileManager", L"SearchUncRoots", L"SearchExcludeDirs", L"StartIconPath",
         L"UpdateUrl", L"WxPlace", L"WallFeed", L"NtpHost", L"IndexRemoteHost",
+        L"IndexUsers481",   // 4.81.0 central-index user store (hashes only)
     };
     for (const wchar_t* key : kStrSettings) {
         ++r.regTested; ++r.inventoried;
