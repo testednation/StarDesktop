@@ -2339,22 +2339,21 @@ static bool Ab478HandleRoute(SOCKET s, const std::string& method, const std::str
             AbJson(s, 401, "{\"error\":\"Wrong PIN\"}");
             return true;
         }
-        std::string id = AbRandomHex(8);
         bool approved = !g_abSet.whitelist || isHost;
         AbAdmit admit = AbRoomAdmit(g_abSet.capacity, AbOnlineCountLocked(),
                                     g_abSet.whitelist, approved, false, false);
+        std::string room = StToUtf8(g_abSet.room);
+        LeaveCriticalSection(&g_abCs);   // 4.81.0: issue outside g_abCs (lock order)
         if (admit == AB_ADMIT_FULL) {
-            LeaveCriticalSection(&g_abCs);
             AbJson(s, 403, "{\"error\":\"Room is full\"}");
             return true;
         }
-        AbDevice d; d.id = id; d.name = name; d.ip = ip;
-        d.approved = approved; d.lastSeen = GetTickCount64();
-        g_abDevices[id] = d;
-        long long exp = (long long)time(nullptr) + 30LL * 24 * 3600;
-        std::string token = AbSessionMake(g_abSecret, id, exp);
-        std::string room = StToUtf8(g_abSet.room);
-        LeaveCriticalSection(&g_abCs);
+        std::string id;
+        std::string token = Ab481ExtTokenIssue(name, approved, ip, id);   // 4.81 persistent token
+        if (token.empty()) {
+            AbJson(s, 500, "{\"error\":\"pairing failed\"}");
+            return true;
+        }
         Ab477PresenceChanged();
         std::string j = "{\"ok\":true,\"token\":\"" + token + "\",\"id\":\"" + id +
                         "\",\"room\":\"" + JsonEsc(room) + "\",\"approved\":" +
