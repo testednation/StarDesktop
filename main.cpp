@@ -2448,6 +2448,7 @@ static void MovePin(int i, int dir) {
     if (i < 0 || j < 0 || i >= (int)g_pins.size() || j >= (int)g_pins.size()) return;
     std::swap(g_pins[i], g_pins[j]); SavePins(); RefreshTasks(); InvalidateBar();
 }
+#include "feat_v479_bardrop.h"   // 4.79.0: taskbar drag & drop (insertion pinning, secondary bars, auto-hide reveal)
 
 static void ForceForeground(HWND h);
 static void FlashClear(HWND h);
@@ -10266,6 +10267,17 @@ static bool PluginResults(const std::wstring& q, const std::wstring& ql) {
 }
 
 // ---- ":" commands (like KRunner): ":lock", ":ip", ":kill chrome", ":vol 40" ... ":" alone lists them, ":lo" filters
+struct SettingsTestResult {
+    int inventoried = 0;      // user-facing settings in the inventory (docs/settings-test.md)
+    int uiTested = 0, uiPassed = 0;
+    int hkTested = 0, hkPassed = 0;
+    int regTested = 0, regPassed = 0;
+    int dimOk = 0;            // dim-default sub-checks passed (of 4)
+    bool restored = false;    // registry + globals verified back to the snapshot
+    std::wstring failures;    // "; "-joined names of anything that failed
+};
+static SettingsTestResult SettingsTestRun();
+static std::wstring SettingsTestSummary(const SettingsTestResult&);
 enum { LC_ACT = 0, LC_NUM, LC_PASS, LC_LIST, LC_CMD };       // run at once / needs a number / is handed to a plugin / shows results / a command line
 struct LCmd { const wchar_t* name; const wchar_t* usage; const wchar_t* desc; int type; };
 static const LCmd g_lcmds[] = {
@@ -10299,6 +10311,7 @@ static const LCmd g_lcmds[] = {
     { L"empty", L"", L"Empty the Recycle Bin", LC_ACT },
     { L"settings", L"", L"Windows Settings", LC_ACT },
     { L"shellsettings", L"", L"StarDesktop settings (window)", LC_ACT },
+    { L"settingstest", L"", L"Function-test every setting and restore it exactly (non-destructive)", LC_ACT },
     { L"menusize", L"<auto|small|medium|large|px>", L"Size the start menu, or reset it to auto", LC_ACT },
     { L"ui", L"<classic|metro|win7>", L"Switch the start menu layout (classic, Metro or Windows 7)", LC_ACT },   // 4.19.0
     { L"dock", L"[<profile>]", L"Show or hide the dock (Win+Shift+D), or switch to a saved profile", LC_ACT },   // 4.22.0
@@ -10357,7 +10370,7 @@ static const LCmd g_lcmds[] = {
     { L"mon", L"[next|lock|unlock]", L"Teleport cursor to next monitor or lock cursor to active monitor", LC_ACT },
     { L"dim", L"[0-80]", L"Click-through screen dimmer overlay (0 disables)", LC_ACT },
     { L"spotlight", L"[on|off]", L"Focus spotlight: dim everything behind the active foreground window", LC_ACT },
-    { L"dimwindows", L"[on|off|0s|3s|60%]", L"Dim inactive windows immediately to 75% opacity (configurable delay/opacity)", LC_ACT },
+    { L"dimwindows", L"[on|off|0s|3s|60%]", L"Dim inactive windows to 75% opacity (off by default; :dimwindows on to enable)", LC_ACT },
     { L"searchroots", L"[\\server\\share;...]", L"Extra UNC roots for all-drives file search (empty = list current)", LC_ACT },
     { L"searchexclude", L"[name;path;...]", L"Opt-in search exclusions (default: none, every file is indexed)", LC_ACT },
     { L"eyebreak", L"[on|off]", L"Toggle 20-20-20 eye-break reminder every 20 active minutes", LC_ACT },
@@ -12641,6 +12654,11 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         TipShow(L"Focus Spotlight", g_spotFocusMode ? L"Dimming everything behind the active foreground window." : L"Focus Spotlight turned off.", 0, false, nullptr, 0, nullptr);
         return;
     }
+    if (n == L"settingstest") {
+        SettingsTestResult sr = SettingsTestRun();
+        TipShow(L"Settings test", SettingsTestSummary(sr), 0, false, nullptr, 0, nullptr);
+        return;
+    }
     if (n == L"dimwindows") {
         int value = 0;
         int act = DimWinParseArg(a, value);
@@ -13702,7 +13720,7 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_NETREPAIR     */ { L"Repair internet connection", L"\u4fee\u590d\u7f51\u7edc\u8fde\u63a5" },
     /* T_D_NETREPAIR_H   */ { L"flush DNS, renew DHCP, reset Winsock/TCP-IP & check online", L"\u5237\u65b0 DNS\u3001\u7eed\u79df IP\u3001\u91cd\u7f6e\u7f51\u7edc\u6808\u5e76\u68c0\u6d4b\u8054\u7f51" },
     /* T_D_DIMWIN        */ { L"Dim inactive windows", L"\u6697\u5316\u975e\u6d3b\u52a8\u7a97\u53e3" },
-    /* T_D_DIMWIN_H      */ { L"fade non-active windows to 75% opacity immediately (:dimwindows 3s / 60% to adjust)", L"\u7acb\u5373\u5c06\u975e\u6d3b\u52a8\u7a97\u53e3\u6de1\u5316\u5230 75% \u4e0d\u900f\u660e\u5ea6" },
+    /* T_D_DIMWIN_H      */ { L"off by default; fade non-active windows to 75% opacity when on (:dimwindows on, 3s / 60% to adjust)", L"\u7acb\u5373\u5c06\u975e\u6d3b\u52a8\u7a97\u53e3\u6de1\u5316\u5230 75% \u4e0d\u900f\u660e\u5ea6" },
     /* T_A_TOUR          */ { L"Open Tutorial & Walkthrough (F2)", L"\u6253\u5f00\u4ea4\u4e92\u5f0f\u6559\u7a0b (F2)" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
@@ -20126,6 +20144,64 @@ static void DropIcon(int di) {
     LayoutIcons();
 }
 
+// 4.79.0: dragging a desktop icon onto a taskbar pins it there (at the insertion
+// marker) instead of moving the icon. The drag is manual mouse-tracking with
+// capture on the desktop window, so the drop point is hooked here. A multi-
+// selection pins every selected icon; virtual icons (Recycle Bin and friends,
+// no filesystem path) are skipped.
+static int g_deskDragCacheDi = -1;
+static std::vector<std::wstring> g_deskDragCachePaths;
+static std::vector<std::wstring> DeskDragPaths(int di) {
+    if (di == g_deskDragCacheDi) return g_deskDragCachePaths;
+    std::vector<std::wstring> out;
+    auto add = [&](int i) {
+        if (i < 0 || i >= (int)g_icons.size() || !g_icons[(size_t)i].pidl) return;
+        std::wstring p = PathFromPidlLong(g_icons[(size_t)i].pidl);
+        if (IsPinnable(p)) out.push_back(p);
+    };
+    if (di >= 0 && di < (int)g_icons.size() && g_icons[(size_t)di].sel && SelCount() > 1) {
+        for (size_t i = 0; i < g_icons.size(); ++i) if (g_icons[i].sel) add((int)i);
+    } else add(di);
+    g_deskDragCacheDi = di;
+    g_deskDragCachePaths = DropDedupePaths(out, {});
+    return g_deskDragCachePaths;
+}
+static bool DeskDragOverBar(POINT screen, DropHit& hit, HWND& bar) {
+    bar = nullptr;
+    if (g_taskbar) {
+        RECT wr = {}; GetWindowRect(g_taskbar, &wr);
+        if (PtInRect(&wr, screen)) {
+            if (g_autoHide && g_barHidden) { g_barHidden = false; PlaceBar(); }   // reveal the hidden strip
+            POINT c = screen; ScreenToClient(g_taskbar, &c);
+            RECT cr = {}; GetClientRect(g_taskbar, &cr);
+            LayoutBtns(cr.right);
+            hit = DropHitMainBar(c, cr.right);
+            bar = g_taskbar;
+            return true;
+        }
+    }
+    return SecDropHitAtScreen(screen, hit, bar);
+}
+static void DeskDragPreviewTick(int di) {
+    POINT sp; GetCursorPos(&sp);
+    DropHit hit; HWND bar = nullptr;
+    std::vector<std::wstring> paths = DeskDragPaths(di);
+    if (!paths.empty() && DeskDragOverBar(sp, hit, bar) && hit.zone != DZ_NONE) {
+        int firstAlready = -1; bool anyFresh = false;
+        for (const auto& p : paths) {
+            int at = FindPinIndex(p);
+            if (at >= 0) { if (firstAlready < 0) firstAlready = at; } else anyFresh = true;
+        }
+        if (anyFresh) DropPreviewSet(bar, -1, hit.insertPin, hit.markerX, -1);
+        else DropPreviewSet(bar, -1, -1, -1, firstAlready);      // already pinned: flash the existing pin
+        g_dropInternal = true;
+    } else if (g_dropInternal) DropPreviewClear();
+}
+static void DeskDragPreviewEnd() {
+    if (g_dropInternal) DropPreviewClear();
+    g_deskDragCacheDi = -1; g_deskDragCachePaths.clear();
+}
+
 static void EndRename(bool commit) {
     if (!g_renameEdit || g_renameBusy) return;
     g_renameBusy = true;
@@ -21815,27 +21891,39 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 if (d.hid || g_bandAlt) { d.sel = false; continue; }   // 4.67.0: hidden/other-page icons and Alt+drag never block widget creation
                 RECT hit; d.sel = IntersectRect(&hit, &d.rc, &br) != 0;
             }
-            InvalidateRect(h, nullptr, FALSE);
+            { RECT u; UnionRect(&u, &oldBand, &br); InflateRect(&u, 2, 2);
+              // selection highlights can sit outside the band union when it shrinks
+              for (auto& d : g_icons) if (!d.hid) { RECT iu; if (IntersectRect(&iu, &d.rc, &oldBand)) UnionRect(&u, &u, &d.rc); }
+              InvalidateRect(h, &u, FALSE); }
             return 0;
         }
         if (g_dragIdx >= 0 && (w & MK_LBUTTON)) {
             if (!g_dragging && (abs(p.x - g_dragStart.x) > 5 || abs(p.y - g_dragStart.y) > 5)) g_dragging = true;
             if (g_dragging && g_dragIdx < (int)g_icons.size()) {
                 RECT& rc = g_icons[g_dragIdx].rc; int wd = rc.right - rc.left, ht = rc.bottom - rc.top;
+                RECT was = rc;
                 rc.left = p.x - g_dragOff.x; rc.top = p.y - g_dragOff.y; rc.right = rc.left + wd; rc.bottom = rc.top + ht;
-                InvalidateRect(h, nullptr, FALSE);
+                RECT u; UnionRect(&u, &was, &rc); InflateRect(&u, 2, 2);
+                InvalidateRect(h, &u, FALSE);
+                DeskDragPreviewTick(g_dragIdx);                  // 4.79.0: insertion marker when over a taskbar
             }
             return 0;
         }
         int i = IconAt(p.x, p.y);
         if (i != g_hot) {
-            g_hot = i; InvalidateRect(h, nullptr, FALSE);
+            int oldHot = g_hot; g_hot = i;
+            // 4.78.1: dirty-rect the two cells, not the whole desktop.
+            if (oldHot >= 0 && oldHot < (int)g_icons.size()) InvalidateRect(h, &g_icons[oldHot].rc, FALSE);
+            if (i >= 0 && i < (int)g_icons.size()) InvalidateRect(h, &g_icons[i].rc, FALSE);
+            if (oldHot < 0 && i < 0) InvalidateRect(h, nullptr, FALSE);
             if (i >= 0 && i < (int)g_icons.size() && g_icons[i].dir) SetTimer(h, 11, 550, nullptr);   // 4.33.0: arm the folder peek
             else { KillTimer(h, 11); PeekHide(); }
         } else if (g_peekFor >= 0 && g_peekFor != i) PeekHide();
         TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, h, 0 }; TrackMouseEvent(&te);
         return 0; }
-    case WM_MOUSELEAVE: g_hot = -1; InvalidateRect(h, nullptr, FALSE);
+    case WM_MOUSELEAVE: { int oldHot = g_hot; g_hot = -1;
+        if (oldHot >= 0 && oldHot < (int)g_icons.size()) InvalidateRect(h, &g_icons[oldHot].rc, FALSE);
+        else InvalidateRect(h, nullptr, FALSE); }
         if (g_peekFor >= 0) {                       // 4.33.0: keep the peek while the pointer is over it, hide it otherwise
             RECT pr = {}; GetWindowRect(g_peekWnd, &pr);
             POINT cp; GetCursorPos(&cp);
@@ -21888,7 +21976,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_CAPTURECHANGED:
         if (g_band) { g_band = false; g_bandAlt = false; InvalidateRect(h, nullptr, FALSE); }
-        if (g_dragIdx >= 0) { g_dragIdx = -1; g_dragging = false; InvalidateRect(h, nullptr, FALSE); }
+        if (g_dragIdx >= 0) { g_dragIdx = -1; g_dragging = false; DeskDragPreviewEnd(); InvalidateRect(h, nullptr, FALSE); }
         if (g_fenceDrag >= 0) { g_fenceDrag = -1; g_fenceMoving = false; g_fenceResize = false; InvalidateRect(h, nullptr, FALSE); }
         return 0;
     case WM_LBUTTONUP:
@@ -21928,10 +22016,17 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if (g_dragIdx >= 0) {
+            POINT sp; GetCursorPos(&sp);
             ReleaseCapture();
             int di = g_dragIdx; bool moved = g_dragging; g_dragIdx = -1; g_dragging = false;
-            if (moved) DropIcon(di);
+            DropHit dhit; HWND dbar = nullptr;
+            if (moved && DeskDragOverBar(sp, dhit, dbar)) {      // 4.79.0: dropped on a taskbar: pin, icon stays put
+                if (dhit.zone != DZ_NONE) PinPathsAt(DeskDragPaths(di), dhit.insertPin);
+                LayoutIcons();
+            }
+            else if (moved) DropIcon(di);
             else if (g_clickCollapse) SelectOnly(di);
+            DeskDragPreviewEnd();
             g_clickCollapse = false;
             InvalidateRect(h, nullptr, FALSE);
         }
@@ -24422,15 +24517,18 @@ static void BtnContextMenu(HWND h, int i, int screenX = INT_MIN) {
 }
 
 static void BarAutoHideTick() {
-    if (!g_autoHide) { if (g_barHidden) { g_barHidden = false; PlaceBar(); } return; }
+    if (!g_autoHide) { if (g_barHidden) { g_barHidden = false; PlaceBar(); } SecAutoHideTick(); return; }
     POINT pt; GetCursorPos(&pt);
     bool nearEdge = g_barTop ? pt.y <= 1 : pt.y >= g_scrH - 2;
     RECT br = { 0, BarY(), g_scrW, BarY() + TASKBAR_H };
     bool inBar = !g_barHidden && PtInRect(&br, pt);
-    bool busy = g_barModal || g_swOn || (g_menuWnd && IsWindowVisible(g_menuWnd)) || (g_thumbWnd && IsWindowVisible(g_thumbWnd)) || (g_lookWnd && IsWindowVisible(g_lookWnd));
+    // 4.79.0: a file drag over the bar (or a desktop icon dragged onto it) keeps it revealed
+    bool busy = g_barModal || g_swOn || (g_menuWnd && IsWindowVisible(g_menuWnd)) || (g_thumbWnd && IsWindowVisible(g_thumbWnd)) || (g_lookWnd && IsWindowVisible(g_lookWnd))
+             || g_barDropActiveBar == g_taskbar || (g_dropInternal && g_dropBar == g_taskbar);
     bool want = nearEdge || inBar || busy;
     if (want && g_barHidden) { g_barHidden = false; PlaceBar(); }
     else if (!want && !g_barHidden) { g_barHidden = true; PlaceBar(); }
+    SecAutoHideTick();                                     // 4.79.0: secondary bars auto-hide the same way
 }
 
 // apply a change of position / auto-hide
@@ -24443,7 +24541,10 @@ static void ApplyBarSettings() {
 }
 
 static void SetBarHeight(int h, bool save) {
-    h = imax(BAR_H_MIN, imin(imin(BAR_H_MAX, g_scrH / 3), h));
+    // 4.79.0 settings test: with the screen height not yet known (g_scrH == 0, e.g. early
+    // start-up) the cap collapsed to BAR_H_MIN and the Taskbar-size setting was dead.
+    int cap = g_scrH > 0 ? imin(BAR_H_MAX, g_scrH / 3) : BAR_H_MAX;
+    h = imax(BAR_H_MIN, imin(cap, h));
     if (h == g_barH) return;
     g_barH = h;
     if (save) RegSetDword(L"BarHeight", (DWORD)h);
@@ -25766,7 +25867,7 @@ static const SetRow ST_ROWS[3][28] = {
         { T_D_DOCK_SPACE,   T_D_DOCK_SPACE_H,   0, 0 }, // 4.58.0: ExtraDock space-aware Live Dock
         { T_D_AUTOLOC,      T_D_AUTOLOC_H,      0, 0 }, // 4.64.0: Auto-allow all Windows location permissions
         { T_D_NETREPAIR,    T_D_NETREPAIR_H,    1, 0 }, // 4.64.0: Internet repair button
-        { T_D_DIMWIN,       T_D_DIMWIN_H,       0, 0 }, // 4.75.0: dim inactive windows immediately
+        { T_D_DIMWIN,       T_D_DIMWIN_H,       0, 0 }, // 4.75.0: dim inactive windows (off by default since 4.79.0)
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
@@ -25965,6 +26066,7 @@ static void ST_ApplyCycle(int tab, int row) {
         else if (row == 22) DockSetEdge(v);
     }
 }
+#include "feat_v479_settings.h"   // 4.79.0: :settingstest - function-test every setting, restore exactly
 static void ST_Run(int tab, int row) {
     if (tab == 4) {           // About: the buttons
         if (row == 0) ShowAbout();
@@ -30517,6 +30619,8 @@ static void DockSetStyle(int s) { Dk().style = (s >= 0 && s <= 3) ? s : 0; DockR
 static int  DockGetEdge() { return Dk().edge; }
 static void DockSetEdge(int e) { Dk().edge = (e >= 0 && e <= 3) ? e : 0; Dk().floating = false; DockRefresh(); }
 static bool DockGetSpaceAware() { return Dk().spaceAware; }
+static bool DockGetFloating() { return Dk().floating; }   // 4.79.0: settings-test snapshot/restore
+static void DockSetFloating(bool on) { Dk().floating = on; DockRefresh(); }
 static void DockSetSpaceAware(bool on) { Dk().spaceAware = on; DockRefresh(); }
 static void DockShow(bool on) {                             // one dock
     Dk().on = on;
@@ -31673,7 +31777,7 @@ static std::wstring PinLabel(const Pin& p) {
 static int g_tipKey = 0, g_tipDead = 0, g_tipShownKey = 0, g_popupIdx = -1;
 static ULONGLONG g_tipSince = 0;
 static int g_dragPin = -1; static bool g_barDragging = false; static POINT g_barDragStart = { 0, 0 };    // dragging a pinned button to reorder
-static int g_dropBtn = -1;                                                                                // button under files being dragged over the bar
+// g_dropBtn and the rest of the drag-preview state live in feat_v479_bardrop.h (4.79.0)
 static bool g_trayDblUp = false;
 
 // ------------------------------------------------------------------ 4.51.0: Aero Desktop Peek on Show Desktop Hover
@@ -33879,10 +33983,20 @@ static std::vector<std::wstring> PathsFromData(IDataObject* d) {
     FORMATETC fe = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
     STGMEDIUM sm = {};
     if (SUCCEEDED(d->GetData(&fe, &sm))) {
-        HDROP dr = (HDROP)sm.hGlobal;
-        UINT n = DragQueryFileW(dr, 0xFFFFFFFF, nullptr, 0);
-        for (UINT i = 0; i < n; ++i) { wchar_t p[MAX_PATH]; if (DragQueryFileW(dr, i, p, MAX_PATH)) out.push_back(p); }
+        out = PathsFromHDrop((HDROP)sm.hGlobal);                 // 4.79.0: dynamic buffers, long paths intact
         ReleaseStgMedium(&sm);
+    }
+    if (out.empty()) {                                           // 4.79.0: Shell IDList fallback (virtual items with a real path)
+        static UINT cfIdList = RegisterClipboardFormatW(CFSTR_SHELLIDLIST);
+        FORMATETC fe2 = { (CLIPFORMAT)cfIdList, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+        STGMEDIUM sm2 = {};
+        if (cfIdList && SUCCEEDED(d->GetData(&fe2, &sm2))) {
+            if (sm2.tymed == TYMED_HGLOBAL && sm2.hGlobal) {
+                void* mem = GlobalLock(sm2.hGlobal);
+                if (mem) { out = PathsFromShellIdListData(mem, GlobalSize(sm2.hGlobal)); GlobalUnlock(sm2.hGlobal); }
+            }
+            ReleaseStgMedium(&sm2);
+        }
     }
     return out;
 }
@@ -33897,29 +34011,50 @@ static std::wstring ButtonPath(const Btn& b) {
     return L"";
 }
 
+// 4.79.0: one window-aware drop target per taskbar (main + every secondary
+// bar). Same semantics everywhere, against that bar's own buttons.
 class BarDrop : public IDropTarget {
     LONG m_ref;
-    IDropTarget* m_cur; int m_reqKey; IDataObject* m_data; bool m_pinnable;
+    HWND m_bar;
+    IDropTarget* m_cur; int m_reqKey; IDataObject* m_data;
+    std::vector<std::wstring> m_paths;
+    bool m_pinnable; int m_firstAlready; bool m_anyFresh;
     int m_hoverBtn; ULONGLONG m_hoverSince; bool m_activated;
 
-    int ButtonAt(POINTL pt) {
-        POINT p = { pt.x, pt.y }; ScreenToClient(g_taskbar, &p);
-        if (p.x < START_W) return -1;
-        for (size_t i = 0; i < g_btns.size(); ++i) if (p.x >= g_btns[i].rc.left && p.x < g_btns[i].rc.right) return (int)i;
-        return -1;
+    DropHit HitAt(POINTL pt) {
+        POINT p = { pt.x, pt.y }; ScreenToClient(m_bar, &p);
+        RECT cr = {}; GetClientRect(m_bar, &cr);
+        if (m_bar == g_taskbar) { LayoutBtns(cr.right); return DropHitMainBar(p, cr.right); }
+        DropHit hit;
+        if (SecDropHit(m_bar, p, hit)) return hit;
+        return hit;                                              // DZ_NONE
+    }
+    void Reveal() {                                              // auto-hide: the 2px strip grows back under the drag
+        if (m_bar == g_taskbar) { if (g_autoHide && g_barHidden) { g_barHidden = false; PlaceBar(); } }
+        else SecDropReveal(m_bar);
     }
     IDropTarget* MakeTarget(int btn) {
         if (btn < 0 || btn >= (int)g_btns.size()) return nullptr;
         std::wstring path = ButtonPath(g_btns[btn]);
         if (path.empty() || path.compare(0, 6, L"shell:") == 0 || GetFileAttributesW(path.c_str()) == INVALID_FILE_ATTRIBUTES) return nullptr;
         void* dt = nullptr;
-        if (!BindPathUI(path, g_taskbar, IID_IDropTarget, &dt)) return nullptr;
+        if (!BindPathUI(path, m_bar, IID_IDropTarget, &dt)) return nullptr;
         return (IDropTarget*)dt;
+    }
+    bool IsMenuBtn(int btn) {
+        return btn >= 0 && btn < (int)g_btns.size() && g_btns[btn].pin >= 0 &&
+               g_btns[btn].pin < (int)g_pins.size() && PinIsMenu(g_pins[g_btns[btn].pin]);
     }
     void DropCur() { if (m_cur) { m_cur->Release(); m_cur = nullptr; } m_reqKey = -2; }
     DWORD PinEffect() { return m_pinnable ? DROPEFFECT_LINK : DROPEFFECT_NONE; }
+    void PreviewPin(const DropHit& hit) {                        // marker, or flash when everything is already pinned
+        if (m_anyFresh) DropPreviewSet(m_bar, -1, hit.insertPin, hit.markerX, -1);
+        else DropPreviewSet(m_bar, -1, -1, -1, m_firstAlready);
+    }
     void Follow(DWORD keys, POINTL pt, DWORD* eff, bool enter) {
-        int want = ButtonAt(pt);
+        Reveal();
+        DropHit hit = HitAt(pt);
+        int want = hit.zone == DZ_BUTTON ? hit.btn : -1;
         ULONGLONG now = GetTickCount64();
         if (want != m_hoverBtn) { m_hoverBtn = want; m_hoverSince = now; m_activated = false; }
         else if (want >= 0 && want < (int)g_btns.size() && g_btns[want].hwnd && !m_activated && now - m_hoverSince >= 600) {
@@ -33927,26 +34062,44 @@ class BarDrop : public IDropTarget {
             HWND hw = g_btns[want].hwnd;
             if (IsWindow(hw)) { if (IsIconic(hw)) ShowWindow(hw, SW_RESTORE); ForceForeground(hw); }
         }
-        if (g_dropBtn != want) { g_dropBtn = want; InvalidateBar(); }
+        if (hit.zone == DZ_NONE) {                               // Start / tray / clock / strip: no-drop
+            if (m_cur) { m_cur->DragLeave(); DropCur(); }
+            m_reqKey = -1;
+            DropPreviewSet(m_bar, -1, -1, -1, -1);
+            *eff = DROPEFFECT_NONE;
+            return;
+        }
+        if (hit.zone == DZ_PIN || IsMenuBtn(want)) {
+            if (m_cur) { m_cur->DragLeave(); DropCur(); }
+            m_reqKey = want;
+            if (hit.zone == DZ_PIN) PreviewPin(hit);
+            else DropPreviewSet(m_bar, want, -1, -1, -1);        // menu button: files become menu items
+            *eff = PinEffect();
+            return;
+        }
+        // On a program / folder button: its own shell drop target decides.
         if (enter || want != m_reqKey) {
             if (m_cur) { m_cur->DragLeave(); DropCur(); }
             m_reqKey = want; m_cur = MakeTarget(want);
             if (m_cur) {
                 DWORD e = *eff;
-                if (FAILED(m_cur->DragEnter(m_data, keys, pt, &e)) || e == DROPEFFECT_NONE) { DropCur(); m_reqKey = want; *eff = PinEffect(); }   // the button cannot take these files: pin them instead
-                else *eff = e;
-            } else *eff = PinEffect();
-        } else if (m_cur) m_cur->DragOver(keys, pt, eff);
-        else *eff = PinEffect();
+                if (FAILED(m_cur->DragEnter(m_data, keys, pt, &e)) || e == DROPEFFECT_NONE) { DropCur(); m_reqKey = want; PreviewPin(hit); *eff = PinEffect(); }   // cannot take these files: pin at this position instead
+                else { DropPreviewSet(m_bar, want, -1, -1, -1); *eff = e; }
+            } else { PreviewPin(hit); *eff = PinEffect(); }
+        } else if (m_cur) { DropPreviewSet(m_bar, want, -1, -1, -1); m_cur->DragOver(keys, pt, eff); }
+        else { PreviewPin(hit); *eff = PinEffect(); }
     }
     void Finish() {
         DropCur();
         if (m_data) { m_data->Release(); m_data = nullptr; }
+        m_paths.clear();
         m_hoverBtn = -2; m_activated = false;
-        if (g_dropBtn != -1) { g_dropBtn = -1; InvalidateBar(); }
+        if (g_barDropActiveBar == m_bar) g_barDropActiveBar = nullptr;
+        DropPreviewClear();
     }
 public:
-    BarDrop() : m_ref(1), m_cur(nullptr), m_reqKey(-2), m_data(nullptr), m_pinnable(false), m_hoverBtn(-2), m_hoverSince(0), m_activated(false) {}
+    explicit BarDrop(HWND bar) : m_ref(1), m_bar(bar), m_cur(nullptr), m_reqKey(-2), m_data(nullptr),
+        m_pinnable(false), m_firstAlready(-1), m_anyFresh(false), m_hoverBtn(-2), m_hoverSince(0), m_activated(false) {}
     STDMETHODIMP QueryInterface(REFIID riid, void** pp) override {
         if (!pp) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IDropTarget) { *pp = static_cast<IDropTarget*>(this); AddRef(); return S_OK; }
@@ -33957,13 +34110,20 @@ public:
     STDMETHODIMP DragEnter(IDataObject* d, DWORD keys, POINTL pt, DWORD* eff) override {
         if (m_data) { m_data->Release(); m_data = nullptr; }
         m_data = d; if (d) d->AddRef();
-        m_pinnable = false;
-        for (auto& p : PathsFromData(d)) if (IsPinnable(p)) { m_pinnable = true; break; }
+        m_paths = PathsFromData(d);
+        m_pinnable = false; m_firstAlready = -1; m_anyFresh = false;
+        for (auto& p : m_paths) if (IsPinnable(p)) {
+            m_pinnable = true;
+            int at = FindPinIndex(p);
+            if (at >= 0) { if (m_firstAlready < 0) m_firstAlready = at; } else m_anyFresh = true;
+        }
         m_hoverBtn = -2;
+        g_barDropActiveBar = m_bar;
+        Reveal();
         Follow(keys, pt, eff, true);
         return S_OK;
     }
-    STDMETHODIMP DragOver(DWORD keys, POINTL pt, DWORD* eff) override { Follow(keys, pt, eff, false); return S_OK; }
+    STDMETHODIMP DragOver(DWORD keys, POINTL pt, DWORD* eff) override { g_barDropActiveBar = m_bar; Follow(keys, pt, eff, false); return S_OK; }
     STDMETHODIMP DragLeave() override {
         if (m_cur) m_cur->DragLeave();
         Finish();
@@ -33971,28 +34131,32 @@ public:
     }
     STDMETHODIMP Drop(IDataObject* d, DWORD keys, POINTL pt, DWORD* eff) override {
         HRESULT hr = S_OK;
-        int want = ButtonAt(pt);
+        Reveal();
+        DropHit hit = HitAt(pt);
+        int want = hit.zone == DZ_BUTTON ? hit.btn : -1;
+        if (hit.zone == DZ_NONE) { *eff = DROPEFFECT_NONE; Finish(); return S_OK; }
         // dropped on a menu button: the files become items of that menu instead of being pinned
-        if (want >= 0 && want < (int)g_btns.size() && g_btns[want].pin >= 0 && g_btns[want].pin < (int)g_pins.size()
-            && PinIsMenu(g_pins[g_btns[want].pin])) {
+        if (IsMenuBtn(want)) {
             int id = PinMenuId(g_pins[g_btns[want].pin]);
-            auto it = g_barMenus.find(id);
-            if (it != g_barMenus.end()) {
-                for (auto& p : PathsFromData(d)) if (IsPinnable(p)) MenuAppend(id, p);
-                *eff = DROPEFFECT_LINK;
+            if (g_barMenus.find(id) != g_barMenus.end()) {
+                bool any = false;
+                for (auto& p : PathsFromData(d)) if (IsPinnable(p)) { MenuAppend(id, p); any = true; }
+                *eff = any ? DROPEFFECT_LINK : DROPEFFECT_NONE;
                 Finish();
                 return S_OK;
             }
         }
-        if (!m_cur || want != m_reqKey) {
-            DropCur(); m_reqKey = want; m_cur = MakeTarget(want);
-            if (m_cur && m_data) { DWORD e = *eff; if (FAILED(m_cur->DragEnter(m_data, keys, pt, &e)) || e == DROPEFFECT_NONE) DropCur(); }
+        if (hit.zone == DZ_BUTTON) {
+            if (!m_cur || want != m_reqKey) {
+                DropCur(); m_reqKey = want; m_cur = MakeTarget(want);
+                if (m_cur && m_data) { DWORD e = *eff; if (FAILED(m_cur->DragEnter(m_data, keys, pt, &e)) || e == DROPEFFECT_NONE) DropCur(); }
+            }
+            if (m_cur) { hr = m_cur->Drop(d, keys, pt, eff); Finish(); return hr; }
         }
-        if (m_cur) hr = m_cur->Drop(d, keys, pt, eff);
-        else {
-            for (auto& p : PathsFromData(d)) PinPath(p);          // files, folders, programs, shortcuts
-            *eff = DROPEFFECT_LINK;
-        }
+        // Empty space, between buttons, or a button that cannot accept files:
+        // pin at the marker position (already-pinned files flash their pin).
+        PinInsertResult r = PinPathsAt(PathsFromData(d), hit.insertPin);
+        *eff = (r.inserted > 0 || r.alreadyPin >= 0) ? DROPEFFECT_LINK : DROPEFFECT_NONE;
         Finish();
         return hr;
     }
@@ -34622,7 +34786,7 @@ static void BarRender(HWND h) {
         for (size_t i = 0; i < g_btns.size(); ++i) {
             Btn& b = g_btns[i];
             if (b.over) continue;                                          // 4.31.0: behind the chevron
-            bool active = b.hwnd && b.hwnd == fg, hot = (int)i == g_hotBtn || (int)i == g_dropBtn;
+            bool active = b.hwnd && b.hwnd == fg, hot = (int)i == g_hotBtn || ((int)i == g_dropBtn && g_dropBar == h);
             int bw = b.rc.right - b.rc.left, bh = b.rc.bottom - b.rc.top;
             if (active) { btnFill(c.hover, b.rc.left, b.rc.top, bw, bh, HA); if (b.hwnd) FlashClear(b.hwnd); }
             else if (b.hwnd && IsFlashing(b.hwnd)) {
@@ -34630,6 +34794,8 @@ static void BarRender(HWND h) {
                 COLORREF cAttn = RGB(245, 140, 20);
                 btnFill(lit ? cAttn : c.hover, b.rc.left, b.rc.top, bw, bh, lit ? 220 : 90);
             }
+            else if (b.pin >= 0 && b.pin == g_dropFlashPin && GetTickCount64() < g_dropFlashUntil)
+                btnFill(FlashIsLit() ? C_ACCENT : c.hover, b.rc.left, b.rc.top, bw, bh, HA);   // 4.79.0: already pinned
             else if (hot) btnFill(c.control, b.rc.left, b.rc.top, bw, bh, HA);
             else if (b.pin < 0) btnFill(c.dark, b.rc.left, b.rc.top, bw, bh, HA);
             if (g_barAero && !BarLunaOn()) AeroBtnGlass(g, b.rc.left, b.rc.top, bw, bh, (active || hot) ? 100 : 62, active || hot);      // the lit cap Aero put on buttons
@@ -34774,15 +34940,24 @@ static void BarRender(HWND h) {
         int clkW = RR.clock.right - RR.clock.left;
         DrawTextC(g, tm, c.text, RectF(cx, (REAL)((H - 34) / 2), (REAL)clkW - 8, 18), g_clockSeconds ? 9.5f : 10, true, StringAlignmentFar);
         DrawTextC(g, dt, c.muted, RectF(cx, (REAL)((H - 34) / 2 + 17), (REAL)clkW - 8, 16), 8.5f, false, StringAlignmentFar);
+        if (g_dropBar == h && g_dropInsertX >= 0) {              // 4.79.0: pin insertion marker
+            int mx = g_dropInsertX;
+            FillRectC(g, C_ACCENT, mx - 1, 2, 3, H - 4, 255);
+            FillRectC(g, C_ACCENT, mx - 4, 0, 9, 3, 255);
+            FillRectC(g, C_ACCENT, mx - 4, H - 3, 9, 3, 255);
+        }
         g.Flush(FlushIntentionSync);
+    }
+    {   // 4.78.1: identical pixels at the same rect -> skip UpdateLayeredWindow
+        static FlickerPresentCache s_barPresent;
+        bool unchanged = FlickerPresentUnchanged(s_barPresent, g_barBits, (size_t)W * H * 4, wr.left, wr.top, W, H);
+        FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
+        if (unchanged) return;
     }
     HDC sdc = GetDC(nullptr);
     POINT pos = { wr.left, wr.top }, src = { 0, 0 }; SIZE sz = { W, H };
     BLENDFUNCTION bf = {}; bf.BlendOp = AC_SRC_OVER; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
-    { static FlickerPresentCache s_barPresent;   // 4.78.1 present-skip
-      bool unchanged = FlickerPresentUnchanged(s_barPresent, g_barBits, (size_t)W * H * 4, wr.left, wr.top, W, H);
-      FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
-      if (!unchanged) UpdateLayeredWindow(h, sdc, &pos, &sz, g_barDibDC, &src, 0, &bf, ULW_ALPHA); }
+    UpdateLayeredWindow(h, sdc, &pos, &sz, g_barDibDC, &src, 0, &bf, ULW_ALPHA);
     ReleaseDC(nullptr, sdc);
 }
 
@@ -34800,6 +34975,7 @@ struct SecMon {
     std::vector<int> idx; std::vector<RECT> brc;        // buttons: index into g_btns and the rectangle in bar coordinates
     std::vector<RECT> trayRcs; std::vector<int> trayIdx; // 4.51.0: secondary system tray duplication
     int hotBtn = -1, hotVd = -1, hotShowD = 0, hotClock = 0, hotTray = -1;
+    bool hidden = false;               // 4.79.0: auto-hide state (2px strip left, like the main bar)
 };
 static std::vector<SecMon*> g_sec;
 static std::map<HWND, HMONITOR> g_winMon;               // the monitor each window was last seen on (a minimized window has no useful position)
@@ -34869,6 +35045,70 @@ static SecHit SecHitTest(SecMon* s, int x, int y, int W) {
     for (size_t k = 0; k < s->brc.size(); ++k) if (PtInRect(&s->brc[k], p)) { h.btn = (int)k; return h; }
     return h;
 }
+// 4.79.0: drag & drop on secondary bars. Their buttons are the running
+// windows of that monitor (pinned ones included when running); empty space
+// pins at the position relative to the visible pinned buttons.
+static SecMon* SecMonForBar(HWND bar) {
+    for (auto s : g_sec) if (s->bar == bar) return s;
+    return nullptr;
+}
+static bool SecDropHit(HWND bar, POINT client, DropHit& hit) {
+    SecMon* s = SecMonForBar(bar);
+    hit = DropHit();
+    if (!s) return false;
+    RECT cr = {}; GetClientRect(bar, &cr);
+    int W = cr.right;
+    BarHSwap bh(MonBarHeight(s->mon));
+    if (client.y < 0 || client.y >= TASKBAR_H || client.x < 0 || client.x >= W) return true;
+    SecCollect(s, W);
+    SecHit ht = SecHitTest(s, client.x, client.y, W);
+    if (ht.showd || ht.clock || ht.tray >= 0 || ht.vd >= 0) return true;   // controls: no-drop
+    std::vector<DropBtnGeom> geoms;
+    for (size_t k = 0; k < s->idx.size(); ++k) geoms.push_back({ s->brc[k], g_btns[s->idx[k]].pin });
+    int fallback = geoms.empty() ? SecLeftEdge() : geoms.front().rc.left - 1;
+    if (fallback < 0) fallback = 0;
+    hit.insertPin = DropInsertIndexForX(geoms, client.x, (int)g_pins.size());
+    hit.markerX = DropInsertMarkerX(geoms, hit.insertPin, (int)g_pins.size(), fallback);
+    if (ht.btn >= 0 && ht.btn < (int)s->idx.size()) { hit.zone = DZ_BUTTON; hit.btn = s->idx[ht.btn]; }
+    else hit.zone = DZ_PIN;
+    return true;
+}
+static void SecDropReveal(HWND bar) {
+    SecMon* s = SecMonForBar(bar);
+    if (s && s->hidden) { s->hidden = false; SecLayoutAll(); }
+}
+static bool SecDropHitAtScreen(POINT screen, DropHit& hit, HWND& bar) {
+    bar = nullptr;
+    for (auto s : g_sec) {
+        if (!s->bar) continue;
+        RECT wr = {}; GetWindowRect(s->bar, &wr);
+        if (!PtInRect(&wr, screen)) continue;
+        SecDropReveal(s->bar);
+        POINT c = screen; ScreenToClient(s->bar, &c);
+        if (SecDropHit(s->bar, c, hit)) { bar = s->bar; return true; }
+        return false;
+    }
+    return false;
+}
+static void SecAutoHideTick() {
+    bool changed = false;
+    POINT pt; GetCursorPos(&pt);
+    for (auto s : g_sec) {
+        if (!s->bar || g_secMode != 2) continue;
+        if (!g_autoHide) { if (s->hidden) { s->hidden = false; changed = true; } continue; }
+        BarHSwap bh(MonBarHeight(s->mon));
+        int y = g_barTop ? s->rc.top : s->rc.bottom - TASKBAR_H;
+        RECT br = { s->rc.left, y, s->rc.right, y + TASKBAR_H };
+        bool inX = pt.x >= s->rc.left && pt.x < s->rc.right;
+        bool nearEdge = inX && (g_barTop ? pt.y <= s->rc.top + 1 : pt.y >= s->rc.bottom - 2);
+        bool inBar = !s->hidden && PtInRect(&br, pt);
+        bool busy = g_barDropActiveBar == s->bar || (g_dropInternal && g_dropBar == s->bar) || g_barModal;
+        bool want = nearEdge || inBar || busy;
+        if (want && s->hidden) { s->hidden = false; changed = true; }
+        else if (!want && !s->hidden) { s->hidden = true; changed = true; }
+    }
+    if (changed) SecLayoutAll();
+}
 static void SecPost(SecMon* s) {
     if (!s->bar || s->paintQueued) return;
     s->paintQueued = PostMessageW(s->bar, WM_APP_SECPAINT, 0, 0) != 0;
@@ -34936,7 +35176,7 @@ static void SecRender(SecMon* s) {
         };
         for (size_t k = 0; k < s->idx.size(); ++k) {
             Btn& b = g_btns[s->idx[k]]; const RECT& r = s->brc[k];
-            bool active = b.hwnd == fg, hot = (int)k == s->hotBtn;
+            bool active = b.hwnd == fg, hot = (int)k == s->hotBtn || (g_dropBar == h && s->idx[k] == g_dropBtn);
             int bw = r.right - r.left, bh = r.bottom - r.top;
             if (active) secFill(c.hover, r.left, r.top, bw, bh, HA);
             else if (IsFlashing(b.hwnd)) {
@@ -34944,6 +35184,8 @@ static void SecRender(SecMon* s) {
                 COLORREF cAttn = RGB(245, 140, 20);
                 secFill(lit ? cAttn : c.hover, r.left, r.top, bw, bh, lit ? 220 : 90);
             }
+            else if (b.pin >= 0 && b.pin == g_dropFlashPin && GetTickCount64() < g_dropFlashUntil)
+                secFill(FlashIsLit() ? C_ACCENT : c.hover, r.left, r.top, bw, bh, HA);   // 4.79.0: already pinned
             else if (hot) secFill(c.control, r.left, r.top, bw, bh, HA);
             else secFill(c.dark, r.left, r.top, bw, bh, HA);
         }
@@ -35031,15 +35273,24 @@ static void SecRender(SecMon* s) {
         REAL cx = (REAL)(W - SHOWD_W - CLOCK_W);
         DrawTextC(g, tm, c.text, RectF(cx, (REAL)((H - 34) / 2), (REAL)CLOCK_W - 8, 18), 10, true, StringAlignmentFar);
         DrawTextC(g, dt, c.muted, RectF(cx, (REAL)((H - 34) / 2 + 17), (REAL)CLOCK_W - 8, 16), 8.5f, false, StringAlignmentFar);
+        if (g_dropBar == h && g_dropInsertX >= 0) {              // 4.79.0: pin insertion marker
+            int mx = g_dropInsertX;
+            FillRectC(g, C_ACCENT, mx - 1, 2, 3, H - 4, 255);
+            FillRectC(g, C_ACCENT, mx - 4, 0, 9, 3, 255);
+            FillRectC(g, C_ACCENT, mx - 4, H - 3, 9, 3, 255);
+        }
         g.Flush(FlushIntentionSync);
+    }
+    {   // 4.78.1: present-skip, as the primary bar
+        static std::map<HWND, FlickerPresentCache> s_secPresent;
+        bool unchanged = FlickerPresentUnchanged(s_secPresent[h], s->bits, (size_t)W * H * 4, wr.left, wr.top, W, H);
+        FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
+        if (unchanged) return;
     }
     HDC sdc = GetDC(nullptr);
     POINT pos = { wr.left, wr.top }, src = { 0, 0 }; SIZE sz = { W, H };
     BLENDFUNCTION bf = {}; bf.BlendOp = AC_SRC_OVER; bf.SourceConstantAlpha = 255; bf.AlphaFormat = AC_SRC_ALPHA;
-    { static std::map<HWND, FlickerPresentCache> s_secPresent;   // 4.78.1 present-skip
-      bool unchanged = FlickerPresentUnchanged(s_secPresent[h], s->bits, (size_t)W * H * 4, wr.left, wr.top, W, H);
-      FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
-      if (!unchanged) UpdateLayeredWindow(h, sdc, &pos, &sz, s->dc, &src, 0, &bf, ULW_ALPHA); }
+    UpdateLayeredWindow(h, sdc, &pos, &sz, s->dc, &src, 0, &bf, ULW_ALPHA);
     ReleaseDC(nullptr, sdc);
 }
 
@@ -35055,9 +35306,11 @@ static void SecLayoutAll() {
     for (auto s : g_sec) {
         if (!s->bar) continue;
         int W = s->rc.right - s->rc.left;
-        bool show = g_secMode == 2 && !g_autoHide;
+        bool show = g_secMode == 2;
+        if (!g_autoHide) s->hidden = false;
         BarHSwap bh(MonBarHeight(s->mon));                          // 4.32.0: this display's bar may be another size
         int y = g_barTop ? s->rc.top : s->rc.bottom - TASKBAR_H;
+        if (g_autoHide && s->hidden) y = g_barTop ? s->rc.top - (TASKBAR_H - 2) : s->rc.bottom - 2;   // 4.79.0: 2px strip, like the main bar
         SetWindowPos(s->bar, HWND_TOPMOST, s->rc.left, y, W, TASKBAR_H, SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
     SecInvalidateAll();
@@ -35067,7 +35320,7 @@ static void SecWallChanged() {
 }
 static void SecDestroyAll() {
     for (auto s : g_sec) {
-        if (s->bar) DestroyWindow(s->bar);
+        if (s->bar) { RevokeDragDrop(s->bar); DestroyWindow(s->bar); }   // 4.79.0: drop target goes with the window
         if (s->wall) DestroyWindow(s->wall);
         if (s->dc && s->old) SelectObject(s->dc, s->old);
         if (s->dib) DeleteObject(s->dib);
@@ -35098,7 +35351,12 @@ static void SecRebuild() {
         }
         if (g_secMode == 2) {
             s->bar = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST, CLS_SECBAR, L"", WS_POPUP, s->rc.left, s->rc.bottom - TASKBAR_H, W, TASKBAR_H, nullptr, nullptr, g_inst, nullptr);
-            if (s->bar) SetWindowLongPtrW(s->bar, GWLP_USERDATA, (LONG_PTR)s);
+            if (s->bar) {
+                SetWindowLongPtrW(s->bar, GWLP_USERDATA, (LONG_PTR)s);
+                s->hidden = g_autoHide;                          // 4.79.0: start as the auto-hide strip
+                BarDrop* bd = new BarDrop(s->bar);               // 4.79.0: same drop target as the main bar
+                RegisterDragDrop(s->bar, bd); bd->Release();
+            }
         }
     }
     SecLayoutAll();
@@ -35561,6 +35819,10 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (w == 2) {
             ThumbTick(); ChevStripTick(); BarAutoHideTick(); BarTipTick(h); HotCornerTick();
             if (!g_flash.empty()) { InvalidateRect(h, nullptr, FALSE); SecInvalidateAll(); }
+            if (g_dropFlashPin >= 0) {                           // 4.79.0: already-pinned flash blink / expiry
+                if (GetTickCount64() >= g_dropFlashUntil) g_dropFlashPin = -1;
+                InvalidateBar();
+            }
             return 0;
         }
         if (w == 3) { KillTimer(h, 3); if (g_swOn && !g_swShown) SwShow(); return 0; }
@@ -35723,10 +35985,13 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         LRESULT lr = 0;
         if (ForwardMenuMsg(m, w, l, &lr)) return lr;
         break; }
-    case WM_DROPFILES: {
+    case WM_DROPFILES: {                                         // 4.79.0: long paths, pinned at the drop position
         HDROP dr = (HDROP)w;
-        UINT n = DragQueryFileW(dr, 0xFFFFFFFF, nullptr, 0);
-        for (UINT i = 0; i < n; ++i) { wchar_t p[MAX_PATH]; if (DragQueryFileW(dr, i, p, MAX_PATH)) PinPath(p); }
+        POINT dp = {}; DragQueryPoint(dr, &dp);
+        RECT cr = {}; GetClientRect(h, &cr);
+        LayoutBtns(cr.right);
+        DropHit hit = DropHitMainBar(dp, cr.right);
+        if (hit.zone != DZ_NONE) PinPathsAt(PathsFromHDrop(dr), hit.insertPin);
         DragFinish(dr); return 0; }
     case WM_APP_BARPAINT: g_barPaintQueued = false; BarRender(h); return 0;
     case WM_APP_NTP: {                                             // 4.40.0: the time check came back
@@ -35764,7 +36029,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (!(w & MK_LBUTTON)) { BarResizeEnd(h); return 0; }
             POINT sp; GetCursorPos(&sp);
             int nh = g_barRzH0 + (g_barTop ? sp.y - g_barRzY0 : g_barRzY0 - sp.y);
-            nh = imax(BAR_H_MIN, imin(imin(BAR_H_MAX, g_scrH / 3), nh));
+            nh = imax(BAR_H_MIN, imin(g_scrH > 0 ? imin(BAR_H_MAX, g_scrH / 3) : BAR_H_MAX, nh));
             if (nh != g_barH) { g_barH = nh; PlaceBar(); }
             return 0;
         }
@@ -38209,6 +38474,40 @@ static void RunSelfTestRender() {
           g_barOpacity = savedOp; }
         g_barSkin = sk; g_barCenter = ctr; g_barAero = aero; BarBlurSync(); g_vdCount = vd; g_barH = bh;
         g_btns = svBtns; g_startRect = {};
+    }
+    // 4.79.0: the pin insertion marker paints on the centred bar (ST_BARDROP_SHOT keeps a picture)
+    {
+        int sk = g_barSkin, vd = g_vdCount, bh = g_barH;
+        bool ctr = g_barCenter, aero = g_barAero;
+        std::vector<Btn> svBtns = g_btns; std::vector<Pin> svPins = g_pins;
+        RECT sr = g_startRect; int vo = g_vdOrigin;
+        HWND svBar = g_dropBar; int svBtn = g_dropBtn, svIns = g_dropInsertPin, svX = g_dropInsertX, svFlash = g_dropFlashPin;
+        g_barAero = false; BarBlurSync(); g_vdCount = 1; g_barH = 56; g_barSkin = 4; g_barCenter = true;
+        g_pins.clear(); g_btns.clear();
+        const wchar_t* demo[3] = { L"C:\\Windows\\explorer.exe", L"C:\\Windows\\System32\\notepad.exe", L"C:\\Windows\\System32\\cmd.exe" };
+        for (int i = 0; i < 3; ++i) {
+            Pin pn; pn.launch = demo[i]; pn.exe = Lower(demo[i]); g_pins.push_back(pn);
+            Btn b = {}; b.pin = i; b.icon = IconForPath(demo[i], true); g_btns.push_back(b);
+        }
+        MoveWindow(hbar, 0, 0, 1280, 56, FALSE);
+        bool ok = STRenderBar(hbar);                             // layout first, so the marker x is real
+        std::vector<DropBtnGeom> geoms = MainDropGeoms();
+        int mx = DropInsertMarkerX(geoms, 1, (int)g_pins.size(), 0);
+        g_dropBar = hbar; g_dropBtn = -1; g_dropInsertPin = 1; g_dropInsertX = mx; g_dropFlashPin = 2;
+        g_dropFlashUntil = GetTickCount64() + 60000;
+        ok = ok && mx > 0 && STRenderBar(hbar);
+        COLORREF mp = STBarPixel(mx, 28);                        // the marker column wears the accent colour
+        ok = ok && mp == C_ACCENT;
+        STCheck(ok, L"render pass: the pin insertion marker + already-pinned flash on the taskbar", ok ? L"" : L"marker missing");
+        if (ok) ++pass; else ++fail;
+        {   wchar_t shotp[MAX_PATH] = {};                        // ST_BARDROP_SHOT=<file.png>: simulated drag state, for eyeballing
+            if (GetEnvironmentVariableW(L"ST_BARDROP_SHOT", shotp, MAX_PATH)) {
+                Bitmap barBmp(g_barDibW, g_barDibH, g_barDibW * 4, PixelFormat32bppPARGB, (BYTE*)g_barBits);
+                SavePng(&barBmp, shotp);
+            } }
+        g_dropBar = svBar; g_dropBtn = svBtn; g_dropInsertPin = svIns; g_dropInsertX = svX; g_dropFlashPin = svFlash; g_dropFlashUntil = 0;
+        g_barSkin = sk; g_barCenter = ctr; g_barAero = aero; BarBlurSync(); g_vdCount = vd; g_barH = bh;
+        g_btns = svBtns; g_pins = svPins; g_startRect = sr; g_vdOrigin = vo;
     }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
     g_metro = true; BuildWallCache(1920, 1080);    STCheck(g_wallCache && g_wallCache->GetWidth() == 1920 && g_wallCache->GetHeight() == 1080,
@@ -42162,7 +42461,7 @@ static int RunSelfTest() {
                        DimWinParseArg(L"3s", v) == 4 && v == 3000 &&
                        DimWinParseArg(L"60%", v) == 5 && v == 60 &&
                        DimWinParseArg(L"bogus!", v) == -1;
-        bool decideOk = DimWinShouldDim(true, false, 1000, 1000, 0) &&        // immediate (default)
+        bool decideOk = DimWinShouldDim(true, false, 1000, 1000, 0) &&        // immediate once enabled
                         !DimWinShouldDim(true, true, 0, 1000, 0) &&           // foreground never dimmed
                         !DimWinShouldDim(false, false, 1000, 99999, 0) &&     // feature off
                         !DimWinShouldDim(true, false, 1000, 3999, 3000) &&    // delay not reached
@@ -42178,7 +42477,7 @@ static int RunSelfTest() {
                          dwBack[0].addedLayer && dwBack[0].origAlpha == 200 && dwBack[0].origKey == 0x112233 &&
                          DimWinParse(L"garbage;;").empty();
         STCheck(parseOk && decideOk && alphaOk && aliasOk && persistOk,
-                L"4.75.0 dim-inactive-windows: immediate by default, delay/opacity parsing and decisions",
+                L"4.75.0 dim-inactive-windows: delay/opacity parsing and decisions (off by default since 4.79.0)",
                 L"");
     }
     {
@@ -42437,8 +42736,149 @@ static int RunSelfTest() {
     }
 
     STAdd(L"4.78.1 Shell Flicker Fixes");
-    { std::wstring fd; bool flickOk = SelfTest4781Flicker(fd);
-      STCheck(flickOk, L"4.78.1 flicker present-skip hash/cache, repaint rate, dirty-rect + alpha churn guards", fd); }
+    {
+        std::wstring fd;
+        bool flickOk = SelfTest4781Flicker(fd);
+        STCheck(flickOk, L"4.78.1 flicker present-skip hash/cache, repaint rate, dirty-rect + alpha churn guards", fd);
+    }
+
+    STAdd(L"4.79.0 Taskbar Drag & Drop");
+    {
+        // insertion index + marker from button geometry (centred/left layouts share this math)
+        std::vector<DropBtnGeom> geoms = {
+            { { 100, 4, 144, 52 }, 0 }, { { 146, 4, 190, 52 }, 1 }, { { 192, 4, 236, 52 }, 2 },
+            { { 238, 4, 340, 52 }, -1 } };                      // a running-only button after the pins
+        bool insOk = DropInsertIndexForX(geoms, 50, 3) == 0
+                  && DropInsertIndexForX(geoms, 121, 3) == 0     // left of pin 0's centre
+                  && DropInsertIndexForX(geoms, 130, 3) == 1     // right of it: between pin 0 and 1
+                  && DropInsertIndexForX(geoms, 213, 3) == 2
+                  && DropInsertIndexForX(geoms, 300, 3) == 3     // over a running button / empty space: append
+                  && DropInsertIndexForX({}, 300, 0) == 0
+                  && DropInsertMarkerX(geoms, 0, 3, 7) == 99
+                  && DropInsertMarkerX(geoms, 1, 3, 7) == 145
+                  && DropInsertMarkerX(geoms, 3, 3, 7) == 237
+                  && DropInsertMarkerX({}, 0, 0, 7) == 7;
+        STCheck(insOk, L"4.79.0 drop insertion index + marker from button geometry", L"");
+
+        std::vector<std::wstring> ded = DropDedupePaths(
+            { L"C:\\A.txt", L"c:\\a.TXT", L"C:\\B.txt", L"C:\\C.txt", L"C:\\b.txt" }, { L"C:\\c.txt" });
+        STCheck(ded.size() == 2 && ded[0] == L"C:\\A.txt" && ded[1] == L"C:\\B.txt",
+                L"4.79.0 multi-file drop dedupes within the drop and against existing pins, order kept", L"");
+
+        // pin-at-position on a scratch pin list with real temp files (no registry writes)
+        wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);
+        std::wstring fa = std::wstring(td) + L"sd479_a.txt", fb = std::wstring(td) + L"sd479_b.txt", fc = std::wstring(td) + L"sd479_c.txt";
+        for (const std::wstring& f : { fa, fb, fc }) {
+            HANDLE hf = CreateFileW(f.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+            if (hf != INVALID_HANDLE_VALUE) CloseHandle(hf);
+        }
+        std::vector<Pin> pins; { Pin pn; pn.launch = fa; pins.push_back(pn); }
+        PinInsertResult r1 = PinInsertInto(pins, { fb, fa, fc, fb }, 1);
+        bool pinOk = r1.inserted == 2 && pins.size() == 3 && pins[0].launch == fa && pins[1].launch == fb && pins[2].launch == fc;
+        PinInsertResult r2 = PinInsertInto(pins, { fb }, 0);     // already pinned: no duplicate, flash target reported
+        pinOk = pinOk && r2.inserted == 0 && r2.alreadyPin == 1 && pins.size() == 3;
+        PinInsertResult r3 = PinInsertInto(pins, { std::wstring(td) + L"sd479_missing_xyz.txt" }, 0);
+        pinOk = pinOk && r3.inserted == 0 && r3.alreadyPin == -1;
+        STCheck(pinOk, L"4.79.0 pin-at-position inserts in order, already-pinned flashes instead of duplicating", L"");
+
+        // CF_HDROP extraction keeps a >MAX_PATH path intact (dynamic buffer)
+        std::wstring longPath = L"C:\\" + std::wstring(300, L'x') + L"\\file.txt";
+        bool longOk = false;
+        {
+            size_t chars = longPath.size() + 2;
+            HGLOBAL hg = GlobalAlloc(GHND, sizeof(DROPFILES) + chars * sizeof(wchar_t));
+            if (hg) {
+                BYTE* mem = (BYTE*)GlobalLock(hg);
+                DROPFILES* df = (DROPFILES*)mem;
+                df->pFiles = sizeof(DROPFILES); df->fWide = TRUE;
+                wchar_t* dst = (wchar_t*)(mem + sizeof(DROPFILES));
+                memcpy(dst, longPath.c_str(), (longPath.size() + 1) * sizeof(wchar_t));
+                dst[longPath.size() + 1] = 0;
+                GlobalUnlock(hg);
+                std::vector<std::wstring> got = PathsFromHDrop((HDROP)hg);
+                longOk = got.size() == 1 && got[0] == longPath;
+                GlobalFree(hg);
+            }
+        }
+        STCheck(longOk, L"4.79.0 CF_HDROP paths longer than MAX_PATH survive extraction", std::to_wstring(longPath.size()) + L" chars");
+
+        // Shell IDList Array: a real file resolves; a malformed block is refused safely
+        bool idOk = false, malformedOk = PathsFromShellIdListData("\x05\x00\x00\x00\xff\xff", 6).empty();
+        {
+            PIDLIST_ABSOLUTE full = ILCreateFromPathW(fb.c_str());
+            if (full) {
+                PIDLIST_ABSOLUTE parent = ILClone(full);
+                PCUITEMID_CHILD child = ILFindLastID(full);
+                if (parent && child && ILRemoveLastID(parent)) {
+                    UINT parentBytes = ILGetSize(parent), childBytes = ILGetSize((PCIDLIST_ABSOLUTE)child);
+                    std::vector<BYTE> block(sizeof(UINT) * 3 + parentBytes + childBytes, 0);
+                    *(UINT*)block.data() = 1;                                    // cidl
+                    UINT* offs = (UINT*)(block.data() + sizeof(UINT));
+                    offs[0] = sizeof(UINT) * 3;
+                    offs[1] = sizeof(UINT) * 3 + parentBytes;
+                    memcpy(block.data() + offs[0], parent, parentBytes);
+                    memcpy(block.data() + offs[1], child, childBytes);
+                    std::vector<std::wstring> got = PathsFromShellIdListData(block.data(), block.size());
+                    idOk = got.size() == 1 && Lower(got[0]) == Lower(fb);
+                }
+                if (parent) ILFree(parent);
+                ILFree(full);
+            }
+        }
+        STCheck(idOk && malformedOk, L"4.79.0 Shell IDList Array resolves to a filesystem path, malformed block refused", L"");
+        DeleteFileW(fa.c_str()); DeleteFileW(fb.c_str()); DeleteFileW(fc.c_str());
+
+        // main-bar zones: Start / tray / clock / show-desktop are no-drop, empty space pins
+        {
+            std::vector<Btn> svBtns = g_btns; std::vector<Pin> svPins = g_pins;
+            RECT sr = g_startRect; int vd = g_vdCount, vo = g_vdOrigin, bh = g_barH;
+            bool ctr = g_barCenter;
+            g_vdCount = 1; g_barH = 40; g_barCenter = false;
+            g_pins.clear(); g_btns.clear();
+            { Pin pn; pn.launch = L"C:\\Windows\\explorer.exe"; g_pins.push_back(pn);
+              Btn b = {}; b.pin = 0; g_btns.push_back(b); }
+            LayoutBtns(1280);
+            DropHit onStart = DropHitMainBar({ g_startRect.left + 4, 20 }, 1280);
+            DropHit onClock = DropHitMainBar({ 1280 - SHOWD_W - 10, 20 }, 1280);
+            DropHit onShowD = DropHitMainBar({ 1280 - 2, 20 }, 1280);
+            DropHit onBtn = DropHitMainBar({ (g_btns[0].rc.left + g_btns[0].rc.right) / 2, 20 }, 1280);
+            DropHit onEmpty = DropHitMainBar({ g_btns[0].rc.right + 120, 20 }, 1280);
+            DropHit offBar = DropHitMainBar({ 200, TASKBAR_H + 5 }, 1280);
+            bool zoneOk = onStart.zone == DZ_NONE && onClock.zone == DZ_NONE && onShowD.zone == DZ_NONE
+                       && onBtn.zone == DZ_BUTTON && onBtn.btn == 0
+                       && onEmpty.zone == DZ_PIN && onEmpty.insertPin == 1 && onEmpty.markerX == g_btns[0].rc.right + 1
+                       && offBar.zone == DZ_NONE;
+            // centred layout: Start sits in the middle and the freed left strip pins at the front
+            g_barCenter = true; LayoutBtns(1280);
+            DropHit cStart = DropHitMainBar({ g_startRect.left + 4, 20 }, 1280);
+            DropHit cLeft = DropHitMainBar({ 10, 20 }, 1280);
+            zoneOk = zoneOk && g_startRect.left > 0 && cStart.zone == DZ_NONE
+                  && cLeft.zone == DZ_PIN && cLeft.insertPin == 0;
+            STCheck(zoneOk, L"4.79.0 bar drop zones (Start/tray/clock/show-desktop no-drop, centred layout honoured)", L"");
+            g_btns = svBtns; g_pins = svPins; g_startRect = sr; g_vdCount = vd; g_vdOrigin = vo; g_barH = bh; g_barCenter = ctr;
+        }
+    }
+
+    STAdd(L"4.79.0 Settings Function Test + Dim Default");
+    {
+        SettingsTestResult sr = SettingsTestRun();
+        STCheck(sr.dimOk == 4,
+                L"4.79.0 dim inactive windows OFF by default (absent=off, explicit 1 on, explicit 0 off, clamps)",
+                std::to_wstring(sr.dimOk) + L"/4");
+        STCheck(sr.uiTested > 0 && sr.uiPassed == sr.uiTested,
+                L"4.79.0 every Settings toggle/choice applies, persists and restores via the UI path",
+                std::to_wstring(sr.uiPassed) + L"/" + std::to_wstring(sr.uiTested) + (sr.failures.empty() ? L"" : L" " + sr.failures));
+        STCheck(sr.hkTested == HK_N && sr.hkPassed == sr.hkTested,
+                L"4.79.0 every hotkey binding rebinds, clears and restores",
+                std::to_wstring(sr.hkPassed) + L"/" + std::to_wstring(sr.hkTested));
+        STCheck(sr.regTested > 0 && sr.regPassed == sr.regTested,
+                L"4.79.0 registry-backed settings persist alternate + boundary values",
+                std::to_wstring(sr.regPassed) + L"/" + std::to_wstring(sr.regTested));
+        STCheck(sr.restored,
+                L"4.79.0 settings test restores registry + autostart exactly (incl. absent values)",
+                SettingsTestSummary(sr));
+    }
+
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -42473,7 +42913,7 @@ static void RunDeferredStartup() {
     EvStart();
     AirBridge477MaybeAutostart();   // 4.77.0: opt-in AirBridge autostart (default off)
     Index477MaybeAutostart();       // 4.77.0: opt-in central index + content index (default off)
-    DimWinStart();   // 4.75.0: dim inactive windows (default on, immediate, 75% opacity)
+    DimWinStart();   // 4.79.0: dim inactive windows is OFF by default; starts only on explicit DimWindows=1
     BuildStartIndex();
     if (g_autoAllowLocation) LocationAllowAll(true);
     if (g_remoteServerOn) RemoteServerStart();
@@ -42718,7 +43158,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     { DWORD pref = 2; /* DWMWCP_ROUND: rounded corners on Windows 11, ignored elsewhere */
       DwmSetWindowAttribute(g_swWnd, 33, &pref, sizeof(pref)); DwmSetWindowAttribute(g_snapWnd, 33, &pref, sizeof(pref)); }
     { DeskDrop* dd = new DeskDrop(); RegisterDragDrop(g_desktop, dd); dd->Release(); }
-    { BarDrop* bd = new BarDrop(); RegisterDragDrop(g_taskbar, bd); bd->Release(); }          // files dropped on the taskbar: open with a program / copy into a folder / pin
+    { BarDrop* bd = new BarDrop(g_taskbar); RegisterDragDrop(g_taskbar, bd); bd->Release(); }          // files dropped on the taskbar: open with a program / copy into a folder / pin
     if (g_wallFollow) SyncSystemWallpaper(nullptr, true); else LoadWallpaper();
     MonLoad();                                    // 4.24.0: the screens, before anything is placed on one
     SecRebuild();                                 // wallpaper and taskbar windows for the other monitors
