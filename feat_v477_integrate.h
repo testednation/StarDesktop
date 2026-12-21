@@ -382,9 +382,13 @@ static std::wstring Ci478ExtractTarBytes(const std::string& data) {
     return Ci478CapText(std::move(text));
 }
 // Archives (opt-in): zip-family above; tar; gz/xz single-stream (tar or
-// plain text inside). cab/7z/rar entries cannot be enumerated through the
-// formats header's needle-only API, so they extract empty here (on-demand
-// content grep still searches them) -- labelled in command help.
+// plain text inside); cab/7z/rar via feat_v481_index.h (4.81.0) --
+// PPMd/Quantum/compressed-RAR entries are skipped, never guessed.
+static std::wstring V481ExtractArchiveEntries(const std::wstring& path);   // 4.81.0 feat_v481_index.h
+static std::wstring Idx481UsersCommand(const std::vector<std::wstring>&);   // 4.81.0 feat_v481_net2.h
+static void Graph481StartAuthBrowser();
+static void V481UsnSync();
+static std::wstring V481UsnStatus();
 static std::wstring Ci478ExtractArchive(const std::wstring& path) {
     std::wstring ext = ExtOf(path);
     std::wstring lowerPath = Lower(path);
@@ -416,7 +420,7 @@ static std::wstring Ci478ExtractArchive(const std::wstring& path) {
         std::wstring decoded = DecodeTextBytes(sink.data, binary);
         return binary ? L"" : Ci478CapText(decoded);
     }
-    return L"";   // .cab/.7z/.rar: see note above
+    return V481ExtractArchiveEntries(path);   // 4.81.0 cab/7z/rar extract into the index
 }
 // Full extraction dispatch for one indexable file.
 static std::wstring Ci478ExtractText(const std::wstring& path) {
@@ -867,7 +871,7 @@ static void ContentIndex477Command(const std::wstring& argRaw) {
     if (low == L"on" || low == L"rebuild") {
         RegSetDword(L"ContentIndexOn", 1);
         Ci477StartIndexing();
-        Ci478WatchSync();
+        Ci478WatchSync(); V481UsnSync();   // 4.81.0 USN tail
         if (RegGetDword(L"IndexServerOn", 0)) Idx478ServerSync();
         tip(L"ON — indexing text/code + documents (pdf/Office) in the background; "
             L"live watcher keeps it current. Roots: :contentindex roots <path>;<path>. "
@@ -878,7 +882,7 @@ static void ContentIndex477Command(const std::wstring& argRaw) {
     if (low == L"off") {
         RegSetDword(L"ContentIndexOn", 0);
         InterlockedExchange(&g_ci477Cancel, 1);
-        Ci478WatchSync();
+        Ci478WatchSync(); V481UsnSync();   // 4.81.0 USN tail
         if (RegGetDword(L"IndexServerOn", 0)) Idx478ServerSync();
         Ci477SetStatus(L"off");
         tip(L"OFF — index kept on disk; content search is on-demand scan only.");
@@ -888,7 +892,7 @@ static void ContentIndex477Command(const std::wstring& argRaw) {
         std::wstring roots = rest();
         if (!roots.empty()) {
             RegSetStr(L"ContentIndexRoots", roots);
-            Ci478WatchSync();
+            Ci478WatchSync(); V481UsnSync();   // 4.81.0 USN tail
             tip(L"Roots set: " + roots + L" — run :contentindex rebuild.");
         } else {
             std::wstring cur;
@@ -901,15 +905,15 @@ static void ContentIndex477Command(const std::wstring& argRaw) {
         std::wstring v = Lower(rest());
         if (v != L"on" && v != L"off") {
             tip(L"Usage: :contentindex docs on|off (pdf/Office, default on) · "
-                L"archives on|off (zip/tar/gz/xz entries, default off; cab/7z/rar "
-                L"entries are grep-only) · watch on|off (live watcher, default on)");
+                L"archives on|off (zip/tar/gz/xz/cab/7z/rar entries, default off; "
+                L"PPMd/Quantum/compressed-RAR skipped) · watch on|off (live watcher + USN tail, default on)");
             return;
         }
         const wchar_t* key = word1() == L"docs" ? L"ContentIndexDocsOn"
                              : word1() == L"archives" ? L"ContentIndexArchivesOn"
                                                       : L"ContentIndexWatchOn";
         RegSetDword(key, v == L"on" ? 1 : 0);
-        if (word1() == L"watch") Ci478WatchSync();
+        if (word1() == L"watch") { Ci478WatchSync(); V481UsnSync(); }   // 4.81.0
         tip(word1() + L" " + v + L" — run :contentindex rebuild to apply to "
             L"already-indexed files.");
         return;
@@ -979,7 +983,7 @@ static void ContentIndex477Command(const std::wstring& argRaw) {
             std::to_wstring(st.tombstones) + L" tombstones · " +
             std::to_wstring(st.diskBytes / 1024) + L" KB disk, ~" +
             std::to_wstring(st.approxBytes / 1024) + L" KB RAM · " +
-            Ci478WatchStatus() + L" · docs " +
+            Ci478WatchStatus() + L" · " + V481UsnStatus() + L" · docs " +
             (RegGetDword(L"ContentIndexDocsOn", 1) ? L"on" : L"off") +
             L", archives " +
             (RegGetDword(L"ContentIndexArchivesOn", 0) ? L"on" : L"off") +
@@ -1614,6 +1618,7 @@ static void IndexServer477Command(const std::wstring& argRaw) {
             L"LAN + token required).");
         return;
     }
+    if (w0 == L"users") { tip(Idx481UsersCommand(w)); return; }   // 4.81.0 user accounts
     if (w0 == L"remotes" || w0 == L"remote") {
         std::vector<Idx478Remote> remotes = Idx478LoadRemotes();
         std::wstring sub = w.size() >= 2 ? Lower(w[1]) : L"list";
@@ -1739,7 +1744,7 @@ static void Index477MaybeAutostart() {
     if (RegGetDword(L"IndexServerOn", 0)) Idx478ServerSync();
     if (RegGetDword(L"ContentIndexOn", 0)) {
         Ci477StartIndexing();
-        Ci478WatchSync();
+        Ci478WatchSync(); V481UsnSync();   // 4.81.0 USN tail
     }
 }
 
@@ -2036,6 +2041,9 @@ static void GraphSearch478Command(const std::wstring& argRaw) {
             L"protected.");
         return;
     }
+    if (low == L"auth browser" || low == L"login browser" ||
+        low == L"login") { Graph481StartAuthBrowser(); return; }   // 4.81.0 PKCE
+    if (low == L"login device") { Graph478StartAuth(); return; }
     if (low == L"auth") { Graph478StartAuth(); return; }
     if (low.rfind(L"clientid ", 0) == 0) {
         RegSetStr(L"GraphClientId", Trim(a.substr(9)));
