@@ -693,6 +693,11 @@ static bool Pdf477ApplyPredictor(const std::string& in, long long predictor,
     }
     return false;
 }
+static bool Pdf481IsImageFilter(const std::string& filter);   // 4.81.0 feat_v481_pdfimg.h
+static bool Pdf481ImageFilterToContent(const std::string& filter,
+                                       const std::string& dict,
+                                       const std::string& data, size_t cap,
+                                       std::string& content, std::string& reason);
 static bool Pdf477DecodeStreamData(const std::string& dict, const std::string& raw,
                                    std::string& out, size_t cap) {
     // Filter list: /Filter /Name or /Filter [/A /B]; DecodeParms likewise
@@ -732,7 +737,8 @@ static bool Pdf477DecodeStreamData(const std::string& dict, const std::string& r
         }
     }
     std::string cur = raw;
-    for (const std::string& f : filters) {
+    for (size_t fi = 0; fi < filters.size(); ++fi) {
+        const std::string& f = filters[fi];
         std::string next;
         if (f == "FlateDecode" || f == "Fl") {
             if (!InflateZlib((const BYTE*)cur.data(), cur.size(), next, cap) &&
@@ -798,8 +804,14 @@ static bool Pdf477DecodeStreamData(const std::string& dict, const std::string& r
             // Decryption already happened before filter decoding (see
             // Pdf477DecodedStream); a Crypt filter here is the identity
             // crypt filter or already satisfied. Pass through.
+        } else if (Pdf481IsImageFilter(f)) {   // 4.81.0 CCITT/DCT (+JPX probe, JBIG2 detect)
+            if (fi + 1 != filters.size()) return false;   // image filter must be last
+            std::string reason;
+            if (!Pdf481ImageFilterToContent(f, dict, cur, cap, next, reason))
+                return false;   // corrupt/unsupported: skip just this object
+            cur = next;
         } else {
-            return false;   // DCT/JPX/CCITT/JBIG2 image filters: not decoded
+            return false;
         }
         if (cur.size() > cap) return false;
     }
