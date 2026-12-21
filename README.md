@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0"><img src="https://img.shields.io/badge/release-v4.79.0-blue?style=flat-square" alt="Release v4.79.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.80.0"><img src="https://img.shields.io/badge/release-v4.80.0-blue?style=flat-square" alt="Release v4.80.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -25,24 +25,32 @@
 
 <p align="center"><em>StarDesktop 4.79.0 taskbar pin insertion marker + already-pinned flash (simulated drag state, captured under Wine).</em></p>
 
+![Era themes](screenshots/theme-win95.png)
+![Era themes](screenshots/theme-xp-blue.png)
+![Era themes](screenshots/theme-macos-dark.png)
+
+<p align="center"><em>StarDesktop 4.80.0 era themes: Windows 95 classic, XP Luna Blue, macOS Dark menu bar (simulated bar state, captured under Wine; era fonts/icons substituted by Wine).</em></p>
+
 ---
 
-## Download (`v4.79.0`)
+## Download (`v4.80.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.80.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.79.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
-| [`StarDesktop-Portable-4.79.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
-| [`StarDesktop-Portable-x86-4.79.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
-| [`StarDesktop-AirBridge-Extension-4.79.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.79.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
+| [`StarDesktop-Setup-4.80.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.80.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
+| [`StarDesktop-Portable-4.80.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.80.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
+| [`StarDesktop-Portable-x86-4.80.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.80.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
+| [`StarDesktop-AirBridge-Extension-4.80.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.80.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
 ---
 
 ## Highlights
+
+- **RetroBar + macOS Era Themes (`4.80`):** `:theme win95`, `:theme xp-blue`, `:theme win7`, `:theme macos-dark`... One switch changes layout, bar height/position, font, icon labels, accent and wallpaper together - classic bevelled Start button and opaque labels, Luna orb, Vista/7 Aero glass, or a macOS top menu bar (star glyph, app name, menus, traffic lights) with a magnifying bottom Dock. `:theme default` restores your exact previous layout; per-theme accent, classic sounds toggle, and text-file import/export included. StarDesktop surfaces only - other apps' windows are not rethemed.
 
 - **Taskbar Drag & Drop, Complete (`4.79`):** Drag files/folders from Explorer (or a desktop icon, or the Drop Shelf) onto **any** taskbar — main or secondary-monitor. Drop on a program to open with it, on a folder to copy into it, on a menu button to add menu items, or on empty space / between buttons to **pin at that exact position** (accent insertion marker while you drag; multi-file drops keep their order and skip duplicates). An already-pinned file flashes its existing button instead of silently doing nothing. Auto-hide bars reveal from their edge strip and stay up while you drag over them; long paths (>260 chars) and Shell IDList items that resolve to a real path work; Start/tray/clock/show-desktop are no-drop controls.
 
