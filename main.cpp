@@ -9614,7 +9614,10 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v468_drop.h"
 #include "feat_v475_search.h"   // 4.75.0: boolean/content/duplicate parity helpers (before UltraSearch window)
 #include "feat_v476_search.h"   // 4.76.0: walk-volume live tail, bulk ops, saved searches
+#include "feat_v482_quantum.h"  // 4.82.0: CAB Quantum decoder (verified)
+#include "feat_v482_ppmd.h"     // 4.82.0: PPMd acceptance fixtures (decoder NOT shipped, returns false)
 #include "feat_v477_formats.h"  // 4.77.0: PDF ObjStm/encrypted, legacy Office, CAB/7z/RAR/TAR/GZ/XZ
+#include "feat_v482_jbig2.h"    // 4.82.0: JBIG2 decoder subset
 #include "feat_v481_pdfimg.h"   // 4.81.0: PDF CCITT/DCT image filters + OCR text
 #include "feat_v477_net.h"      // 4.77.0: FTP/WebDAV search, PDF export, content + central index
 #include "feat_v476_airbridge.h" // 4.76.0: AirBridge-style room/vault/clipboard/chat + drag flyout
@@ -9624,6 +9627,7 @@ static void RoundRectPath(GraphicsPath& p, REAL x, REAL y, REAL w, REAL h, REAL 
 #include "feat_v477_integrate.h" // 4.77.0: content-index/FTP/WebDAV/central commands + result merging
 #include "feat_v481_net2.h"     // 4.81.0: central-index user accounts + Graph PKCE browser sign-in
 #include "feat_v481_index.h"    // 4.81.0: cab/7z/rar entries into content index + USN tail
+#include "feat_v482_repl.h"     // 4.82.0: central-index replication
 #include "feat_v475_dim.h"      // 4.75.0: dim inactive windows immediately (configurable)
 #include "feat_v472_spaces.h"
 
@@ -26177,6 +26181,7 @@ static void ST_ApplyCycle(int tab, int row) {
 }
 #include "feat_v480_themes.h"   // 4.80.0 era themes (before the settings test, which covers them)
 #include "feat_v481_macos.h"    // 4.81.0 macOS menu bar / Genie / Spotlight
+#include "feat_v482_mac2.h"     // 4.82.0 external-restore Genie + --shot
 #include "feat_v479_settings.h"   // 4.79.0: :settingstest - function-test every setting, restore exactly
 static void ST_Run(int tab, int row) {
     if (tab == 4) {           // About: the buttons
@@ -42930,6 +42935,13 @@ static int RunSelfTest() {
         V481NetSelfTest();
         V481AirSelfTest();
         V481MacSelfTest();
+        STAdd(L"4.82.0 Hard leftovers");
+        V482SaslSelfTest();
+        V482QuantumSelfTest();
+        V482Jbig2SelfTest();
+        V482PpmdSelfTest();
+        V482ReplSelfTest();
+        V482Mac2SelfTest();
         // PDF export round-trip through our own PDF extractor.
         UltraRow rr; rr.name = L"PdfExportNeedle477.txt"; rr.dir = L"C:\\Docs";
         rr.fullPath = L"C:\\Docs\\PdfExportNeedle477.txt"; rr.ext = L"txt"; rr.size = 1234;
@@ -43194,6 +43206,7 @@ static void RunDeferredStartup() {
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_inst = hi; g_mainTid = GetCurrentThreadId();
     const wchar_t* cmdLine = GetCommandLineW();
+    { int shotRc = 0; if (Mac482ShotTryCommandLine(cmdLine, &shotRc)) return shotRc; }   // 4.82.0 --shot
     if (wcsstr(cmdLine, L"--self-test") != nullptr) return RunSelfTest();     // before anything else: never touches the shell
     if (wcsstr(cmdLine, L"--probe") != nullptr) return RunProbe();           // the child RunSelfTest starts
     if (wcsstr(cmdLine, L"--airbridge-service") != nullptr) return AirBridge478ServiceMain();  // 4.78.0: opt-in Windows service host (never auto-installed)
@@ -43428,6 +43441,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (RegGetDword(L"TourDone", 0) == 0) ShowTour();     // 4.34.0: the first-run page, once
     GenieInit();                                  // 4.47.0: DWM Genie Minimize & Restore Animation
     MacGenieInit();                               // 4.81.0: mac Genie external-minimize hook
+    Mac482RestoreHookStart();                     // 4.82.0: external-restore reverse Genie
     NotesInit();                                  // 4.20.0: the sticky notes from the last session
     DockLoad();                                   // 4.23.0: every dock's items, size and position from the registry
     DockBuildWindows();                           // one window per dock, and the ones that were on are shown
@@ -43478,6 +43492,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     EvStop();
     IconWorkerStop();
     RevokeDragDrop(g_desktop); RevokeDragDrop(g_taskbar);
+    Mac482RestoreHookStop();   // 4.82.0 (reveals anything concealed)
     MacGenieDone();   // 4.81.0
     GenieDone();
     ShellHookDone();
