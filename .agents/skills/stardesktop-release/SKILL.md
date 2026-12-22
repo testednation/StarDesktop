@@ -10,9 +10,10 @@ description: >-
 - **Workspace**: `C:\Users\Administrator\Documents\StarDesktop`
 - **GitLab remote**: `gitlab` -> `git@gitlab.com:ibay770/stardesktop.git` (web: `https://gitlab.com/ibay770/stardesktop`)
 - **Version source of truth**: `version.h` (`MS_VER_MAJOR`, `MS_VER_MINOR`, `MS_VER_PATCH`, `MS_VER_STR`, `MS_VER_WSTR`)
-- **MSVC toolset**: `C:\BuildTools\VC\Tools\MSVC\<newest>` (e.g., `14.52.37025`)
+- **MSVC toolset**: `C:\BuildTools\VC\Tools\MSVC\<newest>` (e.g., `14.52.37025`); fallback to **MinGW-w64 (`w64devkit`)**: `C:\tools\w64devkit\bin\g++.exe` (x64) + `C:\tools\w64devkit-x86\bin\g++.exe` (x86) with `-std=c++20 -fcoroutines -include version -include mingw-compat.h -O1 -s -Wa,-mbig-obj -fpermissive -municode` (build x64 and x86 sequentially to avoid peak RAM contention, and keep `#pragma GCC optimize("O0")` around `RunSelfTestRender`..`RunSelfTest`).
 - **Windows SDK 10**: check `C:\Program Files (x86)\Windows Kits\10` first; fallback to `C:\Windows.old\Program Files (x86)\Windows Kits\10` (`10.0.26100.0`)
-- **Inno Setup 6/7**: check `C:\Program Files\Inno Setup 7\ISCC.exe` / `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`; fallback to `C:\Windows.old\Program Files (x86)\Inno Setup 6\ISCC.exe`
+- **Inno Setup 6/7**: check `C:\tools\InnoSetup\ISCC.exe`, `C:\Program Files\Inno Setup 7\ISCC.exe`, `C:\Program Files (x86)\Inno Setup 6\ISCC.exe`; fallback to `C:\Windows.old\Program Files (x86)\Inno Setup 6\ISCC.exe`
+- **Local silent in-place upgrade**: `Start-Process "dist\StarDesktop-Setup-<ver>.exe" -ArgumentList "/VERYSILENT","/NORESTART" -Wait` cleanly closes running shell + watchdog, replaces `C:\Program Files\StarDesktop\StarDesktop.exe` preserving HKCU/`%LOCALAPPDATA%\StarDesktop`, and relaunches.
 - **GitLab SSH key**: if `~/.ssh/id_ed25519` is absent, use `C:/Windows.old/Users/Administrator/.ssh/id_ed25519_gitlab` via `GIT_SSH_COMMAND` (always pass `-c safe.directory=C:/Users/Administrator/Documents/StarDesktop` if git reports dubious ownership).
 - **Helium MCP (`helium`)**: `@playwright/mcp` v0.0.87 connected to Helium CDP (`http://127.0.0.1:9222`) using persistent GitLab-signed-in profile `C:\Users\Administrator\AppData\Local\imput\Helium\McpProfile`.
 
