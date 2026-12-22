@@ -2982,7 +2982,9 @@ static bool Idx478ParseTarget(const std::string& target, std::string& path,
     path = q == std::string::npos ? target : target.substr(0, q);
     if (path != "/index/search" && path != "/index/ping" && path != "/admin" &&
         path != "/admin/rotate" &&
-        path != "/admin/users/add" && path != "/admin/users/revoke")
+        path != "/admin/users/add" && path != "/admin/users/revoke" &&
+        path != "/index/repl/delta" && path != "/index/repl/snapshot" &&
+        path != "/index/repl/push")
         return false;
     if (q == std::string::npos) return true;
     std::string qs = target.substr(q + 1);
@@ -3133,6 +3135,14 @@ enum class Idx481Auth : int { Deny, Master, User };   // 4.81.0 feat_v481_net2.h
 static Idx481Auth Idx481Authorize(const std::string&,
     const std::wstring&, const std::string&, std::wstring*);
 static std::string Net481BearerToken(const std::string&);
+static bool Repl482HttpPath(const std::string&);   // 4.82.0 replication
+#define SD482_REPLAUTH_DEFINED
+enum class Repl482Auth : int { Deny, Master, Repl };
+static Repl482Auth Repl482AuthorizeHttp(const std::string&,
+    const std::wstring&);
+static bool Repl482HandleHttp(const std::string&, const std::string&,
+    const std::string&, const std::string&,
+    const std::function<bool(const char*, size_t)>&);
 static std::string Idx481AdminHtmlWithUsers(const std::wstring&,
     int, bool, bool, const std::wstring&,
     const std::vector<Idx478ClientSeen>&, const std::wstring&);
@@ -3187,7 +3197,9 @@ static void Idx478HandleConnection(const Idx478RecvFn& recvFn,
         size_t at = headLower.find("content-length:");
         if (at != std::string::npos)
             cl = (size_t)atol(headLower.c_str() + at + 15);
-        if (cl > 65536) cl = 65536;
+        size_t clCap = path == "/index/repl/push"   // 4.82.0
+                           ? 40u * 1024 * 1024 : 65536;
+        if (cl > clCap) cl = clCap;
         while (body.size() < cl) {
             int n = recvFn(tmp, sizeof(tmp));
             if (n <= 0) break;
@@ -3214,8 +3226,17 @@ static void Idx478HandleConnection(const Idx478RecvFn& recvFn,
     LeaveCriticalSection(&g_idx477Cs);
     if (token.empty()) token = Net481BearerToken(req);   // 4.81.0 Bearer alternative
     std::wstring authUser;
-    if (Idx481Authorize(token, expectToken, path, &authUser) == Idx481Auth::Deny) {
+    bool authed = Repl482HttpPath(path)   // 4.82.0 replication scope
+        ? Repl482AuthorizeHttp(token, expectToken) != Repl482Auth::Deny
+        : Idx481Authorize(token, expectToken, path, &authUser) !=
+              Idx481Auth::Deny;
+    if (!authed) {
         Idx478SendJson(sendFn, 401, "{\"ok\":false,\"error\":\"bad token\"}");
+        return;
+    }
+    if (Repl482HttpPath(path)) {
+        Idx478NoteClient(ip, "repl");
+        Repl482HandleHttp(path, method, target, body, sendFn);
         return;
     }
     if (path == "/index/ping") {
