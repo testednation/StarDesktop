@@ -11,7 +11,7 @@
 
 <p align="center">
   <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1"><img src="https://img.shields.io/badge/release-v4.82.1-blue?style=flat-square" alt="Release v4.82.1"></a>
-  <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
+  <img src="https://img.shields.io/badge/platform-Windows%20XP%20SP3%20%E2%80%93%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows XP SP3 to 11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green?style=flat-square" alt="MIT License"></a>
@@ -45,10 +45,11 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.82.1.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
-| [`StarDesktop-Portable-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
-| [`StarDesktop-Portable-x86-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
-| [`StarDesktop-AirBridge-Extension-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
+| [`StarDesktop-Setup-4.82.1.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `19db1258dae3c177bcd56853d5f990d1309c95a954fdb0c763e43b5813551164` |
+| [`StarDesktop-Portable-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `cf6e14815519fb0801e7beaac7324e80798da6c0f656a31270b97ced862a5e36` |
+| [`StarDesktop-Portable-x86-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386, Windows Vista–11) | `aaa76b2e3db8459371d8976eecfafe6c639f6c153725b84bf875c8c15cfd75c3` |
+| [`StarDesktop-XP-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Windows XP SP3 32-bit portable edition (`StarDesktopXP.exe`, PE32 i386, subsystem `5.01`, zero static Vista+ DLL/API imports) | `844983485cc204d55934f09f3a1b49846ab269428eb362de3e4c86e191c78601` |
+| [`StarDesktop-AirBridge-Extension-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `0fa82af5878450660dbe0798332a46d53ee945574965e6d88ba8bdff5b6dc25f` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -56,7 +57,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 
 ## Highlights
 
-- **Crash, Hang & Flicker Hardening (`4.82.1`):** Fixed the startup `0xC0000005` crash loop (`g_taskCs` entered by `BarRender`/`SecRender` before deferred `RegisterTaskbarListCOM()` — replaced with static `SRWLOCK g_taskLock`), fixed 17 racy/uninitialized lazy `CRITICAL_SECTION`s via 3-state `EnsureCsOnce`, resolved an AirBridge AB-BA deadlock and WebSocket TLS UAF, fixed external-restore Genie iterator invalidation & integrity-level buffer sizing, fixed `SnipPaint` out-of-bounds vector access and GDI+ shutdown guards, removed 30-second UI-thread hang vectors (`IsHungAppWindow`, `ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`, async `LocationAllowAll`), and eliminated 20+ flicker/flash sources (chevron hover loop, floating widget present-skip, Quick Settings `WM_APP_BRIGHT` churn, Spotlight `WS_CLIPCHILDREN`, pre-paint before `UpdateLayeredWindow`/`AnimShow`, Launchpad & Space HUD animation flashes, Aero Peek vs Dim-inactive fight, Dock/SecBar/Loupe/Prompt/PinImg flicker).
+- **Crash, Hang, Flicker Hardening & Windows XP SP3 Edition (`4.82.1`):** Fixed the startup `0xC0000005` crash loop (`g_taskCs` entered by `BarRender`/`SecRender` before deferred `RegisterTaskbarListCOM()` — replaced with static `SRWLOCK g_taskLock`), fixed 17 racy/uninitialized lazy `CRITICAL_SECTION`s via 3-state `EnsureCsOnce`, resolved an AirBridge AB-BA deadlock and WebSocket TLS UAF, fixed external-restore Genie iterator invalidation & integrity-level buffer sizing, fixed `SnipPaint` out-of-bounds vector access and GDI+ shutdown guards, removed 30-second UI-thread hang vectors (`IsHungAppWindow`, `ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`, async `LocationAllowAll`), eliminated 20+ flicker/flash sources (chevron hover loop, floating widget present-skip, Quick Settings `WM_APP_BRIGHT` churn, Spotlight `WS_CLIPCHILDREN`, pre-paint before `UpdateLayeredWindow`/`AnimShow`, Launchpad & Space HUD animation flashes, Aero Peek vs Dim-inactive fight, Dock/SecBar/Loupe/Prompt/PinImg flicker), and added a dedicated **Windows XP SP3 32-bit edition** (`StarDesktopXP.exe`, PE32 subsystem `5.01`, dynamic XP shims in `xp-compat.h` with zero static Vista+ DLL/API imports) alongside the standalone x86 portable build.
 - **Hard Leftovers (`4.82`):** CAB Quantum archives decode in search + content index (verified byte-exact against cabextract fixtures); central index replication (`:indexserver repl`, off by default, replication-scoped tokens, snapshot/delta + tombstones); JBIG2 PDF images decode (arithmetic symbol/text + generic/MMR subset, feeds OCR; Huffman/refinement/halftone unsupported and counted); external restores reverse-Genie from the Dock; `--shot` simulated screenshots; SASLprep NFKC for AES-256 PDF passwords. Still not shipped, honestly: 7z PPMd (two clean-room attempts not byte-exact vs 7z fixtures), JPX (third-party WIC codec only), compressed RAR (proprietary), PDF R7/AES-GCM.
 - **Partial Rows Closed (`4.81`):** macOS menu bar menus actually work (star/app/File/Edit/View/Window/Help), Genie minimize warps a snapshot into the Dock, Spotlight pill search in mac themes; PDF CCITT/DCT image streams decode and OCR via Windows OCR when available; cab/7z/rar entries extract into the content index with a USN journal tail on NTFS; central index gains per-user tokens (`:indexserver users`, /admin); Graph sign-in via browser PKCE (`:graphsearch auth browser`); AirBridge extension pairings survive restarts and `:airbridge service refresh` applies settings live. Honest limits in `docs/search-parity.md` / `docs/airbridge.md`.
 
@@ -179,12 +180,13 @@ Every `Win+<key>` shortcut (except fixed system chords) is rebindable in **Setti
 
 ## Building from Source
 
-Requirements: Windows 10/11, Visual Studio Build Tools (MSVC), and the Windows 10/11 SDK. Optional: Inno Setup 6/7 for the installer.
+Requirements: Windows 10/11 with Visual Studio Build Tools (MSVC) + Windows 10/11 SDK, or MinGW-w64 (`w64devkit` x64/x86). Optional: Inno Setup 6/7 for the installer.
 
 ```cmd
 build-all.bat        # Full release: x64 + x86 + Inno Setup installer + portable ZIP + self-test
 build.bat            # 64-bit build -> StarDesktop.exe
 build32.bat          # 32-bit build -> StarDesktop32.exe
+build-xp.bat         # Windows XP SP3 32-bit edition (PE32 subsystem 5.01, w64devkit-x86) -> StarDesktopXP.exe
 build-pe.bat         # WinPE edition -> StarDesktopPE.exe + StarDesktopPE32.exe
 build-installer.bat  # Inno Setup installer -> dist\StarDesktop-Setup-<ver>.exe
 build-portable.bat   # Portable ZIP -> dist\StarDesktop-Portable-<ver>.zip
@@ -196,7 +198,7 @@ build-portable.bat   # Portable ZIP -> dist\StarDesktop-Portable-<ver>.zip
 StarDesktop.exe --self-test
 ```
 
-Runs headless unit, layout, Win32 functional, watchdog, and 48 visual GDI+ render passes without modifying your active desktop session, writing `selftest.log` and returning exit code `0` on pass.
+Runs headless unit, layout, Win32 functional, watchdog, and 50 visual GDI+ render passes without modifying your active desktop session, writing `selftest.log` and returning exit code `0` on pass.
 
 ---
 

@@ -72,12 +72,16 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #include <set>
 #include <functional>
 
+#ifndef STAR_XP
 #define _SILENCE_EXPERIMENTAL_COROUTINE_DEPRECATION_WARNINGS
 #include <winrt/base.h>
 #include <winrt/Windows.Foundation.h>
 #include <winrt/Windows.Foundation.Collections.h>
 #include <winrt/Windows.Media.Control.h>
 #include <winrt/Windows.Storage.Streams.h>
+#else
+#include "xp-compat.h"
+#endif
 
 #include "version.h"
 
@@ -93,7 +97,9 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "uuid.lib")
 #pragma comment(lib, "comdlg32.lib")
+#ifndef STAR_XP
 #pragma comment(lib, "dwmapi.lib")
+#endif
 #ifndef STAR_PE
 #pragma comment(lib, "comctl32.lib")
 #endif
@@ -101,7 +107,7 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 #pragma comment(lib, "iphlpapi.lib")
 #pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "advapi32.lib")
-#ifndef STAR_PE
+#if !defined(STAR_PE) && !defined(STAR_XP)
 #pragma comment(lib, "wlanapi.lib")
 #endif
 #pragma comment(lib, "urlmon.lib")
@@ -116,7 +122,7 @@ static void SmoothScrollReset();   // 4.55.0: forward declaration (used by early
 // resolved lazily: the shell starts on any PE, Wi-Fi reports unavailable when
 // wlanapi.dll is absent, and the thumbnail-toolbar bitmap fallback is skipped
 // when comctl32.dll is absent. On a full Windows host these forward normally.
-#ifdef STAR_PE
+#if defined(STAR_PE) || defined(STAR_XP)
 
 static HMODULE g_sdPeWlan   = nullptr;
 static HMODULE g_sdPeComctl = nullptr;
@@ -197,7 +203,7 @@ static BOOL SdPeImageListDraw(void* himl, int i, HDC hdc, int x, int y, UINT fSt
     return f ? f(himl, i, hdc, x, y, fStyle) : FALSE;
 }
 
-#endif // STAR_PE
+#endif // STAR_PE || STAR_XP
 
 using namespace Gdiplus;
 
@@ -16741,6 +16747,17 @@ static void SmtcMediaSeek(int sec) {
 }
 
 static DWORD WINAPI SmtcThread(LPVOID) {
+#ifdef STAR_XP
+    for (;;) {
+        if (InterlockedCompareExchange(&g_smtcNeeded, 0, 0) == 0) {
+            WaitForSingleObject(g_smtcWakeEvent, INFINITE);
+            continue;
+        }
+        int cmd = InterlockedExchange(&g_smtcPendingCmd, 0);
+        if (cmd > 0) SmtcFallbackCommand(cmd);
+        WaitForSingleObject(g_smtcWakeEvent, 2000);
+    }
+#else
     winrt::init_apartment();
     winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionManager mgr = nullptr;
     for (;;) {
@@ -16861,6 +16878,7 @@ static DWORD WINAPI SmtcThread(LPVOID) {
         }
         WaitForSingleObject(g_smtcWakeEvent, 2000);
     }
+#endif
 }
 
 static bool CwHasMedia();
@@ -23225,7 +23243,7 @@ static LRESULT CALLBACK ThumbProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (btn.hIcon) {
                         DrawIconEx(mem, ix, iy, btn.hIcon, 16, 16, 0, nullptr, DI_NORMAL);
                     } else if (himl && (btn.dwMask & THB_BITMAP)) {
-#ifdef STAR_PE
+#if defined(STAR_PE) || defined(STAR_XP)
                         SdPeImageListDraw(himl, btn.iBitmap, mem, ix, iy, ILD_TRANSPARENT);
 #else
                         ImageList_Draw(himl, btn.iBitmap, mem, ix, iy, ILD_TRANSPARENT);
