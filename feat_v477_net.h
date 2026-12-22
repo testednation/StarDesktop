@@ -3035,7 +3035,11 @@ static std::function<std::wstring()> g_idx478RotateCb;
 static std::wstring g_idx478Fingerprint;
 static int g_idx478TlsPort = 0;
 static std::vector<Idx478ClientSeen> g_idx478Clients;
+static void Idx477EnsureCs() {
+    EnsureCsOnce(&g_idx477CsInit, &g_idx477Cs);
+}
 static void Idx478NoteClient(const std::string& ip, const char* kind) {
+    Idx477EnsureCs();
     EnterCriticalSection(&g_idx477Cs);
     std::wstring wip = Net477DecodeRemote(ip);
     for (auto& c : g_idx478Clients) {
@@ -3054,10 +3058,6 @@ static void Idx478NoteClient(const std::string& ip, const char* kind) {
         g_idx478Clients.push_back(c);
     }
     LeaveCriticalSection(&g_idx477Cs);
-}
-static void Idx477EnsureCs() {
-    if (InterlockedCompareExchange(&g_idx477CsInit, 1, 0) == 0)
-        InitializeCriticalSection(&g_idx477Cs);
 }
 static bool Idx477ServerRunning() {
     return InterlockedCompareExchange(&g_idx477Running, 0, 0) != 0;

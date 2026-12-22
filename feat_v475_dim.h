@@ -38,6 +38,7 @@ static std::vector<DimWinState> g_dimWins;
 static HWND g_dimWinMsgWnd = nullptr;    // message-only window owning the timers
 static HWINEVENTHOOK g_dimWinHook = nullptr;
 static bool g_dimWinLoaded = false;
+static bool g_dimWinPausedByPeek = false; // 4.82.1: pause dim sweep while Aero Peek owns foreign window alpha
 
 static const wchar_t* CLS_DIMWIN = L"StarDesktopDimWindows";
 
@@ -207,7 +208,7 @@ static void DimWinRestoreExact(DimWinState& s) {
         LONG_PTR ex = GetWindowLongPtrW(s.w, GWL_EXSTYLE);
         SetWindowLongPtrW(s.w, GWL_EXSTYLE, ex & ~WS_EX_LAYERED);
         SetWindowPos(s.w, nullptr, 0, 0, 0, 0,
-                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_ASYNCWINDOWPOS);
         s.addedLayer = false;
     } else if (s.origFlags) {
         SetLayeredWindowAttributes(s.w, s.origKey, s.origAlpha, s.origFlags);
@@ -290,7 +291,7 @@ static BOOL CALLBACK DimWinEnumProc(HWND w, LPARAM lp) {
 // prune dead windows. Runs on the UI thread (hook + 1 s sweep timer).
 static void DimWinSweep() {
     DimWinLoadSettings();
-    if (!g_dimWinOn) return;
+    if (!g_dimWinOn || g_dimWinPausedByPeek) return;
     HWND fg = GetForegroundWindow();
     HWND fgRoot = fg ? GetAncestor(fg, GA_ROOT) : nullptr;
     ULONGLONG now = GetTickCount64();

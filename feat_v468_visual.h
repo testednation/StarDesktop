@@ -536,14 +536,19 @@ static LRESULT CALLBACK ZoomLoupeProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == 1) {
             if (!g_zoomFrozen) {
-                POINT p; GetCursorPos(&p); g_zoomPt = p;
+                POINT p; GetCursorPos(&p);
                 int lw = 220, lh = 250;
                 int nx = p.x + 24, ny = p.y + 24;
                 if (nx + lw > g_scrW) nx = p.x - lw - 24;
                 if (ny + lh > g_scrH) ny = p.y - lh - 24;
-                SetWindowPos(h, HWND_TOPMOST, nx, ny, lw, lh, SWP_NOACTIVATE);
+                if (p.x != g_zoomPt.x || p.y != g_zoomPt.y) {
+                    g_zoomPt = p;
+                    RECT cur = {}; GetWindowRect(h, &cur);
+                    if (cur.left != nx || cur.top != ny || cur.right - cur.left != lw || cur.bottom - cur.top != lh)
+                        SetWindowPos(h, HWND_TOPMOST, nx, ny, lw, lh, SWP_NOACTIVATE);
+                }
+                InvalidateRect(h, nullptr, FALSE);
             }
-            InvalidateRect(h, nullptr, FALSE);
         }
         return 0;
     case WM_MOUSEWHEEL: {

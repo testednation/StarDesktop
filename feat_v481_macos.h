@@ -689,12 +689,14 @@ static HBITMAP MacMakeDib(int w, int h, void** bits) {
 // labelled in the header). Blank/black results (elevated, DRM, already
 // iconic) are rejected so the caller falls back to a plain minimize.
 static HBITMAP MacSnapshotWindow(HWND w, const RECT& wr, int* outW, int* outH) {
+    if (!w || !IsWindow(w) || IsHungAppWindow(w)) return nullptr;
     int ww = wr.right - wr.left, wh = wr.bottom - wr.top;
     if (ww < 80 || wh < 60 || ww > 8192 || wh > 8192) return nullptr;
     void* bits = nullptr;
     HBITMAP dib = MacMakeDib(ww, wh, &bits);
     if (!dib || !bits) { if (dib) DeleteObject(dib); return nullptr; }
     HDC dc = CreateCompatibleDC(nullptr);
+    if (!dc) { DeleteObject(dib); return nullptr; }
     HGDIOBJ old = SelectObject(dc, dib);
     bool ok = PrintWindow(w, dc, PW_RENDERFULLCONTENT) != FALSE;
     if (!ok) {
@@ -728,6 +730,12 @@ static void MacSnapCacheStore(HWND w, HBITMAP snap, int sw, int sh, const RECT& 
     HBITMAP copy = MacMakeDib(cw, ch, &bits);
     if (!copy) return;
     HDC sdc = CreateCompatibleDC(nullptr), ddc = CreateCompatibleDC(nullptr);
+    if (!sdc || !ddc) {
+        if (sdc) DeleteDC(sdc);
+        if (ddc) DeleteDC(ddc);
+        DeleteObject(copy);
+        return;
+    }
     HGDIOBJ so = SelectObject(sdc, snap), do_ = SelectObject(ddc, copy);
     SetStretchBltMode(ddc, HALFTONE);
     StretchBlt(ddc, 0, 0, cw, ch, sdc, 0, 0, sw, sh, SRCCOPY);
@@ -811,6 +819,7 @@ static void MacGenieRender(double t) {
     ReleaseDC(nullptr, scr);
 }
 static LRESULT CALLBACK MacGenieProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) return 1;
     if (m == WM_TIMER && w == 1) {
         if (!g_macGenie.active) { KillTimer(h, 1); return 0; }
         double t = (double)(GetTickCount64() - g_macGenie.t0) / (double)g_macGenie.ms;
@@ -850,10 +859,12 @@ static bool MacGenieStart(HWND target, bool minimizing, HBITMAP snap, int sw, in
     if (!a.dib || !a.dibBits) { MacGenieFreeFrame(); return false; }
     a.dibW = uw; a.dibH = uh;
     a.dibDC = CreateCompatibleDC(nullptr);
+    if (!a.dibDC) { MacGenieFreeFrame(); return false; }
     SelectObject(a.dibDC, a.dib);
     a.active = true;
-    SetWindowPos(a.wnd, HWND_TOPMOST, uni.left, uni.top, uw, uh, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    // 4.82.1: paint frame 0 via ULW_ALPHA BEFORE showing so a reused Genie window never flashes the previous animation
     MacGenieRender(0.0);
+    SetWindowPos(a.wnd, HWND_TOPMOST, uni.left, uni.top, uw, uh, SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
     SetTimer(a.wnd, 1, 16, nullptr);                                        // ~60 fps; render skips unchanged t
     return true;
 }
@@ -968,14 +979,19 @@ static void MacSpotLayoutWindow() {
     if (!g_macSpot.wnd) return;
     MacSpotGeom g = MacSpotLayout(g_scrW, g_scrH, MacSpotDisplayRows(), MacSpotScalePct());
     int w = g.win.right - g.win.left, h = g.win.bottom - g.win.top;
-    SetWindowPos(g_macSpot.wnd, HWND_TOPMOST, g.win.left, g.win.top, w, h, SWP_NOACTIVATE);
-    int r = Sc(18);
-    HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
-    if (rgn) SetWindowRgn(g_macSpot.wnd, rgn, TRUE);                        // system owns the region now
-    if (g_macSpot.edit) {
-        int eh = Sc(32);
-        SetWindowPos(g_macSpot.edit, nullptr, Sc(54), (g.pillH - eh) / 2, w - Sc(54) - Sc(18), eh,
-                     SWP_NOZORDER | SWP_NOACTIVATE);
+    RECT cur = {}; GetWindowRect(g_macSpot.wnd, &cur);
+    bool moved = cur.left != g.win.left || cur.top != g.win.top ||
+                 (cur.right - cur.left) != w || (cur.bottom - cur.top) != h;
+    if (moved) {
+        SetWindowPos(g_macSpot.wnd, HWND_TOPMOST, g.win.left, g.win.top, w, h, SWP_NOACTIVATE | SWP_NOREDRAW);
+        int r = Sc(18);
+        HRGN rgn = CreateRoundRectRgn(0, 0, w + 1, h + 1, r * 2, r * 2);
+        if (rgn) SetWindowRgn(g_macSpot.wnd, rgn, FALSE);                   // system owns the region now
+        if (g_macSpot.edit) {
+            int eh = Sc(32);
+            SetWindowPos(g_macSpot.edit, nullptr, Sc(54), (g.pillH - eh) / 2, w - Sc(54) - Sc(18), eh,
+                         SWP_NOZORDER | SWP_NOACTIVATE);
+        }
     }
     InvalidateRect(g_macSpot.wnd, nullptr, FALSE);
 }
@@ -1038,8 +1054,14 @@ static void MacSpotPaint(HWND h) {
     PAINTSTRUCT ps;
     HDC dc = BeginPaint(h, &ps);
     RECT r; GetClientRect(h, &r);
+    if (r.right <= 0 || r.bottom <= 0) { EndPaint(h, &ps); return; }
     HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, r.right, r.bottom);
+    HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, r.right, r.bottom) : nullptr;
+    if (!mem || !bmp) {
+        if (bmp) DeleteObject(bmp);
+        if (mem) DeleteDC(mem);
+        EndPaint(h, &ps); return;
+    }
     HGDIOBJ old = SelectObject(mem, bmp);
     {
         Graphics g(mem);
@@ -1136,11 +1158,11 @@ static bool MacSpotEnsureWindow() {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW); wc.lpszClassName = CLS_MACSPOT;
     RegisterClassExW(&wc);
     g_macSpot.wnd = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TOOLWINDOW, CLS_MACSPOT, L"Spotlight",
-                                    WS_POPUP, 0, 0, 680, 64, nullptr, nullptr, g_inst, nullptr);
+                                    WS_POPUP | WS_CLIPCHILDREN, 0, 0, 680, 64, nullptr, nullptr, g_inst, nullptr);
     if (!g_macSpot.wnd) return false;
     g_macSpot.edit = CreateWindowExW(0, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL,
                                      0, 0, 100, 32, g_macSpot.wnd, (HMENU)1, g_inst, nullptr);
-    if (!g_macSpot.edit) return false;
+    if (!g_macSpot.edit) { DestroyWindow(g_macSpot.wnd); g_macSpot.wnd = nullptr; return false; }
     HFONT font = CreateFontW(-Sc(20), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                              OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                              DEFAULT_PITCH | FF_DONTCARE,

@@ -31,11 +31,15 @@ static HWND g_barDropActiveBar = nullptr;   // bar a drag is currently over (aut
 static bool g_dropInternal = false;         // preview came from a desktop-icon drag, not OLE
 
 static void DropPreviewSet(HWND bar, int btn, int insertPin, int insertX, int flashPin) {
+    ULONGLONG now = GetTickCount64();
+    int nextFlash = g_dropFlashPin;
+    ULONGLONG nextUntil = g_dropFlashUntil;
+    if (flashPin >= 0) { nextFlash = flashPin; nextUntil = now + 350; }
+    else if (nextFlash >= 0 && now >= nextUntil) nextFlash = -1;
     bool changed = bar != g_dropBar || btn != g_dropBtn || insertPin != g_dropInsertPin ||
-                   insertX != g_dropInsertX || flashPin != g_dropFlashPin;
+                   insertX != g_dropInsertX || nextFlash != g_dropFlashPin;
     g_dropBar = bar; g_dropBtn = btn; g_dropInsertPin = insertPin; g_dropInsertX = insertX;
-    if (flashPin >= 0) { g_dropFlashPin = flashPin; g_dropFlashUntil = GetTickCount64() + 350; }
-    else if (g_dropFlashPin >= 0 && GetTickCount64() >= g_dropFlashUntil) g_dropFlashPin = -1;
+    g_dropFlashPin = nextFlash; g_dropFlashUntil = nextUntil;
     if (changed) InvalidateBar();
 }
 static void DropPreviewClear() {

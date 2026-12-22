@@ -25,10 +25,19 @@ static unsigned long long FlickerHashBytes(const unsigned char* p, size_t n) {
     unsigned long long h = 1469598103934665603ull;              // FNV-1a 64
     if (!p) return h;
     // Sample stride for large buffers: full hash up to 1 MB, then every
-    // 4th byte plus head/tail blocks (a changed pixel cluster still flips it;
-    // identical buffers always hash identical, which is the skip condition).
-    size_t step = n > (1u << 20) ? 4 : 1;
-    for (size_t i = 0; i < n; i += step) { h ^= p[i]; h *= 1099511628211ull; }
+    // 4th 32-bit pixel (all 4 BGRA bytes per sampled pixel so R/G/A-only
+    // changes on 4K bars still flip the hash, never Blue-channel-only).
+    if (n <= (1u << 20)) {
+        for (size_t i = 0; i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    } else {
+        for (size_t i = 0; i + 4 <= n; i += 16) {
+            h ^= p[i];     h *= 1099511628211ull;
+            h ^= p[i + 1]; h *= 1099511628211ull;
+            h ^= p[i + 2]; h *= 1099511628211ull;
+            h ^= p[i + 3]; h *= 1099511628211ull;
+        }
+        for (size_t i = (n >= 16 ? n - 16 : 0); i < n; ++i) { h ^= p[i]; h *= 1099511628211ull; }
+    }
     h ^= (unsigned long long)n; h *= 1099511628211ull;
     return h;
 }
@@ -169,6 +178,14 @@ static bool SelfTest4781Flicker(std::wstring& detail) {
     ok = ok && !FlickerAlphaShouldApply(191, 191, true);
     ok = ok && FlickerAlphaShouldApply(191, 255, true);
     ok = ok && FlickerAlphaShouldApply(191, 191, false);
+    // 4.82.1: >1MB DIBs must still hash R/G/A channels (not Blue-channel-only stride)
+    {
+        std::vector<unsigned char> big(1200000, 0x22);
+        unsigned long long h1 = FlickerHashBytes(big.data(), big.size());
+        big[16 + 2] ^= 0x55;   // Red channel of pixel 4
+        unsigned long long h2 = FlickerHashBytes(big.data(), big.size());
+        ok = ok && (h1 != h2);
+    }
     detail = ok ? L"hash/present-skip/rate/rect/alpha guards ok" : L"FAILED";
     return ok;
 }

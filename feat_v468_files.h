@@ -44,6 +44,7 @@ struct ShelfDataObject : public IDataObject {
         HGLOBAL hg = GlobalAlloc(GHND | GMEM_SHARE, sizeof(DROPFILES) + chars * sizeof(wchar_t));
         if (!hg) return E_OUTOFMEMORY;
         BYTE* p = (BYTE*)GlobalLock(hg);
+        if (!p) { GlobalFree(hg); return E_OUTOFMEMORY; }
         DROPFILES* df = (DROPFILES*)p;
         df->pFiles = sizeof(DROPFILES); df->fWide = TRUE;
         wchar_t* dst = (wchar_t*)(p + sizeof(DROPFILES));

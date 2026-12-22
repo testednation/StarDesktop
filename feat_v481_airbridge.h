@@ -761,7 +761,7 @@ static void Ab481PureSelfTest(int& checks, int& fails) {
 static void STCheck(bool ok, const std::wstring& what, const std::wstring& detail);
 static void STAdd(const std::wstring& s);
 
-static CRITICAL_SECTION g_ab481Cs; static bool g_ab481CsInit = false;
+static CRITICAL_SECTION g_ab481Cs; static volatile LONG g_ab481CsInit = 0;
 static std::vector<Ab481ExtRec> g_ab481Store;
 static bool g_ab481Loaded = false;
 static bool g_ab481Dirty = false;             // lastUsed newer than registry
@@ -769,7 +769,7 @@ static std::string g_ab481StoreHash;          // hash of lines as last read/writ
 static ULONGLONG g_ab481LastSaveTick = 0;
 static long long g_ab481ExpiryDays = 30;      // AbExtTokenDays, 0 = never
 static void Ab481EnsureCs() {
-    if (!g_ab481CsInit) { InitializeCriticalSection(&g_ab481Cs); g_ab481CsInit = true; }
+    EnsureCsOnce(&g_ab481CsInit, &g_ab481Cs);
 }
 static std::vector<std::string> Ab481ReadStoreLines() {
     std::vector<std::wstring> linesW = Ab478ServiceMode()

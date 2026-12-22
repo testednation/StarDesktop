@@ -612,7 +612,7 @@ static DWORD Mac482OwnIntegrityRid() {
     if (rid) return rid;
     HANDLE tok = nullptr;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-        BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + sizeof(DWORD)] = {};
+        BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE] = {};
         DWORD need = 0;
         if (GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof(buf), &need)) {
             TOKEN_MANDATORY_LABEL* label = (TOKEN_MANDATORY_LABEL*)buf;
@@ -632,7 +632,7 @@ static bool Mac482ElevatedOrUnknown(HWND w) {
     HANDLE tok = nullptr;
     bool unknown = true;
     if (OpenProcessToken(proc, TOKEN_QUERY, &tok)) {
-        BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + sizeof(DWORD)] = {};
+        BYTE buf[sizeof(TOKEN_MANDATORY_LABEL) + SECURITY_MAX_SID_SIZE] = {};
         DWORD need = 0;
         if (GetTokenInformation(tok, TokenIntegrityLevel, buf, sizeof(buf), &need)) {
             TOKEN_MANDATORY_LABEL* label = (TOKEN_MANDATORY_LABEL*)buf;
@@ -780,9 +780,14 @@ static bool Mac482BeginExternalRestore(HWND w) {
     if (GetWindowRect(w, &cur) && cur.right - cur.left >= 80 && cur.bottom - cur.top >= 60 &&
         !IsIconic(w))
         src = cur;                                     // restored size/pos wins over minimize-time rect
-    if (!Mac482Conceal(w, wasForeground)) return false;   // plain restore stands
+    // 4.82.1: extract & erase snapshot BEFORE Mac482Conceal (ShowWindow pumps messages and could invalidate `it`)
     MacSnapCache snap = it->second;
     g_macSnapCache.erase(it);                          // consumed, like MacRestoreWindow
+    if (!Mac482Conceal(w, wasForeground)) {            // plain restore stands
+        if (g_macSnapCache.find(w) == g_macSnapCache.end()) g_macSnapCache[w] = snap;
+        else if (snap.bmp) DeleteObject(snap.bmp);
+        return false;
+    }
     RECT dst = MacGenieTargetRect(w, src);
     if (!MacGenieStart(w, false, snap.bmp, snap.w, snap.h, src, dst)) {
         Mac482RevealNow(true);                         // warp refused: reveal + focus at once

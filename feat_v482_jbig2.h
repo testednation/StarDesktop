@@ -877,6 +877,8 @@ struct Decoder {
         for (uint32_t ref : refs) {
             auto it = symbolDicts.find(ref);
             if (it == symbolDicts.end()) continue;
+            if (syms.size() + it->second.size() > 1000000)
+                ThrowCorrupt("text region symbol count too large");
             for (const Bitmap& b : it->second) syms.push_back(&b);
         }
         if (numInstances > 0 && syms.empty())
@@ -971,6 +973,7 @@ struct Decoder {
         auto escape = [&](int kind, int64_t low) {
             int prefixLen = (int)br.ReadBits(htps);
             int rangeLen = (int)br.ReadBits(htrs);
+            if (rangeLen > 32) ThrowCorrupt("Huffman escape range length > 32");
             if (prefixLen > 0)
                 table.lines.push_back({prefixLen, rangeLen, low, kind});
         };

@@ -1294,8 +1294,7 @@ static void V482ReplSelfTest() {
 static CRITICAL_SECTION g_repl482Cs;
 static volatile LONG g_repl482CsInit = 0;
 static void Repl482EnsureCs() {
-    if (InterlockedCompareExchange(&g_repl482CsInit, 1, 0) == 0)
-        InitializeCriticalSection(&g_repl482Cs);
+    EnsureCsOnce(&g_repl482CsInit, &g_repl482Cs);
 }
 static Repl482Store g_repl482Store;
 static bool g_repl482Loaded = false;

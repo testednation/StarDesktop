@@ -49,7 +49,7 @@ struct BackBuf {
 // ============================================================================
 struct IconReadyPkg { std::wstring path; HICON icon; };
 static CRITICAL_SECTION g_icWkCs;
-static bool g_icWkInit = false;
+static volatile LONG g_icWkInit = 0;
 static HANDLE g_icWkEvt = nullptr, g_icWkThread = nullptr;
 static volatile LONG g_icWkQuit = 0;
 static std::vector<std::wstring> g_icWkQueue;
@@ -92,7 +92,7 @@ static DWORD WINAPI IconWorkerProc(LPVOID) {
 }
 
 static void IconWorkerStart() {
-    if (!g_icWkInit) { InitializeCriticalSection(&g_icWkCs); g_icWkInit = true; }
+    EnsureCsOnce(&g_icWkInit, &g_icWkCs);
     if (g_icWkThread) return;
     InterlockedExchange(&g_icWkQuit, 0);
     g_icWkEvt = CreateEventW(nullptr, FALSE, FALSE, nullptr);

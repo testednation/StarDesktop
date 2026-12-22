@@ -313,6 +313,17 @@ static const UINT WM_APP_BARPAINT = WM_APP + 31;
 static bool g_barPaintQueued = false;
 static const UINT WM_APP_SECPAINT = WM_APP + 43, WM_APP_SECREBUILD = WM_APP + 44;      // other monitors: repaint a taskbar / rebuild the monitor windows
 static const UINT WM_APP_CWDATA = WM_APP + 50;      // 4.23.0: a custom widget's command finished (wParam = widget index)
+static const UINT WM_APP_REMOTEVOL = WM_APP + 83;   // 4.82.1: marshal RemoteServerThread volume cmds to UI thread
+// 4.82.1: thread-safe 3-state one-time CRITICAL_SECTION initializer (0=uninit, 1=initing, 2=ready)
+static inline void EnsureCsOnce(volatile LONG* state, CRITICAL_SECTION* cs) {
+    if (InterlockedCompareExchange(state, 0, 0) == 2) return;
+    if (InterlockedCompareExchange(state, 1, 0) == 0) {
+        InitializeCriticalSection(cs);
+        InterlockedExchange(state, 2);
+    } else {
+        while (InterlockedCompareExchange(state, 0, 0) != 2) SwitchToThread();
+    }
+}
 #include "feat_v4781_flicker.h"   // 4.78.1: flicker counters / present-skip / :flicker
 static BOOL MsInvalidate(HWND h, const RECT* r, BOOL e) {
     FlickerNoteInvalidate(h, r, e);
@@ -321,6 +332,7 @@ static BOOL MsInvalidate(HWND h, const RECT* r, BOOL e) {
 }
 #define InvalidateRect(h, r, e) MsInvalidate((h), (r), (e))
 static ULONG_PTR g_gdipToken;
+static volatile LONG g_gdipActive = 0;   // 4.82.1: guard GDI+ calls (e.g. SafeBitmapFromFile) when GDI+ is not started
 static HHOOK g_kbHook;
 static HHOOK g_msHook;                                         // 4.20.0: Win+wheel fades the window under the cursor
 static ULONG g_notifyId;
@@ -562,15 +574,15 @@ static void BlameThirdParty(const wchar_t* dll) {
 
 // appends the call stack of ctx as " stack: module+offset ..." : the first `head` frames and the last `tail` frames (the frames
 // near the bottom show who started the work); the first non-Windows module found is returned in blame
-static ULONG_PTR g_walkFrames[6000];
 static int AppendStack(char* line, int cap, const CONTEXT* ctx, int head, int tail, int maxWalk, wchar_t* blame, int blameDepth, int* managed = nullptr) {
+    ULONG_PTR walkFrames[512];
     char at[300]; int total = 0;
-    if (maxWalk > 6000) maxWalk = 6000;
+    if (maxWalk > 512) maxWalk = 512;
     __try {
 #ifdef _WIN64
         CONTEXT c = *ctx;
         for (; total < maxWalk && c.Rip; ++total) {
-            g_walkFrames[total] = (ULONG_PTR)c.Rip;
+            walkFrames[total] = (ULONG_PTR)c.Rip;
             DWORD64 base = 0; PRUNTIME_FUNCTION rf = RtlLookupFunctionEntry(c.Rip, &base, nullptr);
             if (rf) { PVOID hd = nullptr; DWORD64 ef = 0; RtlVirtualUnwind(UNW_FLAG_NHANDLER, base, c.Rip, rf, &c, &hd, &ef, nullptr); }
             else { c.Rip = *(const DWORD64*)c.Rsp; c.Rsp += 8; }
@@ -578,7 +590,7 @@ static int AppendStack(char* line, int cap, const CONTEXT* ctx, int head, int ta
 #else
         ULONG_PTR pc = ctx->Eip, bp = ctx->Ebp, sp = ctx->Esp;          // 32-bit: [ebp] = caller's ebp, [ebp+4] = return address
         for (; total < maxWalk && pc; ++total) {
-            g_walkFrames[total] = pc;
+            walkFrames[total] = pc;
             if (bp < sp || (bp & 3) != 0) break;
             const ULONG_PTR* fr = (const ULONG_PTR*)bp;
             ULONG_PTR next = fr[0]; pc = fr[1];
@@ -590,11 +602,11 @@ static int AppendStack(char* line, int cap, const CONTEXT* ctx, int head, int ta
     int n = (int)strlen(line);
     _snprintf_s(line + n, cap - n, _TRUNCATE, "  frames=%d%s  stack:", total, total >= maxWalk ? "+" : "");
     for (int i = 0; i < total; ++i) {
-        if (blame && !blame[0] && i < blameDepth) IsThirdPartyAddr((const void*)g_walkFrames[i], blame);
+        if (blame && !blame[0] && i < blameDepth) IsThirdPartyAddr((const void*)walkFrames[i], blame);
         if (managed && !*managed) { wchar_t nt[MAX_PATH] = {}; bool jit = false; HMODULE mm = nullptr;
-            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)g_walkFrames[i], &mm)) { MappedImageName((const void*)g_walkFrames[i], nt, MAX_PATH, &jit); if (jit) *managed = 1; } }
+            if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCWSTR)walkFrames[i], &mm)) { MappedImageName((const void*)walkFrames[i], nt, MAX_PATH, &jit); if (jit) *managed = 1; } }
         if (i >= head && i < total - tail) { if (i == head) { n = (int)strlen(line); _snprintf_s(line + n, cap - n, _TRUNCATE, " ...(%d frames)...", total - head - tail); } continue; }
-        FmtAddr(at, sizeof(at), (const void*)g_walkFrames[i]);
+        FmtAddr(at, sizeof(at), (const void*)walkFrames[i]);
         n = (int)strlen(line); _snprintf_s(line + n, cap - n, _TRUNCATE, " %s", at);
     }
     return total;
@@ -1179,7 +1191,7 @@ static void PlaceBar() {
         if (g_autoHide && g_barHidden) { if (IsWindowVisible(g_barBlur)) ShowWindow(g_barBlur, SW_HIDE); }
         else {
             RECT bc = {}; GetWindowRect(g_barBlur, &bc);
-            if (!FlickerRectEq(bc, want))
+            if (!FlickerRectEq(bc, want) || !IsWindowVisible(g_barBlur))
                 SetWindowPos(g_barBlur, g_taskbar, 0, y, g_scrW, TASKBAR_H, SWP_NOACTIVATE | SWP_NOCOPYBITS);
             BarBlurSync();
         }
@@ -2091,7 +2103,14 @@ struct ThumbBtnInfo {
     HIMAGELIST himl = nullptr;
 };
 static std::map<HWND, ThumbBtnInfo> g_taskThumbBtns;
-static CRITICAL_SECTION g_taskCs;
+// 4.82.1: SRWLOCK_INIT is valid from image load through process exit - fixes the 0xC0000005 crash
+// when BarRender/SecRender ran before deferred RegisterTaskbarListCOM() initialized g_taskCs.
+static SRWLOCK g_taskLock = SRWLOCK_INIT;
+struct TaskLockGuard {
+    SRWLOCK* lk;
+    explicit TaskLockGuard(SRWLOCK* l) : lk(l) { AcquireSRWLockExclusive(lk); }
+    ~TaskLockGuard() { ReleaseSRWLockExclusive(lk); }
+};
 static DWORD g_taskbarListRegCookie = 0;
 
 class TaskbarListImpl : public ITaskbarList4 {
@@ -2118,7 +2137,7 @@ public:
     STDMETHODIMP HrInit() override { return S_OK; }
     STDMETHODIMP AddTab(HWND hwnd) override { return S_OK; }
     STDMETHODIMP DeleteTab(HWND hwnd) override {
-        EnterCriticalSection(&g_taskCs);
+        { TaskLockGuard lk(&g_taskLock);
         g_taskProgress.erase(hwnd);
         auto it = g_taskOverlay.find(hwnd);
         if (it != g_taskOverlay.end()) {
@@ -2126,7 +2145,7 @@ public:
             g_taskOverlay.erase(it);
         }
         g_taskThumbBtns.erase(hwnd);
-        LeaveCriticalSection(&g_taskCs);
+        }
         InvalidateBar();
         return S_OK;
     }
@@ -2134,17 +2153,17 @@ public:
     STDMETHODIMP SetActiveAlt(HWND hwnd) override { return S_OK; }
     STDMETHODIMP MarkFullscreenWindow(HWND hwnd, BOOL fFullscreen) override { return S_OK; }
     STDMETHODIMP SetProgressValue(HWND hwnd, ULONGLONG ullCompleted, ULONGLONG ullTotal) override {
-        EnterCriticalSection(&g_taskCs);
+        { TaskLockGuard lk(&g_taskLock);
         g_taskProgress[hwnd].completed = ullCompleted;
         g_taskProgress[hwnd].total = ullTotal;
-        LeaveCriticalSection(&g_taskCs);
+        }
         InvalidateBar();
         return S_OK;
     }
     STDMETHODIMP SetProgressState(HWND hwnd, TBPFLAG tbpFlags) override {
-        EnterCriticalSection(&g_taskCs);
+        { TaskLockGuard lk(&g_taskLock);
         g_taskProgress[hwnd].state = tbpFlags;
-        LeaveCriticalSection(&g_taskCs);
+        }
         InvalidateBar();
         return S_OK;
     }
@@ -2154,15 +2173,15 @@ public:
     STDMETHODIMP SetTabActive(HWND hwndTab, HWND hwndMDI, DWORD dwReserved) override { return S_OK; }
     STDMETHODIMP ThumbBarAddButtons(HWND hwnd, UINT cButtons, LPTHUMBBUTTON pButton) override {
         if (!hwnd || !pButton || cButtons == 0) return E_INVALIDARG;
-        EnterCriticalSection(&g_taskCs);
+        { TaskLockGuard lk(&g_taskLock);
         auto& info = g_taskThumbBtns[hwnd];
         info.buttons.assign(pButton, pButton + cButtons);
-        LeaveCriticalSection(&g_taskCs);
+        }
         return S_OK;
     }
     STDMETHODIMP ThumbBarUpdateButtons(HWND hwnd, UINT cButtons, LPTHUMBBUTTON pButton) override {
         if (!hwnd || !pButton || cButtons == 0) return E_INVALIDARG;
-        EnterCriticalSection(&g_taskCs);
+        { TaskLockGuard lk(&g_taskLock);
         auto it = g_taskThumbBtns.find(hwnd);
         if (it != g_taskThumbBtns.end()) {
             for (UINT i = 0; i < cButtons; ++i) {
@@ -2178,22 +2197,22 @@ public:
                 }
             }
         }
-        LeaveCriticalSection(&g_taskCs);
+        }
         return S_OK;
     }
     STDMETHODIMP ThumbBarSetImageList(HWND hwnd, HIMAGELIST himl) override {
         if (!hwnd) return E_INVALIDARG;
-        EnterCriticalSection(&g_taskCs);
+        { TaskLockGuard lk(&g_taskLock);
         g_taskThumbBtns[hwnd].himl = himl;
-        LeaveCriticalSection(&g_taskCs);
+        }
         return S_OK;
     }
     STDMETHODIMP SetOverlayIcon(HWND hwnd, HICON hIcon, LPCWSTR pszDescription) override {
-        EnterCriticalSection(&g_taskCs);
+        { TaskLockGuard lk(&g_taskLock);
         auto it = g_taskOverlay.find(hwnd);
         if (it != g_taskOverlay.end() && it->second) DestroyIcon(it->second);
         g_taskOverlay[hwnd] = hIcon ? CopyIcon(hIcon) : nullptr;
-        LeaveCriticalSection(&g_taskCs);
+        }
         InvalidateBar();
         return S_OK;
     }
@@ -2232,16 +2251,9 @@ public:
     STDMETHODIMP LockServer(BOOL fLock) override { return S_OK; }
 };
 
-static bool g_taskCsInit = false;
-static void InitTaskCs() {
-    if (!g_taskCsInit) {
-        InitializeCriticalSection(&g_taskCs);
-        g_taskCsInit = true;
-    }
-}
+static void InitTaskCs() {}   // 4.82.1: g_taskLock uses static SRWLOCK_INIT
 
 static void RegisterTaskbarListCOM() {
-    InitTaskCs();
     TaskbarListClassFactory* cf = new TaskbarListClassFactory();
     CoRegisterClassObject(CLSID_TaskbarList, cf, CLSCTX_INPROC_SERVER | CLSCTX_LOCAL_SERVER,
                           REGCLS_MULTIPLEUSE, &g_taskbarListRegCookie);
@@ -2251,10 +2263,6 @@ static void RevokeTaskbarListCOM() {
     if (g_taskbarListRegCookie) {
         CoRevokeClassObject(g_taskbarListRegCookie);
         g_taskbarListRegCookie = 0;
-    }
-    if (g_taskCsInit) {
-        DeleteCriticalSection(&g_taskCs);
-        g_taskCsInit = false;
     }
 }
 
@@ -2404,7 +2412,7 @@ static void LayoutBtns(int barW) {
         if (b.pin < 0) { ++nun; continue; }
         if (b.pin < (int)g_pins.size() && PinIsSpacer(g_pins[b.pin])) ++nsp; else ++npin;
     }
-    g_btnOver.clear(); g_chevRect = {}; g_chevHot = 0;
+    g_btnOver.clear(); g_chevRect = {};   // 4.82.1: preserve g_chevHot while chevron exists (prevents hover repaint loop)
     for (auto& b : g_btns) b.over = false;
     // 4.39.0: the centred group (BarCenter, the Windows 11 layout). The start tile joins the buttons in the
     // middle of the bar and every button is a pinned square (icons only), so the strip reads as one cluster.
@@ -2458,6 +2466,8 @@ static void LayoutBtns(int barW) {
     if (chev) {                                                     // the chevron sits where the overflowed buttons would be
         g_chevRect.left = x; g_chevRect.right = x + CHEV_W;
         g_chevRect.top = BarPadV(); g_chevRect.bottom = TASKBAR_H - BarPadV();
+    } else {
+        g_chevHot = 0;
     }
 }
 
@@ -2484,9 +2494,10 @@ static void ForceForeground(HWND h);
 static void FlashClear(HWND h);
 static bool EnsureWindowOnScreen(HWND w);
 static void ActivateWindow(HWND t) {
-    if (IsIconic(t)) ShowWindow(t, SW_RESTORE);
+    if (!t || !IsWindow(t)) return;
+    if (IsIconic(t)) ShowWindowAsync(t, SW_RESTORE);
     ForceForeground(t);
-    BringWindowToTop(t);
+    if (!IsHungAppWindow(t)) BringWindowToTop(t);
     FlashClear(t);
     EnsureWindowOnScreen(t);
 }
@@ -2582,9 +2593,9 @@ static void ShowChevStrip() {
     if (x < 4) x = 4;
     int y = g_barTop ? TASKBAR_H + 2 : g_scrH - TASKBAR_H - h - 2;
     g_chevHotRow = -1;
-    SetWindowPos(g_chevWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    AnimShow(g_chevWnd, 0, 120);
+    SetWindowPos(g_chevWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_NOREDRAW);
     InvalidateRect(g_chevWnd, nullptr, FALSE);
+    AnimShow(g_chevWnd, 0, 120);
 }
 static void ChevStripTick() {                            // runs on the taskbar's 100 ms timer, beside ThumbTick
     if (!g_chevWnd) return;
@@ -3107,10 +3118,10 @@ static void DragTick() {
     g_pvCur.right = PvEase(g_pvCur.right, g_pvDst.right); g_pvCur.bottom = PvEase(g_pvCur.bottom, g_pvDst.bottom);
     if (g_pvFade > 0) {
         if (!g_pvVisible) {
-            SetWindowPos(g_pvWnd, HWND_TOPMOST, g_pvCur.left, g_pvCur.top, imax(10, (int)(g_pvCur.right - g_pvCur.left)), imax(10, (int)(g_pvCur.bottom - g_pvCur.top)), SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            g_pvVisible = true; g_pvFadeDrawn = -1;
-        }
-        if (!EqualRect(&g_pvCur, &g_pvDrawn) || g_pvFade != g_pvFadeDrawn) { PvRender(g_pvCur, g_pvFade); g_pvDrawn = g_pvCur; g_pvFadeDrawn = g_pvFade; }
+            PvRender(g_pvCur, g_pvFade); g_pvDrawn = g_pvCur; g_pvFadeDrawn = g_pvFade;
+            SetWindowPos(g_pvWnd, HWND_TOPMOST, g_pvCur.left, g_pvCur.top, imax(10, (int)(g_pvCur.right - g_pvCur.left)), imax(10, (int)(g_pvCur.bottom - g_pvCur.top)), SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOREDRAW);
+            g_pvVisible = true;
+        } else if (!EqualRect(&g_pvCur, &g_pvDrawn) || g_pvFade != g_pvFadeDrawn) { PvRender(g_pvCur, g_pvFade); g_pvDrawn = g_pvCur; g_pvFadeDrawn = g_pvFade; }
     } else if (g_pvVisible) PvStop();
 }
 static void DragBegin(HWND w) {
@@ -3333,10 +3344,11 @@ static void CopyText(HWND owner, const std::wstring& s) {
 }
 
 static void ForceForeground(HWND h) {
-    if (!h || !IsWindow(h)) return;
+    if (!h || !IsWindow(h) || IsHungAppWindow(h)) return;
     AllowSetForegroundWindow(ASFW_ANY);
     HWND fg = GetForegroundWindow();
-    DWORD ft = fg ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
+    bool fgHung = fg && IsHungAppWindow(fg);
+    DWORD ft = (fg && !fgHung) ? GetWindowThreadProcessId(fg, nullptr) : 0, me = GetCurrentThreadId();
     if (ft && ft != me) AttachThreadInput(me, ft, TRUE);
     SetForegroundWindow(h);
     BringWindowToTop(h);
@@ -7518,13 +7530,18 @@ static LRESULT CALLBACK PinImgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         POINT pt; GetCursorPos(&pt);
         int c = TrackPopupMenuEx(pm, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, h, nullptr);
         DestroyMenu(pm);
+        if (!IsWindow(h)) return 0;
+        d = (PinImgData*)GetWindowLongPtrW(h, GWLP_USERDATA);
         if (c == 1 && d && d->hbm) {
             wchar_t fn[MAX_PATH] = L"pinned-image.png";
             OPENFILENAMEW ofn = { sizeof(ofn) }; ofn.hwndOwner = h; ofn.lpstrFilter = L"PNG Image\0*.png\0";
             ofn.lpstrFile = fn; ofn.nMaxFile = MAX_PATH; ofn.lpstrDefExt = L"png"; ofn.Flags = OFN_OVERWRITEPROMPT;
-            if (GetSaveFileNameW(&ofn)) {
-                Bitmap gb(d->hbm, nullptr); CLSID png = {};
-                if (GetEncoderClsid(L"image/png", &png)) gb.Save(fn, &png, nullptr);
+            if (GetSaveFileNameW(&ofn) && IsWindow(h)) {
+                d = (PinImgData*)GetWindowLongPtrW(h, GWLP_USERDATA);
+                if (d && d->hbm) {
+                    Bitmap gb(d->hbm, nullptr); CLSID png = {};
+                    if (GetEncoderClsid(L"image/png", &png)) gb.Save(fn, &png, nullptr);
+                }
             }
         } else if (c == 2 && d) {
             d->alpha = 255; SetLayeredWindowAttributes(h, 0, 255, LWA_ALPHA);
@@ -7534,14 +7551,28 @@ static LRESULT CALLBACK PinImgProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         return 0; }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
-        if (d && d->hbm) {
-            HDC mdc = CreateCompatibleDC(dc); HGDIOBJ old = SelectObject(mdc, d->hbm);
-            SetStretchBltMode(dc, HALFTONE);
-            StretchBlt(dc, 0, 0, r.right, r.bottom, mdc, 0, 0, d->iw, d->ih, SRCCOPY);
-            SelectObject(mdc, old); DeleteDC(mdc);
+        if (r.right > 0 && r.bottom > 0) {
+            HDC bdc = CreateCompatibleDC(dc);
+            HBITMAP bb = bdc ? CreateCompatibleBitmap(dc, r.right, r.bottom) : nullptr;
+            if (bdc && bb) {
+                HGDIOBJ ob = SelectObject(bdc, bb);
+                if (d && d->hbm) {
+                    HDC mdc = CreateCompatibleDC(dc);
+                    if (mdc) {
+                        HGDIOBJ old = SelectObject(mdc, d->hbm);
+                        SetStretchBltMode(bdc, HALFTONE);
+                        StretchBlt(bdc, 0, 0, r.right, r.bottom, mdc, 0, 0, d->iw, d->ih, SRCCOPY);
+                        SelectObject(mdc, old); DeleteDC(mdc);
+                    }
+                }
+                { Graphics g(bdc); Pen p(ToColor(C_ACCENT), 2.f); g.DrawRectangle(&p, 1, 1, imax(1, (int)r.right - 2), imax(1, (int)r.bottom - 2)); }
+                BitBlt(dc, 0, 0, r.right, r.bottom, bdc, 0, 0, SRCCOPY);
+                SelectObject(bdc, ob); DeleteObject(bb); DeleteDC(bdc);
+            } else {
+                if (bb) DeleteObject(bb);
+                if (bdc) DeleteDC(bdc);
+            }
         }
-        Graphics g(dc);
-        { Pen p(ToColor(C_ACCENT), 2.f); g.DrawRectangle(&p, 1, 1, imax(1, (int)r.right - 2), imax(1, (int)r.bottom - 2)); }
         EndPaint(h, &ps); return 0; }
     case WM_NCDESTROY:
         if (d) { if (d->hbm) DeleteObject(d->hbm); delete d; SetWindowLongPtrW(h, GWLP_USERDATA, 0); }
@@ -9670,15 +9701,19 @@ static void ReadClipboardHistory(HWND owner) {
         if (!got && IsClipboardFormatAvailable(CF_DIB)) {             // a copied picture
             HANDLE d = GetClipboardData(CF_DIB);
             if (d) {
-                BITMAPINFO* bi = (BITMAPINFO*)GlobalLock(d);
+                SIZE_T gsz = GlobalSize(d);
+                BITMAPINFO* bi = (gsz >= sizeof(BITMAPINFOHEADER)) ? (BITMAPINFO*)GlobalLock(d) : nullptr;
                 if (bi) {
                     size_t pal = 0;
                     if (bi->bmiHeader.biBitCount <= 8) pal = (bi->bmiHeader.biClrUsed ? (size_t)bi->bmiHeader.biClrUsed : ((size_t)1 << bi->bmiHeader.biBitCount)) * sizeof(RGBQUAD);
                     else if (bi->bmiHeader.biCompression == BI_BITFIELDS) pal = 3 * sizeof(DWORD);
-                    BYTE* bits = (BYTE*)bi + bi->bmiHeader.biSize + pal;
-                    HDC dc = GetDC(nullptr);
-                    HBITMAP hb = CreateDIBitmap(dc, &bi->bmiHeader, CBM_INIT, bits, bi, DIB_RGB_COLORS);
-                    if (dc) ReleaseDC(nullptr, dc);
+                    HBITMAP hb = nullptr;
+                    if (bi->bmiHeader.biSize >= sizeof(BITMAPINFOHEADER) && (size_t)bi->bmiHeader.biSize + pal < (size_t)gsz) {
+                        BYTE* bits = (BYTE*)bi + bi->bmiHeader.biSize + pal;
+                        HDC dc = GetDC(nullptr);
+                        hb = CreateDIBitmap(dc, &bi->bmiHeader, CBM_INIT, bits, bi, DIB_RGB_COLORS);
+                        if (dc) ReleaseDC(nullptr, dc);
+                    }
                     GlobalUnlock(d);
                     if (hb) { AddClipImage(hb); DeleteObject(hb); }
                 }
@@ -12446,7 +12481,10 @@ struct SmoothScroll {
     bool  active = false;
 };
 static SmoothScroll g_ss;
-static void SmoothScrollReset() { g_ss = SmoothScroll{}; }
+static void SmoothScrollReset() {
+    if (g_ss.owner && IsWindow(g_ss.owner)) KillTimer(g_ss.owner, 97);
+    g_ss = SmoothScroll{};
+}
 
 static void SmoothScrollBy(int& slot, int delta, int max, HWND owner) {
     if (!g_smoothScroll) { slot = imax(0, imin(max, slot + delta)); return; }
@@ -12460,7 +12498,10 @@ static void SmoothScrollBy(int& slot, int delta, int max, HWND owner) {
 }
 
 static void SmoothScrollTick() {
-    if (!g_ss.active || !g_ss.slot) return;
+    if (!g_ss.active || !g_ss.slot) {
+        if (g_ss.owner && IsWindow(g_ss.owner)) KillTimer(g_ss.owner, 97);
+        return;
+    }
     double diff = g_ss.target - g_ss.cur;
     if (fabs(diff) < 0.2) {
         g_ss.cur = g_ss.target;
@@ -14911,6 +14952,8 @@ static int g_wallGen = 0;                      // counts wallpaper changes: the 
 static void FreeWallCache() { delete g_wallCache; g_wallCache = nullptr; ++g_wallGen; SecWallChanged(); }
 
 static Bitmap* SafeBitmapFromFile(const wchar_t* path) {
+    if (!path || !*path || InterlockedCompareExchange(&g_gdipActive, 0, 0) <= 0) return nullptr;
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) return nullptr;
     __try { return Bitmap::FromFile(path, FALSE); }
     __except (CrashFilter(GetExceptionInformation(), L"wallpaper image decoder")) { SoReset(); return nullptr; }
 }
@@ -15937,7 +15980,7 @@ static bool EnsureWindowOnScreen(HWND w) {
     }
 
     if (needsClamp) {
-        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE;
+        UINT flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
         if (newW == wW && newH == wH) flags |= SWP_NOSIZE;
         if (isOpenWith) {
             flags &= ~SWP_NOZORDER;
@@ -16986,7 +17029,7 @@ static int IslandHit(int x, int y, bool expanded) {
 static void RoundRectPath(GraphicsPath& path, REAL x, REAL y, REAL w, REAL h, REAL rad);
 
 static void IslandRender(HWND h) {
-    if (!h) return;
+    if (!h || InterlockedCompareExchange(&g_gdipActive, 0, 0) <= 0) return;
     bool exp = g_islandExpanded || (g_islandAnimating && g_islandAnimProg > 0.4);
     int w = Sc(g_islandExpanded ? ISLAND_EXP_W : ISLAND_COMPACT_W);
     int ht = Sc(g_islandExpanded ? ISLAND_EXP_H : ISLAND_COMPACT_H);
@@ -17247,7 +17290,7 @@ static void IslandStartExpand(HWND h) {
         g_islandAnimating = false;
         g_islandAnimProg = 1.0;
         RECT r = IslandRect(true);
-        SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+        SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOREDRAW);
         IslandRender(h);
         return;
     }
@@ -17265,7 +17308,7 @@ static void IslandCollapse(HWND h) {
         g_islandAnimating = false;
         g_islandAnimProg = 0.0;
         RECT r = IslandRect(false);
-        SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+        SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOREDRAW);
         IslandRender(h);
         return;
     }
@@ -17297,7 +17340,7 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g_islandAnimProg = g_islandAnimTarget ? ease : (1.0 - ease);
             }
             RECT r = IslandRect(g_islandExpanded);
-            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOREDRAW);
             IslandRender(h);
             return 0;
         }
@@ -17308,14 +17351,13 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             if (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick > 1500)) {
                 g_islandHudType = 0;
-                IslandRender(h);
             }
             bool hasMedia = (!g_mediaTitle.empty() || !g_mediaTrack.empty()) && (g_mediaTick && (GetTickCount64() - g_mediaTick <= 20000));
             bool hasHud = (g_islandHudType != 0 && (GetTickCount64() - g_islandHudTick <= 1500));
             bool hasTimer = (g_timerEnd > 0 && (GetTickCount64() <= g_timerEnd + 5000));
             if (g_islandOn && (hasMedia || hasHud || hasTimer)) {
-                if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
                 IslandRender(h);
+                if (!IsWindowVisible(h)) ShowWindow(h, SW_SHOWNOACTIVATE);
             } else if (g_islandOn && !hasMedia && !hasHud && !hasTimer) {
                 if (IsWindowVisible(h)) ShowWindow(h, SW_HIDE);
             }
@@ -17385,7 +17427,7 @@ static LRESULT CALLBACK IslandProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         if (g_islandExpanded && (HWND)l != h) {
             g_islandExpanded = false;
             RECT r = IslandRect(false);
-            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE);
+            SetWindowPos(h, HWND_TOPMOST, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOACTIVATE | SWP_NOREDRAW);
             IslandRender(h);
         }
         return 0;
@@ -18161,7 +18203,7 @@ static void WidgetMenu(HWND h, POINT pt, int focusedApplet = -1) {
 static std::wstring CapDecode(const std::string& s);              // the launcher's BOM / UTF-8 / OEM decoder
 static ULONGLONG g_cwScanAt = 0;                                 // when the folder may be re-scanned next
 static CRITICAL_SECTION g_cwCs;                                  // guards g_cws against a running command thread
-static bool g_cwCsReady = false;
+static volatile LONG g_cwCsReady = 0;
 
 static std::wstring CwDir() {                                    // %LOCALAPPDATA%\StarDesktop\widgets, created on demand
     wchar_t lad[MAX_PATH] = {};
@@ -18618,7 +18660,18 @@ static bool CwValue(const std::wstring& key, const CwWidget& w, std::wstring& ou
         int year = lt.tm_year + 1900; bool leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
         if (k == L"doy") out = std::to_wstring(lt.tm_yday + 1);
         else if (k == L"daysleft") out = std::to_wstring((leap ? 365 : 364) - lt.tm_yday);
-        else { wchar_t wb[8] = {}; wcsftime(wb, 8, L"%V", &lt); out = wb; }
+        else {
+            wchar_t wb[8] = {};
+            if (!wcsftime(wb, 8, L"%V", &lt) || !wb[0]) {
+                // MSVCRT fallback: compute ISO-8601 week number directly when %V is unsupported
+                int dow = (lt.tm_wday + 6) % 7;                    // Monday = 0 .. Sunday = 6
+                int isoWk = (lt.tm_yday - dow + 10) / 7;
+                if (isoWk < 1) isoWk = 52;
+                else if (isoWk > 52) isoWk = (lt.tm_yday >= 360 && dow < 3) ? 1 : 53;
+                swprintf_s(wb, L"%02d", isoWk);
+            }
+            out = wb;
+        }
         return true;
     }
     if (k == L"mic") {
@@ -18768,7 +18821,7 @@ static void CwSpawn(int idx) {
     if (idx < 0 || idx >= (int)g_cws.size()) return;
     CwWidget& c = g_cws[idx];
     if (c.path.empty() || c.busy) return;
-    if (!g_cwCsReady) { InitializeCriticalSection(&g_cwCs); g_cwCsReady = true; }
+    EnsureCsOnce(&g_cwCsReady, &g_cwCs);
     c.busy = true;
     c.nextAt = GetTickCount64() + (ULONGLONG)c.interval * 1000ULL;
     CwJob* j = new CwJob(); j->idx = idx; j->cmd = c.path; j->lines = c.lines;
@@ -19205,20 +19258,23 @@ static POINT g_skinOff = { 0, 0 }, g_skinDownPt = { 0, 0 };    // 4.67.0: 4px th
 
 static bool g_skinLastUlwOk = false;                           // 4.71.0: tracks UpdateLayeredWindow success for self-test
 static void SkinRender(HWND h) {
+    if (!h || InterlockedCompareExchange(&g_gdipActive, 0, 0) <= 0) return;
     int idx = (int)(INT_PTR)GetWindowLongPtrW(h, GWLP_USERDATA);
     if (idx < 0 || idx >= (int)g_cws.size()) return;
     RECT cr; GetClientRect(h, &cr);
     int w = cr.right, ht = cr.bottom;
     if (w <= 0 || ht <= 0) return;
     HDC sdc = GetDC(nullptr);
+    if (!sdc) return;
     HDC mdc = CreateCompatibleDC(sdc);
+    if (!mdc) { ReleaseDC(nullptr, sdc); return; }
     BITMAPINFO bi = {};
     bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
     bi.bmiHeader.biWidth = w; bi.bmiHeader.biHeight = -ht;        // top-down, so the alpha channel lands the right way up
     bi.bmiHeader.biPlanes = 1; bi.bmiHeader.biBitCount = 32; bi.bmiHeader.biCompression = BI_RGB;
     void* bits = nullptr;
     HBITMAP dib = CreateDIBSection(mdc, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
-    if (dib) {
+    if (dib && bits) {
         HGDIOBJ old = SelectObject(mdc, dib);
         { Graphics g(mdc);
           g.SetSmoothingMode(SmoothingModeAntiAlias);
@@ -19230,12 +19286,22 @@ static void SkinRender(HWND h) {
               g.DrawLine(&gp, w - Sc(4) - Sc(3) * k, ht - Sc(4), w - Sc(4), ht - Sc(4) - Sc(3) * k);
           g.Flush(FlushIntentionSync); }
         // 4.71.0: UpdateLayeredWindow MUST run while dib is STILL selected into mdc!
-        // Previously SelectObject(mdc, old) ran before ULW, causing ULW_ALPHA to fail and leaving drawn widgets 100% invisible.
+        // 4.82.1: present-skip identical floating widget frames to stop 1 Hz DWM ULW churn
         RECT wr; GetWindowRect(h, &wr);
-        POINT pos = { wr.left, wr.top }, src = { 0, 0 };
-        SIZE sz = { w, ht };
-        BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
-        g_skinLastUlwOk = UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA) != FALSE;
+        static std::map<HWND, FlickerPresentCache> s_skinPresent;
+        if (s_skinPresent.size() > 32) {
+            for (auto it = s_skinPresent.begin(); it != s_skinPresent.end();) {
+                if (!IsWindow(it->first)) it = s_skinPresent.erase(it); else ++it;
+            }
+        }
+        bool unchanged = FlickerPresentUnchanged(s_skinPresent[h], bits, (size_t)w * ht * 4, wr.left, wr.top, w, ht);
+        FlickerNotePaint(h); FlickerNotePresent(h, unchanged);
+        if (!unchanged) {
+            POINT pos = { wr.left, wr.top }, src = { 0, 0 };
+            SIZE sz = { w, ht };
+            BLENDFUNCTION bf = { AC_SRC_OVER, 0, 255, AC_SRC_ALPHA };
+            g_skinLastUlwOk = UpdateLayeredWindow(h, sdc, &pos, &sz, mdc, &src, 0, &bf, ULW_ALPHA) != FALSE;
+        }
         SelectObject(mdc, old);
         {   // ST_SKIN_SHOT=<file.png>: keep a picture of a floating skin, once, for eyeballing (like ST_WIDGET_SHOT)
             static bool dumped = false;
@@ -19246,6 +19312,8 @@ static void SkinRender(HWND h) {
                 SavePng(&bmp, shot);
             }
         }
+        DeleteObject(dib);
+    } else if (dib) {
         DeleteObject(dib);
     }
     DeleteDC(mdc);
@@ -19416,7 +19484,7 @@ static LRESULT CALLBACK SkinProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             GripDragTick(nw, nh, Sc(100), Sc(34), Sc(800), Sc(400));   // the same range the .ini keys accept
             if (nw != cr.right || nh != cr.bottom) {
                 HWND zOrder = (idx >= 0 && idx < (int)g_cws.size() && g_cws[(size_t)idx].topmost) ? HWND_TOPMOST : HWND_NOTOPMOST;
-                SetWindowPos(h, zOrder, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE);
+                SetWindowPos(h, zOrder, 0, 0, nw, nh, SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOREDRAW);
                 SkinRender(h);
             }
             return 0;
@@ -19949,8 +20017,10 @@ static void DeskFadeStart(HWND desk) {                    // snapshot the deskto
         g_fadeWnd = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"StarDesktopFade", L"", WS_POPUP, 0, 0, r.right, r.bottom, nullptr, nullptr, g_inst, nullptr);
     }
     if (!g_fadeWnd) return;
-    SetWindowPos(g_fadeWnd, HWND_TOPMOST, 0, 0, r.right, r.bottom, SWP_NOACTIVATE | SWP_SHOWWINDOW);
     g_fadeStart = GetTickCount64();
+    SetWindowPos(g_fadeWnd, HWND_TOPMOST, 0, 0, r.right, r.bottom, SWP_NOACTIVATE | SWP_NOREDRAW);
+    DeskFadeTick(desk);                                          // 4.82.1: paint frame 0 via ULW BEFORE showing
+    ShowWindow(g_fadeWnd, SW_SHOWNOACTIVATE);
     SetTimer(desk, 13, 10, nullptr);
 }
 
@@ -21274,9 +21344,9 @@ static DWORD WINAPI RemoteServerThread(LPVOID) {
                 if (req.find("cmd=play") != std::string::npos) SmtcMediaCommand(2);
                 else if (req.find("cmd=prev") != std::string::npos) SmtcMediaCommand(1);
                 else if (req.find("cmd=next") != std::string::npos) SmtcMediaCommand(3);
-                else if (req.find("cmd=volup") != std::string::npos) VolChange(5);
-                else if (req.find("cmd=voldown") != std::string::npos) VolChange(-5);
-                else if (req.find("cmd=mute") != std::string::npos) VolToggleMute();
+                else if (req.find("cmd=volup") != std::string::npos) { if (g_taskbar) PostMessageW(g_taskbar, WM_APP_REMOTEVOL, 1, 5); }
+                else if (req.find("cmd=voldown") != std::string::npos) { if (g_taskbar) PostMessageW(g_taskbar, WM_APP_REMOTEVOL, 1, -5); }
+                else if (req.find("cmd=mute") != std::string::npos) { if (g_taskbar) PostMessageW(g_taskbar, WM_APP_REMOTEVOL, 2, 0); }
                 const char* resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n{\"ok\":true}";
                 send(cs, resp, (int)strlen(resp), 0);
             } else if (req.find("GET /api/stats") != std::string::npos) {
@@ -22027,8 +22097,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, h, 0 }; TrackMouseEvent(&te);
         return 0; }
     case WM_MOUSELEAVE: { int oldHot = g_hot; g_hot = -1;
-        if (oldHot >= 0 && oldHot < (int)g_icons.size()) InvalidateRect(h, &g_icons[oldHot].rc, FALSE);
-        else InvalidateRect(h, nullptr, FALSE); }
+        if (oldHot >= 0 && oldHot < (int)g_icons.size()) InvalidateRect(h, &g_icons[oldHot].rc, FALSE); }
         if (g_peekFor >= 0) {                       // 4.33.0: keep the peek while the pointer is over it, hide it otherwise
             RECT pr = {}; GetWindowRect(g_peekWnd, &pr);
             POINT cp; GetCursorPos(&cp);
@@ -22141,9 +22210,9 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         int cIdx = -1;
         if (cr) {
             cIdx = cr->idx;
-            if (g_cwCsReady) EnterCriticalSection(&g_cwCs);
+            if (InterlockedCompareExchange(&g_cwCsReady, 0, 0) == 2) EnterCriticalSection(&g_cwCs);
             if (cr->idx >= 0 && cr->idx < (int)g_cws.size()) g_cws[(size_t)cr->idx].data = cr->text;
-            if (g_cwCsReady) LeaveCriticalSection(&g_cwCs);
+            if (InterlockedCompareExchange(&g_cwCsReady, 0, 0) == 2) LeaveCriticalSection(&g_cwCs);
             delete cr;
         }
         CwRenderFloating(cIdx);
@@ -22345,9 +22414,10 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                         }
                     }
                 }
-                if (floaty) CwRenderAllFloating();
-                RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
-        InvalidateRect(h, &r, FALSE);
+                if (g_widgetsOn && WidgetPanelHeight() > 2 * Sc(12)) {
+                    RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
+                    InvalidateRect(h, &r, FALSE);
+                }
     }
         else if (w == 11) { KillTimer(h, 11); if (g_hot >= 0 && g_hot < (int)g_icons.size() && g_icons[g_hot].dir) PeekShow(h, g_hot); }   // 4.33.0: the hover held: show the folder peek
         else if (w == 13) DeskFadeTick(h);                     // 4.34.0: one frame of the desktop crossfade
@@ -22938,12 +23008,12 @@ static void ShowThumb(const Btn& b) {
     int ox = TH_PAD + (TH_W - dw) / 2, oy = TH_PAD + TH_TITLE + (boxH - dh) / 2;
 
     int toolH = 0;
-    EnterCriticalSection(&g_taskCs);
+    { TaskLockGuard lk(&g_taskLock);
     auto itBtns = g_taskThumbBtns.find(b.hwnd);
     if (itBtns != g_taskThumbBtns.end()) {
         for (const auto& tb : itBtns->second.buttons) if (!(tb.dwFlags & THBF_HIDDEN)) { toolH = Sc(34); break; }
     }
-    LeaveCriticalSection(&g_taskCs);
+    }
 
     int w = TH_W + 2 * TH_PAD, h = TH_PAD + TH_TITLE + boxH + TH_PAD + toolH;
     POINT pt = { b.rc.left, 0 }; ClientToScreen(g_taskbar, &pt);
@@ -22954,16 +23024,16 @@ static void ShowThumb(const Btn& b) {
 
     wchar_t t[256] = {}; GetWindowTextW(b.hwnd, t, 256);
     g_thumbTitle = t; g_thumbBoxH = boxH; g_thumbClose = false;
-    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    AnimShow(g_thumbWnd, 0, 120);
+    g_thumb = th; g_thumbFor = b.hwnd;
+    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_NOREDRAW);
 
     DWM_THUMBNAIL_PROPERTIES tp = {};
     tp.dwFlags = DWM_TNP_RECTDESTINATION | DWM_TNP_VISIBLE | DWM_TNP_OPACITY;
     tp.rcDestination.left = ox; tp.rcDestination.top = oy; tp.rcDestination.right = ox + dw; tp.rcDestination.bottom = oy + dh;
     tp.fVisible = TRUE; tp.opacity = 255;
     DwmUpdateThumbnailProperties(th, &tp);
-    g_thumb = th; g_thumbFor = b.hwnd;
     InvalidateRect(g_thumbWnd, nullptr, FALSE);
+    AnimShow(g_thumbWnd, 0, 120);
 }
 
 // 4.32.0: a group button peeks all of its windows: a small grid, each cell titled and closable on its own.
@@ -23000,8 +23070,8 @@ static void ShowThumbGroup(const Btn& b) {
     int y = g_barTop ? TASKBAR_H + 2 : g_scrH - TASKBAR_H - h - 2;
     g_thumbTitle = std::to_wstring(n) + (n == 1 ? L" window" : L" windows of this program");
     g_thumbBoxH = cellH; g_thumbCols = cols; g_thumbClose = false; g_thumbCellHot = g_thumbCloseCell = -1;
-    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    AnimShow(g_thumbWnd, 0, 120);
+    g_thumbFor = g_thumbCells[0].w;
+    SetWindowPos(g_thumbWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_NOREDRAW);
     for (size_t i = 0; i < g_thumbCells.size(); ++i) {     // place every cell and show its thumbnail in it
         ThumbCell& c = g_thumbCells[i];
         int col = (int)i % cols, row = (int)i / cols;
@@ -23015,8 +23085,8 @@ static void ShowThumbGroup(const Btn& b) {
         tp.rcDestination = c.dest; tp.fVisible = TRUE; tp.opacity = 255;
         DwmUpdateThumbnailProperties(c.th, &tp);
     }
-    g_thumbFor = g_thumbCells[0].w;
     InvalidateRect(g_thumbWnd, nullptr, FALSE);
+    AnimShow(g_thumbWnd, 0, 120);
 }
 
 // runs every 100 ms from the taskbar: hover delay, switching between buttons, hiding
@@ -23062,7 +23132,7 @@ static int g_thumbBtnHot = -1;
 static std::vector<RECT> ThumbBtnRects(HWND w, int W, int H) {
     std::vector<RECT> rcs;
     if (!w) return rcs;
-    EnterCriticalSection(&g_taskCs);
+    TaskLockGuard lk(&g_taskLock);
     auto it = g_taskThumbBtns.find(w);
     if (it != g_taskThumbBtns.end() && !it->second.buttons.empty()) {
         const auto& btns = it->second.buttons;
@@ -23084,7 +23154,6 @@ static std::vector<RECT> ThumbBtnRects(HWND w, int W, int H) {
             }
         }
     }
-    LeaveCriticalSection(&g_taskCs);
     return rcs;
 }
 
@@ -23137,7 +23206,7 @@ static LRESULT CALLBACK ThumbProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         // 4.51.0: Thumbnail Toolbar media buttons (ThumbBarAddButtons)
         if (g_thumbFor && g_thumbCells.empty()) {
             std::vector<RECT> bRcs = ThumbBtnRects(g_thumbFor, r.right, r.bottom);
-            EnterCriticalSection(&g_taskCs);
+            TaskLockGuard lk(&g_taskLock);
             auto itTb = g_taskThumbBtns.find(g_thumbFor);
             if (itTb != g_taskThumbBtns.end()) {
                 const auto& btns = itTb->second.buttons;
@@ -23164,7 +23233,6 @@ static LRESULT CALLBACK ThumbProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     }
                 }
             }
-            LeaveCriticalSection(&g_taskCs);
         }
         BitBlt(dc, 0, 0, r.right, r.bottom, mem, 0, 0, SRCCOPY);
         SelectObject(mem, old); DeleteObject(bmp); DeleteDC(mem);
@@ -23208,21 +23276,23 @@ static LRESULT CALLBACK ThumbProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             std::vector<RECT> bRcs = ThumbBtnRects(g_thumbFor, r.right, r.bottom);
             for (size_t i = 0; i < bRcs.size(); ++i) {
                 if (bRcs[i].left >= 0 && PtInRect(&bRcs[i], p)) {
-                    EnterCriticalSection(&g_taskCs);
+                    HWND target = nullptr; UINT cmdId = 0; bool dismiss = false; bool fire = false;
+                    { TaskLockGuard lk(&g_taskLock);
                     auto itTb = g_taskThumbBtns.find(g_thumbFor);
                     if (itTb != g_taskThumbBtns.end() && i < itTb->second.buttons.size()) {
                         const auto btn = itTb->second.buttons[i];
                         if (!(btn.dwFlags & (THBF_DISABLED | THBF_NONINTERACTIVE))) {
-                            HWND target = g_thumbFor;
-                            UINT cmdId = btn.iId;
-                            bool dismiss = (btn.dwFlags & THBF_DISMISSONCLICK) != 0;
-                            LeaveCriticalSection(&g_taskCs);
-                            PostMessageW(target, WM_COMMAND, MAKEWPARAM(cmdId, THBN_CLICKED), (LPARAM)g_taskbar);
-                            if (dismiss) HideThumb();
-                            return 0;
+                            target = g_thumbFor;
+                            cmdId = btn.iId;
+                            dismiss = (btn.dwFlags & THBF_DISMISSONCLICK) != 0;
+                            fire = true;
                         }
                     }
-                    LeaveCriticalSection(&g_taskCs);
+                    }
+                    if (fire) {
+                        PostMessageW(target, WM_COMMAND, MAKEWPARAM(cmdId, THBN_CLICKED), (LPARAM)g_taskbar);
+                        if (dismiss) HideThumb();
+                    }
                     return 0;
                 }
             }
@@ -23410,12 +23480,12 @@ static void SwShow() {
     if (!g_swWnd || g_sw.empty()) return;
     SwLayout();
     int x = (g_scrW - g_swPW) / 2, y = (g_scrH - g_swPH) / 2 - (g_barTop ? 0 : TASKBAR_H / 2) + (g_barTop ? TASKBAR_H / 2 : 0);
-    SetWindowPos(g_swWnd, HWND_TOPMOST, x, y, g_swPW, g_swPH, SWP_NOACTIVATE);
-    AnimShow(g_swWnd, 0, 100);
+    SetWindowPos(g_swWnd, HWND_TOPMOST, x, y, g_swPW, g_swPH, SWP_NOACTIVATE | SWP_NOREDRAW);
     SwApplyThumbs();
     GetCursorPos(&g_swMouse0); g_swMoved = false;
     g_swShown = true;
     InvalidateRect(g_swWnd, nullptr, FALSE);
+    AnimShow(g_swWnd, 0, 100);
 }
 
 static void SwEnd(bool commit) {
@@ -24252,6 +24322,7 @@ static void PromptLayout(HWND h) {
 }
 static LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
+    case WM_ERASEBKGND: return 1;
     case WM_CREATE:
         g_prEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"", WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, 0, 0, 10, 10, h, (HMENU)10, g_inst, nullptr);
         CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | BS_DEFPUSHBUTTON, 0, 0, 10, 10, h, (HMENU)1, g_inst, nullptr);
@@ -24275,17 +24346,31 @@ static LRESULT CALLBACK PromptProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT cr; GetClientRect(h, &cr);
-        SetBkMode(dc, TRANSPARENT);
-        HGDIOBJ of = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
-        SetTextColor(dc, GetSysColor(COLOR_BTNTEXT));
-        RECT tr = { Sc(16), Sc(12), cr.right - Sc(16), Sc(12) + Sc(28) };
-        DrawTextW(dc, g_prTitle.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
-        if (!g_prHint.empty()) {
-            SetTextColor(dc, GetSysColor(COLOR_GRAYTEXT));
-            RECT hr = { Sc(16), Sc(72), cr.right - Sc(16), cr.bottom - Sc(46) };
-            DrawTextW(dc, g_prHint.c_str(), -1, &hr, DT_WORDBREAK | DT_TOP);
+        if (cr.right > 0 && cr.bottom > 0) {
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, cr.right, cr.bottom) : nullptr;
+            HDC target = (mem && bmp) ? mem : dc;
+            HGDIOBJ ob = (mem && bmp) ? SelectObject(mem, bmp) : nullptr;
+            FillRect(target, &cr, GetSysColorBrush(COLOR_BTNFACE));
+            SetBkMode(target, TRANSPARENT);
+            HGDIOBJ of = SelectObject(target, GetStockObject(DEFAULT_GUI_FONT));
+            SetTextColor(target, GetSysColor(COLOR_BTNTEXT));
+            RECT tr = { Sc(16), Sc(12), cr.right - Sc(16), Sc(12) + Sc(28) };
+            DrawTextW(target, g_prTitle.c_str(), -1, &tr, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+            if (!g_prHint.empty()) {
+                SetTextColor(target, GetSysColor(COLOR_GRAYTEXT));
+                RECT hr = { Sc(16), Sc(72), cr.right - Sc(16), cr.bottom - Sc(46) };
+                DrawTextW(target, g_prHint.c_str(), -1, &hr, DT_WORDBREAK | DT_TOP);
+            }
+            SelectObject(target, of);
+            if (mem && bmp) {
+                BitBlt(dc, 0, 0, cr.right, cr.bottom, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, ob); DeleteObject(bmp); DeleteDC(mem);
+            } else {
+                if (bmp) DeleteObject(bmp);
+                if (mem) DeleteDC(mem);
+            }
         }
-        SelectObject(dc, of);
         EndPaint(h, &ps);
         return 0;
     }
@@ -24298,7 +24383,7 @@ static bool PromptText(HWND owner, const std::wstring& title, const std::wstring
         WNDCLASSEXW wc = { sizeof(wc) };
         wc.lpfnWndProc = PromptProc; wc.hInstance = g_inst;
         wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.hbrBackground = nullptr;
         wc.lpszClassName = CLS_PROMPT;
         RegisterClassExW(&wc); reg = true;
     }
@@ -24307,7 +24392,7 @@ static bool PromptText(HWND owner, const std::wstring& title, const std::wstring
     RECT orc = { 0, 0, 0, 0 };
     if (owner && GetWindowRect(owner, &orc)) { x = orc.left + ((orc.right - orc.left) - w) / 2; y = orc.top + ((orc.bottom - orc.top) - hgt) / 2; }
     g_prWnd = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, CLS_PROMPT, title.c_str(),
-                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, hgt, owner, nullptr, g_inst, nullptr);
+                              WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN | WS_VISIBLE, x, y, w, hgt, owner, nullptr, g_inst, nullptr);
     if (!g_prWnd) return false;
     if (g_prEdit) SetFocus(g_prEdit);
     if (owner) EnableWindow(owner, FALSE);
@@ -26646,8 +26731,8 @@ static void CalPlace(bool show) {                             // 4.25.0: bottom-
     int W = CalW(), H = CalH();
     int x = g_scrW - W - 8, y = g_barTop ? TASKBAR_H + 8 : g_scrH - TASKBAR_H - H - 8;
     if (g_flyOn) { x = g_flyRect.right - W - 8; y = g_barTop ? g_flyRect.top + TASKBAR_H + 8 : g_flyRect.bottom - TASKBAR_H - H - 8; }      // opened from the taskbar of another monitor
-    SetWindowPos(g_calWnd, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE);
-    if (show) AnimShow(g_calWnd);
+    SetWindowPos(g_calWnd, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE | SWP_NOREDRAW);
+    if (show) { InvalidateRect(g_calWnd, nullptr, FALSE); AnimShow(g_calWnd); }
 }
 static void CalSizeSave() {
     RegSetDword(L"CalW", (DWORD)g_calUserW); RegSetDword(L"CalH", (DWORD)g_calUserH);
@@ -27473,13 +27558,15 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             if (sig != s_qsSig) { s_qsSig = sig; InvalidateRect(h, nullptr, FALSE); }
         }
         return 0;
-    case WM_APP_BRIGHT:
+    case WM_APP_BRIGHT: {
         InterlockedExchange(&g_brReading, 0);
+        int oldState = g_brState, oldPct = g_brPct;
         if (g_qsDrag != 31 && l == g_brRevision && !InterlockedCompareExchange(&g_brBusy, 0, 0)) {
             g_brState = w ? 1 : 2;
             g_brPct = (int)w - 1;
         }
-        InvalidateRect(h, nullptr, FALSE); return 0;
+        if (g_brState != oldState || g_brPct != oldPct) InvalidateRect(h, nullptr, FALSE);
+        return 0; }
     case WM_APP_QSCONNECT: QsPwEnd(h, true); return 0;
     case WM_APP_QSCANCEL:  QsPwEnd(h, false); return 0;
     case WM_KEYDOWN: {                                        // 4.20.0: the flyout is fully keyboard driven
@@ -28993,13 +29080,15 @@ static void ShowLaunchpad() {
     RECT wa = MonWork(mon);
     int w = wa.right - wa.left, h = wa.bottom - wa.top;
     LpCapture(w, h, wa.left, wa.top);                               // before the window covers it
-    g_lpAnim = true; g_lpAnimT0 = GetTickCount64();                 // up before the show: a stray deactivate must not close it
-    SetLayeredWindowAttributes(g_lpWnd, 0, 0, LWA_ALPHA);           // transparent until the first fade step
-    SetWindowPos(g_lpWnd, HWND_TOPMOST, wa.left, wa.top, w, h, SWP_NOACTIVATE);
-    AnimShow(g_lpWnd, 0, 190);   // 4.78.1: was AW_SLIDE|BLEND + own alpha ramp (double animation flicker)
-    ForceForeground(g_lpWnd);
-    SetTimer(g_lpWnd, 1, 15, nullptr);
+    // 4.82.1: single smooth alpha fade (avoid LWA_ALPHA=0 + blocking AnimateWindow(190) + timer clash)
+    g_lpAnim = g_anim != 0; g_lpAnimT0 = GetTickCount64();
+    SetLayeredWindowAttributes(g_lpWnd, 0, g_anim ? 0 : 238, LWA_ALPHA);
+    SetWindowPos(g_lpWnd, HWND_TOPMOST, wa.left, wa.top, w, h, SWP_NOACTIVATE | SWP_NOREDRAW);
+    ShowWindow(g_lpWnd, SW_SHOWNOACTIVATE);
     InvalidateRect(g_lpWnd, nullptr, FALSE);
+    UpdateWindow(g_lpWnd);
+    ForceForeground(g_lpWnd);
+    if (g_anim) SetTimer(g_lpWnd, 1, 15, nullptr);
 }
 static void HideLaunchpad() {
     C_ACCENT = AmbientAccent();                                   // 4.31.0: back to this desktop's accent
@@ -30902,6 +30991,8 @@ static void DockRemove(int i) {                                 // never the las
     if ((int)g_docks.size() <= 1 || i < 0 || i >= (int)g_docks.size()) return;
     if (g_docks[(size_t)i].wnd) { DestroyWindow(g_docks[(size_t)i].wnd); g_docks[(size_t)i].wnd = nullptr; }
     g_docks.erase(g_docks.begin() + i);
+    for (size_t k = (size_t)i; k < g_docks.size(); ++k)
+        if (g_docks[k].wnd) SetWindowLongPtrW(g_docks[k].wnd, GWLP_USERDATA, (LONG_PTR)k);
     for (int j = (int)g_docks.size(); j < DOCK_MAX; ++j) DockPurgeSlot(j);
     g_dockCur = imin(g_dockCur, (int)g_docks.size() - 1);
     DockSave();
@@ -30943,12 +31034,15 @@ static void FanClose() {
 static void FanPaint(HWND h, HDC dc, const RECT& cr) {
     (void)h;
     int W = cr.right, H = cr.bottom;
+    if (W <= 0 || H <= 0) return;
     HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
+    HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, W, H) : nullptr;
+    if (!mem || !bmp) { if (bmp) DeleteObject(bmp); if (mem) DeleteDC(mem); return; }
     HGDIOBJ old = SelectObject(mem, bmp);
     BarCols bc = GetBarCols();
     {
         Graphics g(mem);
+        g.Clear(Color(255, 16, 20, 28));   // 4.82.1: clear uninitialized bitmap before translucent card
         g.SetSmoothingMode(SmoothingModeAntiAlias);
         g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
 
@@ -31761,7 +31855,7 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             else if (e == 2) strip = p.x <= mr.left + Sc(5) && (p.y >= wr.top - Sc(40) && p.y <= wr.bottom + Sc(40));
             else             strip = p.x >= mr.right - Sc(5) && (p.y >= wr.top - Sc(40) && p.y <= wr.bottom + Sc(40));
             bool inside = PtInRect(&wr, p) != FALSE;
-            if (!Dk().peek && strip) { Dk().peek = true; AnimateWindow(Dk().wnd, 160, AW_SLIDE | ((e==0)?AW_VER_NEGATIVE:(e==1)?AW_VER_POSITIVE:(e==2)?AW_HOR_NEGATIVE:AW_HOR_POSITIVE) | AW_ACTIVATE); DockPlace(false); }   // 4.30.0: slide in
+            if (!Dk().peek && strip) { Dk().peek = true; DockPlace(false); }   // 4.82.1: avoid AW_SLIDE glitch on already-visible strip
             else if (Dk().peek && !inside && !strip) { Dk().peek = false; DockPlace(false); }
         }
         if (need) InvalidateRect(h, nullptr, FALSE);
@@ -31804,14 +31898,18 @@ static LRESULT CALLBACK DockProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         int hot = DockHit(x, y);
+        int oldX = Dk().mouseX, oldY = Dk().mouseY;
         Dk().mouseX = x; Dk().mouseY = y;
-        if (hot != Dk().hot || Dk().mag) { Dk().hot = hot; InvalidateRect(h, nullptr, FALSE); }
+        if (hot != Dk().hot || (Dk().mag && (x != oldX || (Dk().edge >= 2 && y != oldY)))) {
+            Dk().hot = hot; InvalidateRect(h, nullptr, FALSE);
+        }
         TRACKMOUSEEVENT t = { sizeof(t), TME_LEAVE, h, 0 }; TrackMouseEvent(&t);
         return 0; }
-    case WM_MOUSELEAVE:
+    case WM_MOUSELEAVE: {
+        bool hadMag = Dk().mag && (Dk().mouseX != -1 || Dk().mouseY != -1);
         Dk().mouseX = -1; Dk().mouseY = -1;
-        if (Dk().hot != -1) { Dk().hot = -1; InvalidateRect(h, nullptr, FALSE); }
-        return 0;
+        if (Dk().hot != -1 || hadMag) { Dk().hot = -1; InvalidateRect(h, nullptr, FALSE); }
+        return 0; }
     case WM_LBUTTONDOWN: {
         int hit = DockHit((short)LOWORD(l), (short)HIWORD(l));
         if (hit == DOCK_PILL) {
@@ -31907,6 +32005,7 @@ static std::vector<std::pair<HWND, LONG>> g_peekRestores;
 static void AeroPeekBegin() {
     if (g_peekActive) return;
     g_peekActive = true;
+    g_dimWinPausedByPeek = true;
     g_peekRestores.clear();
     EnumWindows([](HWND w, LPARAM) CALLBACK -> BOOL {
         if (!IsWindowVisible(w) || IsIconic(w)) return TRUE;
@@ -31927,15 +32026,22 @@ static void AeroPeekBegin() {
 static void AeroPeekEnd() {
     if (!g_peekActive) return;
     g_peekActive = false;
+    g_dimWinPausedByPeek = false;
     for (auto& item : g_peekRestores) {
         HWND w = item.first;
         LONG ex = item.second;
         if (IsWindow(w)) {
-            SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);
-            if (!(ex & WS_EX_LAYERED)) SetWindowLongW(w, GWL_EXSTYLE, ex);
+            DimWinState* ds = DimWinFind(w);
+            if (ds && (ds->dimmed || ds->addedLayer)) {
+                SetLayeredWindowAttributes(w, 0, (BYTE)ds->curAlpha, LWA_ALPHA);
+            } else {
+                SetLayeredWindowAttributes(w, 0, 255, LWA_ALPHA);
+                if (!(ex & WS_EX_LAYERED)) SetWindowLongW(w, GWL_EXSTYLE, ex);
+            }
         }
     }
     g_peekRestores.clear();
+    if (g_dimWinOn) DimWinSweep();
 }
 
 // runs every 100 ms: hover tooltips, and NIN_POPUPOPEN / NIN_POPUPCLOSE for version-4 tray icons
@@ -32952,7 +33058,10 @@ static void SnipPlaceEdits() {                                    // the filter 
 }
 static void SnipPaint(HDC dc) {
     int w = g_snipW, h = g_snipH;
-    HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = CreateCompatibleBitmap(dc, w, h); HGDIOBJ old = SelectObject(mem, bmp);
+    if (w <= 0 || h <= 0) return;
+    HDC mem = CreateCompatibleDC(dc); HBITMAP bmp = mem ? CreateCompatibleBitmap(dc, w, h) : nullptr;
+    if (!mem || !bmp) { if (bmp) DeleteObject(bmp); if (mem) DeleteDC(mem); return; }
+    HGDIOBJ old = SelectObject(mem, bmp);
     {
         Graphics g(mem); g.SetSmoothingMode(SmoothingModeAntiAlias); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
         SolidBrush bg(Color(255, 14, 17, 24)); g.FillRectangle(&bg, 0, 0, w, h);
@@ -32986,6 +33095,7 @@ static void SnipPaint(HDC dc) {
                     DrawTextC(g, L"double-click to rename", RGB(0x6A, 0x72, 0x80), RectF((REAL)(q.left + Sc(4)), (REAL)(q.top + Sc(2)), (REAL)(q.right - q.left - Sc(8)), (REAL)Sc(18)), 8.f, false, StringAlignmentFar);
                 FillRectC(g, RGB(70, 78, 92), q.left + Sc(4), q.top + Sc(21), Sc(28), 1);
             } else {
+                if (r.idx < 0 || r.idx >= (int)g_snips.size()) { cy += hh; continue; }
                 if (g_snipDragging && g_snipRows[(size_t)v].idx == g_snipDrag)
                     FillRectC(g, C_ACCENT, q.left, q.top, q.right - q.left, q.bottom - q.top, 40);
                 if (r.idx == g_snipSel) FillRectC(g, C_ACCENT, q.left, q.top, q.right - q.left, q.bottom - q.top, 60);
@@ -33030,14 +33140,15 @@ static void SnipPaste(int i) {                                    // copy it, th
     if (g_taskbar) SetTimer(g_taskbar, 6, 180, nullptr);          // the taskbar's paste timer sends Ctrl+V
 }
 static void SnipEditDlg(int i) {                                  // -1 = a new snippet
-    std::wstring name = i >= 0 ? g_snips[i].name : L"", folder = i >= 0 ? g_snips[i].folder : L"", text = i >= 0 ? g_snips[i].text : L"";
+    bool valid = (i >= 0 && i < (int)g_snips.size());
+    std::wstring name = valid ? g_snips[i].name : L"", folder = valid ? g_snips[i].folder : L"", text = valid ? g_snips[i].text : L"";
     g_snipEditing = true;
     bool ok = PromptText(g_snipWnd, L"Snippet name", L"A short name for this snippet.", name) && !name.empty()
            && PromptText(g_snipWnd, L"Snippet folder", L"A folder to group it under. Leave it empty for none.", folder)
            && PromptText(g_snipWnd, L"Snippet text", L"The text to paste. Newlines are kept. {date} {time} {datetime} {clipboard} {clipboard:2} expand when it is pasted.", text) && !text.empty();
     g_snipEditing = false;
     if (!ok) return;
-    if (i >= 0) { g_snips[i].name = name; g_snips[i].folder = folder; g_snips[i].text = text; }
+    if (i >= 0 && i < (int)g_snips.size()) { g_snips[i].name = name; g_snips[i].folder = folder; g_snips[i].text = text; }
     else { Snip s; s.name = name; s.folder = folder; s.text = text; g_snips.push_back(s); }
     SnipSave(); SnipBuildRows();
     if (g_snipWnd) InvalidateRect(g_snipWnd, nullptr, FALSE);
@@ -33049,11 +33160,11 @@ static void ShowSnippets() {
     g_snipSel = -1; g_snipScroll = 0; g_snipBtn = 0;
     int w = Sc(480), h = Sc(452); g_snipW = w; g_snipH = h;
     int x = (GetSystemMetrics(SM_CXSCREEN) - w) / 2, y = (GetSystemMetrics(SM_CYSCREEN) - h) / 2;
-    SetWindowPos(g_snipWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE);
-    AnimShow(g_snipWnd);
+    SetWindowPos(g_snipWnd, HWND_TOPMOST, x, y, w, h, SWP_NOACTIVATE | SWP_NOREDRAW);
     SnipPlaceEdits();
-    ForceForeground(g_snipWnd);
     InvalidateRect(g_snipWnd, nullptr, FALSE);
+    AnimShow(g_snipWnd);
+    ForceForeground(g_snipWnd);
 }
 static void SnipRenameFolder(const std::wstring& from) {       // 4.34.0: rename one folder: every snippet in it follows
     if (from.empty() || from == L"Snippets") return;
@@ -34179,7 +34290,7 @@ class BarDrop : public IDropTarget {
         else if (want >= 0 && want < (int)g_btns.size() && g_btns[want].hwnd && !m_activated && now - m_hoverSince >= 600) {
             m_activated = true;
             HWND hw = g_btns[want].hwnd;
-            if (IsWindow(hw)) { if (IsIconic(hw)) ShowWindow(hw, SW_RESTORE); ForceForeground(hw); }
+            if (IsWindow(hw)) { if (IsIconic(hw)) ShowWindowAsync(hw, SW_RESTORE); ForceForeground(hw); }
         }
         if (hit.zone == DZ_NONE) {                               // Start / tray / clock / strip: no-drop
             if (m_cur) { m_cur->DragLeave(); DropCur(); }
@@ -34219,6 +34330,7 @@ class BarDrop : public IDropTarget {
 public:
     explicit BarDrop(HWND bar) : m_ref(1), m_bar(bar), m_cur(nullptr), m_reqKey(-2), m_data(nullptr),
         m_pinnable(false), m_firstAlready(-1), m_anyFresh(false), m_hoverBtn(-2), m_hoverSince(0), m_activated(false) {}
+    ~BarDrop() { Finish(); }
     STDMETHODIMP QueryInterface(REFIID riid, void** pp) override {
         if (!pp) return E_POINTER;
         if (riid == IID_IUnknown || riid == IID_IDropTarget) { *pp = static_cast<IDropTarget*>(this); AddRef(); return S_OK; }
@@ -34651,6 +34763,7 @@ static void GenieTick() {
 }
 
 static LRESULT CALLBACK GenieProc(HWND h, UINT m, WPARAM w, LPARAM l) {
+    if (m == WM_ERASEBKGND) return 1;
     if (m == WM_TIMER && w == 1) {
         GenieTick();
         return 0;
@@ -34699,16 +34812,20 @@ static void GenieStart(HWND hwnd, bool minimizing) {
                                      nullptr, nullptr, g_inst, nullptr);
         if (g_genieWnd) SetLayeredWindowAttributes(g_genieWnd, 0, 255, LWA_ALPHA);
     } else {
-        SetWindowPos(g_genieWnd, HWND_TOPMOST, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        SetWindowPos(g_genieWnd, HWND_TOPMOST, mr.left, mr.top, mr.right - mr.left, mr.bottom - mr.top, SWP_NOACTIVATE | SWP_NOREDRAW);
     }
-    ShowWindow(g_genieWnd, SW_SHOWNOACTIVATE);
+    if (!g_genieWnd) { g_genie.active = false; return; }
 
     for (int k = 0; k < GENIE_SLICES; ++k) {
         if (FAILED(DwmRegisterThumbnail(g_genieWnd, hwnd, &g_genie.thumbs[k]))) {
             g_genie.thumbs[k] = nullptr;
         }
     }
-    SetTimer(g_genieWnd, 1, 16, nullptr);
+    GenieTick();                                                 // 4.82.1: position thumbnails BEFORE showing overlay
+    if (g_genie.active) {
+        ShowWindow(g_genieWnd, SW_SHOWNOACTIVATE);
+        SetTimer(g_genieWnd, 1, 16, nullptr);
+    }
 }
 
 static void CALLBACK GenieWinEventProc(HWINEVENTHOOK hHook, DWORD ev, HWND hwnd, LONG idObj, LONG idChild, DWORD dwEventThread, DWORD dwmsEventTime) {
@@ -34834,8 +34951,9 @@ static bool BarDibEnsure(int w, int h) {
     HDC sdc = GetDC(nullptr);
     g_barDib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &g_barBits, nullptr, 0);
     ReleaseDC(nullptr, sdc);
-    if (!g_barDib) return false;
+    if (!g_barDib || !g_barBits) { if (g_barDib) { DeleteObject(g_barDib); g_barDib = nullptr; } return false; }
     if (!g_barDibDC) g_barDibDC = CreateCompatibleDC(nullptr);
+    if (!g_barDibDC) { DeleteObject(g_barDib); g_barDib = nullptr; g_barBits = nullptr; return false; }
     g_barDibOld = SelectObject(g_barDibDC, g_barDib);
     g_barDibW = w; g_barDibH = h;
     return true;
@@ -34988,10 +35106,10 @@ static void BarRender(HWND h) {
             }
             if (b.hwnd) {
                 HICON ov = nullptr;
-                EnterCriticalSection(&g_taskCs);
+                { TaskLockGuard lk(&g_taskLock);
                 auto itO = g_taskOverlay.find(b.hwnd);
                 if (itO != g_taskOverlay.end()) ov = itO->second;
-                LeaveCriticalSection(&g_taskCs);
+                }
                 if (ov) DrawIconG(g, ov, ix + ip - 12, iy + ip - 12, 14);
             }
         }
@@ -35041,10 +35159,10 @@ static void BarRender(HWND h) {
                 int bw = b.rc.right - b.rc.left, iw = active ? bw : 16;
                 FillRectC(g, active ? C_ACCENT : c.muted, b.rc.left + (bw - iw) / 2, H - 6, iw, 2);
                 TaskbarProgress tp = {};
-                EnterCriticalSection(&g_taskCs);
+                { TaskLockGuard lk(&g_taskLock);
                 auto itP = g_taskProgress.find(b.hwnd);
                 if (itP != g_taskProgress.end()) tp = itP->second;
-                LeaveCriticalSection(&g_taskCs);
+                }
                 if (tp.state != TBPF_NOPROGRESS && tp.state != 0) {
                     int ph = 3, py = H - 9;
                     COLORREF progCol = RGB(0x10, 0xB9, 0x81);
@@ -35290,8 +35408,9 @@ static bool SecDibEnsure(SecMon* s, int w, int h) {
     HDC sdc = GetDC(nullptr);
     s->dib = CreateDIBSection(sdc, &bi, DIB_RGB_COLORS, &s->bits, nullptr, 0);
     ReleaseDC(nullptr, sdc);
-    if (!s->dib) return false;
+    if (!s->dib || !s->bits) { if (s->dib) { DeleteObject(s->dib); s->dib = nullptr; } return false; }
     if (!s->dc) s->dc = CreateCompatibleDC(nullptr);
+    if (!s->dc) { DeleteObject(s->dib); s->dib = nullptr; s->bits = nullptr; return false; }
     s->old = SelectObject(s->dc, s->dib);
     s->dw = w; s->dh = h;
     return true;
@@ -35376,10 +35495,10 @@ static void SecRender(SecMon* s) {
             }
             if (b.hwnd) {
                 HICON ov = nullptr;
-                EnterCriticalSection(&g_taskCs);
+                { TaskLockGuard lk(&g_taskLock);
                 auto itO = g_taskOverlay.find(b.hwnd);
                 if (itO != g_taskOverlay.end()) ov = itO->second;
-                LeaveCriticalSection(&g_taskCs);
+                }
                 if (ov) DrawIconG(g, ov, ix + BarIconPx() - 12, iy + BarIconPx() - 12, 14);
             }
             if (g_barCenter) continue;                             // 4.39.0: centred squares are icons only, like the primary bar's
@@ -35389,10 +35508,10 @@ static void SecRender(SecMon* s) {
             FillRectC(g, active ? C_ACCENT : c.muted, r.left + (bw - iw) / 2, H - 6, iw, 2);
             if (b.hwnd) {
                 TaskbarProgress tp = {};
-                EnterCriticalSection(&g_taskCs);
+                { TaskLockGuard lk(&g_taskLock);
                 auto itP = g_taskProgress.find(b.hwnd);
                 if (itP != g_taskProgress.end()) tp = itP->second;
-                LeaveCriticalSection(&g_taskCs);
+                }
                 if (tp.state != TBPF_NOPROGRESS && tp.state != 0) {
                     int ph = 3, py = H - 9;
                     COLORREF progCol = RGB(0x10, 0xB9, 0x81);
@@ -35475,7 +35594,11 @@ static void SecLayoutAll() {
         BarHSwap bh(MonBarHeight(s->mon));                          // 4.32.0: this display's bar may be another size
         int y = g_barTop ? s->rc.top : s->rc.bottom - TASKBAR_H;
         if (g_autoHide && s->hidden) y = g_barTop ? s->rc.top - (TASKBAR_H - 2) : s->rc.bottom - 2;   // 4.79.0: 2px strip, like the main bar
-        SetWindowPos(s->bar, HWND_TOPMOST, s->rc.left, y, W, TASKBAR_H, SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
+        RECT cur = {}; GetWindowRect(s->bar, &cur);
+        RECT want = { s->rc.left, y, s->rc.left + W, y + TASKBAR_H };
+        bool vis = IsWindowVisible(s->bar) != FALSE;
+        if (!FlickerRectEq(cur, want) || vis != show)
+            SetWindowPos(s->bar, HWND_TOPMOST, s->rc.left, y, W, TASKBAR_H, SWP_NOACTIVATE | SWP_NOCOPYBITS | (show ? SWP_SHOWWINDOW : SWP_HIDEWINDOW));
     }
     SecInvalidateAll();
 }
@@ -35495,7 +35618,8 @@ static void SecDestroyAll() {
     g_sec.clear();
 }
 static void SecRestoreWorkAreas() {
-    for (auto s : g_sec) { RECT wa = s->rc; SystemParametersInfoW(SPI_SETWORKAREA, 0, &wa, SPIF_SENDCHANGE); }
+    for (auto s : g_sec) { RECT wa = s->rc; SystemParametersInfoW(SPI_SETWORKAREA, 0, &wa, 0); }
+    if (!g_sec.empty()) SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
 }
 static BOOL CALLBACK SecEnumMon(HMONITOR hm, HDC, LPRECT, LPARAM) {
     MONITORINFO mi = {}; mi.cbSize = sizeof(mi);
@@ -35982,11 +36106,19 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == 2) {
             ThumbTick(); ChevStripTick(); BarAutoHideTick(); BarTipTick(h); HotCornerTick();
-            if (!g_flash.empty()) { InvalidateRect(h, nullptr, FALSE); SecInvalidateAll(); }
-            if (g_dropFlashPin >= 0) {                           // 4.79.0: already-pinned flash blink / expiry
-                if (GetTickCount64() >= g_dropFlashUntil) g_dropFlashPin = -1;
-                InvalidateBar();
+            static int s_lastFlashLit = -1;
+            bool needFlashRepaint = false;
+            int litNow = FlashIsLit() ? 1 : 0;
+            if (!g_flash.empty()) {
+                if (litNow != s_lastFlashLit) needFlashRepaint = true;
             }
+            if (g_dropFlashPin >= 0) {                           // 4.79.0: already-pinned flash blink / expiry
+                if (GetTickCount64() >= g_dropFlashUntil) { g_dropFlashPin = -1; needFlashRepaint = true; }
+                else if (litNow != s_lastFlashLit) needFlashRepaint = true;
+            }
+            if (!g_flash.empty() || g_dropFlashPin >= 0) s_lastFlashLit = litNow;
+            else s_lastFlashLit = -1;
+            if (needFlashRepaint) InvalidateBar();
             return 0;
         }
         if (w == 3) { KillTimer(h, 3); if (g_swOn && !g_swShown) SwShow(); return 0; }
@@ -36050,6 +36182,11 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_APP_WIDGETPICK: ShowWidgetPicker(g_desktop); return 0;             // 4.59.0: Ctrl+Alt+W
     case WM_APP_SETTINGS: ShowSettings(); return 0;                            // 4.59.0: Ctrl+Alt+S
     case WM_APP_VOL: VolChange(w ? 3 : -3); PollIndicators(false); return 0;   // async Ctrl+Left/Right volume
+    case WM_APP_REMOTEVOL:
+        if (w == 1) VolChange((int)(INT_PTR)l);
+        else if (w == 2) VolToggleMute();
+        PollIndicators(false);
+        return 0;
     case WM_APP_TOUR: ShowTour(); return 0;                                    // async F1/F2 tutorial
     case WM_APP_SCGUIDE: ShowShortcutGuide(); return 0;                        // async Win+? shortcut guide
     case WM_APP_INSTOFF: InstantPower(0); return 0;                            // 4.54.0: Ctrl+Shift+T
@@ -38033,10 +38170,12 @@ static bool STLpCapture(int w, int h) {         // 4.26.0: the blurred desktop r
 }
 #ifdef _MSC_VER
 #pragma optimize("", off)
+#elif defined(__GNUC__) && !defined(__clang__)
+#pragma GCC optimize("O0")
 #endif
 static void RunSelfTestRender() {
     STAdd(L""); STAdd(L"Visual render (Aero Glass + Metro tablet mode)");
-    ULONG_PTR tok = 0; GdiplusStartupInput gi; GdiplusStartup(&tok, &gi, nullptr);
+    ULONG_PTR tok = 0; GdiplusStartupInput gi; if (GdiplusStartup(&tok, &gi, nullptr) == Ok) InterlockedIncrement(&g_gdipActive);
     WNDCLASSEXW wc = {}; wc.cbSize = sizeof(wc); wc.lpfnWndProc = SelfTestProbeProc;
     wc.hInstance = g_inst; wc.lpszClassName = L"StarDesktopSelfTestProbe"; RegisterClassExW(&wc);
     // hidden probe windows: only used as a DC source for BeginPaint / UpdateLayeredWindow, never shown
@@ -38750,7 +38889,7 @@ static void RunSelfTestRender() {
     }
     STInfo(L"render passes (all)", std::to_wstring(pass) + L" ok, " + std::to_wstring(fail) + L" failed");
     UnregisterClassW(L"StarDesktopSelfTestProbe", g_inst);
-    GdiplusShutdown(tok);
+    if (tok) { InterlockedDecrement(&g_gdipActive); GdiplusShutdown(tok); }
 }
 static int RunSelfTest() {
     std::wstring dir; STPath(dir);
@@ -41520,16 +41659,17 @@ static int RunSelfTest() {
         STCheck(wcscmp(CLS_SHORTCUTS, L"StarDesktopShortcuts") == 0, L"4.51.0 Shortcut Guide cheat-sheet overlay class and registration", L"");
 
         // 5. Thumbnail Toolbar Media Buttons
-        EnterCriticalSection(&g_taskCs);
+        bool thumbBtnsStored = false;
+        { TaskLockGuard lk(&g_taskLock);
         HWND testHwnd = (HWND)0x1234;
         ThumbBtnInfo tbi = {};
         THUMBBUTTON tb1 = {}; tb1.iId = 101; tb1.dwFlags = (THUMBBUTTONFLAGS)0; wcscpy_s(tb1.szTip, L"Play/Pause");
         THUMBBUTTON tb2 = {}; tb2.iId = 102; tb2.dwFlags = (THUMBBUTTONFLAGS)0; wcscpy_s(tb2.szTip, L"Next Track");
         tbi.buttons.push_back(tb1); tbi.buttons.push_back(tb2);
         g_taskThumbBtns[testHwnd] = tbi;
-        bool thumbBtnsStored = (g_taskThumbBtns.count(testHwnd) == 1 && g_taskThumbBtns[testHwnd].buttons.size() == 2 && g_taskThumbBtns[testHwnd].buttons[0].iId == 101);
+        thumbBtnsStored = (g_taskThumbBtns.count(testHwnd) == 1 && g_taskThumbBtns[testHwnd].buttons.size() == 2 && g_taskThumbBtns[testHwnd].buttons[0].iId == 101);
         g_taskThumbBtns.erase(testHwnd);
-        LeaveCriticalSection(&g_taskCs);
+        }
         STCheck(thumbBtnsStored, L"4.51.0 Taskbar Thumbnail Toolbar media buttons registration (ITaskbarList3)", L"");
 
         // 6. Secondary Taskbar Clock & System Tray Duplication
@@ -42308,7 +42448,7 @@ static int RunSelfTest() {
                 std::to_wstring(dtIc) + L" ms");
 
         // 3. Floating widget created via SkinMakeWindow must succeed UpdateLayeredWindow, be visible, owned by g_desktop, and ABOVE g_desktop
-        ULONG_PTR gtok = 0; GdiplusStartupInput gi; GdiplusStartup(&gtok, &gi, nullptr);
+        ULONG_PTR gtok = 0; GdiplusStartupInput gi; if (GdiplusStartup(&gtok, &gi, nullptr) == Ok) InterlockedIncrement(&g_gdipActive);
         WNDCLASSEXW wcd = {}; wcd.cbSize = sizeof(wcd); wcd.lpfnWndProc = DeskProc;
         wcd.hInstance = g_inst; wcd.lpszClassName = CLS_DESK; RegisterClassExW(&wcd);
         WNDCLASSEXW wcs = {}; wcs.cbSize = sizeof(wcs); wcs.lpfnWndProc = SkinProc;
@@ -42342,7 +42482,7 @@ static int RunSelfTest() {
         g_cws = svCws;
         UnregisterClassW(CLS_SKIN, g_inst);
         UnregisterClassW(CLS_DESK, g_inst);
-        GdiplusShutdown(gtok);
+        if (gtok) { InterlockedDecrement(&g_gdipActive); GdiplusShutdown(gtok); }
 
         STCheck(ulwOk && visOk && ownerOk && aboveDesk,
                 L"drawn floating widget succeeds ULW_ALPHA, is visible, owned by desktop, and strictly above g_desktop",
@@ -42413,7 +42553,7 @@ static int RunSelfTest() {
         STCheck(filterOk, L"per-desktop widgets & sticky notes isolate cleanly per Space and parse desk=<n>", L"");
 
         // 4. Floating glass Space HUD renders cleanly via ULW_ALPHA
-        ULONG_PTR htok = 0; GdiplusStartupInput hgi; GdiplusStartup(&htok, &hgi, nullptr);
+        ULONG_PTR htok = 0; GdiplusStartupInput hgi; if (GdiplusStartup(&htok, &hgi, nullptr) == Ok) InterlockedIncrement(&g_gdipActive);
         WNDCLASSEXW hwc = {}; hwc.cbSize = sizeof(hwc); hwc.lpfnWndProc = VdHudProc;
         hwc.hInstance = g_inst; hwc.lpszClassName = CLS_VDHUD; RegisterClassExW(&hwc);
         HWND hh = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, CLS_VDHUD, L"", WS_POPUP,
@@ -42421,7 +42561,7 @@ static int RunSelfTest() {
         g_vdHudDesk = 0; g_vdHudLastUlwOk = false;
         if (hh) { VdHudRender(hh, 240); DestroyWindow(hh); }
         UnregisterClassW(CLS_VDHUD, g_inst);
-        GdiplusShutdown(htok);
+        if (htok) { InterlockedDecrement(&g_gdipActive); GdiplusShutdown(htok); }
         STCheck(g_vdHudLastUlwOk, L"macOS floating glass Space HUD renders cleanly via UpdateLayeredWindow(ULW_ALPHA)", L"");
     }
 
@@ -42540,7 +42680,7 @@ static int RunSelfTest() {
         QrMatrix qr = {}; bool qrOk = QrEncodeUtf8("https://gitlab.com/ibay770/stardesktop", qr) && qr.size >= 21;
         bool lwPaintOk = false;
         {
-            ULONG_PTR gtok = 0; GdiplusStartupInput gi; GdiplusStartup(&gtok, &gi, nullptr);
+            ULONG_PTR gtok = 0; GdiplusStartupInput gi; if (GdiplusStartup(&gtok, &gi, nullptr) == Ok) InterlockedIncrement(&g_gdipActive);
             {
                 Bitmap bmp(320, 200, PixelFormat32bppARGB);
                 Graphics g(&bmp);
@@ -42552,7 +42692,7 @@ static int RunSelfTest() {
                 g_liveWallMode = svLwm;
                 lwPaintOk = (bmp.GetWidth() == 320 && bmp.GetHeight() == 200);
             }
-            GdiplusShutdown(gtok);
+            if (gtok) { InterlockedDecrement(&g_gdipActive); GdiplusShutdown(gtok); }
         }
         STCheck(calcOk && convOk && qrOk && lwPaintOk,
                 L"functional feature sweep passes (calculator, unit converter, offline QR encoder, live wallpapers)",
@@ -43163,6 +43303,39 @@ static int RunSelfTest() {
                 std::to_wstring(dt) + L" ms");
     }
 
+    STAdd(L"4.82.1 Crash & Flicker Hardening");
+    {
+        // 1. 3-state EnsureCsOnce initializes once safely and allows Enter/Leave
+        static CRITICAL_SECTION s_stCs; static volatile LONG s_stCsState = 0;
+        EnsureCsOnce(&s_stCsState, &s_stCs);
+        EnsureCsOnce(&s_stCsState, &s_stCs);
+        bool csOk = (s_stCsState == 2);
+        if (csOk) { EnterCriticalSection(&s_stCs); LeaveCriticalSection(&s_stCs); }
+        // 2. g_taskLock (SRWLOCK_INIT) is immediately usable before RegisterTaskbarListCOM()
+        { TaskLockGuard lk(&g_taskLock); csOk = csOk && true; }
+        STCheck(csOk, L"4.82.1 EnsureCsOnce 3-state init + static SRWLOCK g_taskLock safe from process load", L"");
+
+        // 3. LayoutBtns preserves g_chevHot while overflow chevron exists (fixes hover repaint loop)
+        std::vector<Btn> svBtns = g_btns; std::vector<int> svOver = g_btnOver;
+        RECT svChev = g_chevRect; int svHot = g_chevHot; bool svCtr = g_barCenter; int svVd = g_vdCount;
+        g_barCenter = false; g_vdCount = 1; g_btns.clear();
+        for (int k = 0; k < 25; ++k) { Btn b = {}; b.pin = -1; g_btns.push_back(b); }
+        LayoutBtns(800);
+        g_chevHot = 1;
+        LayoutBtns(800);
+        bool chevPreserved = !g_btnOver.empty() && g_chevHot == 1;
+        g_btns.clear();
+        LayoutBtns(800);
+        bool chevCleared = g_btnOver.empty() && g_chevHot == 0;
+        g_btns = svBtns; g_btnOver = svOver; g_chevRect = svChev; g_chevHot = svHot; g_barCenter = svCtr; g_vdCount = svVd;
+        STCheck(chevPreserved && chevCleared, L"4.82.1 LayoutBtns preserves g_chevHot on overflow and clears when empty", L"");
+
+        // 4. Mac482OwnIntegrityRid succeeds with SECURITY_MAX_SID_SIZE buffer
+        DWORD rid = Mac482OwnIntegrityRid();
+        STCheck(rid >= 0x1000 && rid <= 0x5000, L"4.82.1 Mac482OwnIntegrityRid reads token integrity RID cleanly",
+                L"RID=0x" + std::to_wstring(rid));
+    }
+
     STAdd(L"");
     STAdd(g_stFail ? L"RESULT: FAILED - see the [FAIL] lines above" : L"RESULT: all checks passed");
     STEmit();
@@ -43171,8 +43344,11 @@ static int RunSelfTest() {
 }
 #ifdef _MSC_VER
 #pragma optimize("", on)
+#elif defined(__GNUC__) && !defined(__clang__)
+#pragma GCC reset_options
 #endif
 
+static DWORD WINAPI LocationAllowThread(LPVOID) { LocationAllowAll(true); return 0; }
 // 4.74.0: Heavy I/O, COM, indexing & background services run 15 ms AFTER the desktop/taskbar are painted
 // and ShellDesktopSwitchEvent has already dismissed the Windows logon screen.
 static void RunDeferredStartup() {
@@ -43183,7 +43359,11 @@ static void RunDeferredStartup() {
     Index477MaybeAutostart();       // 4.77.0: opt-in central index + content index (default off)
     DimWinStart();   // 4.79.0: dim inactive windows is OFF by default; starts only on explicit DimWindows=1
     BuildStartIndex();
-    if (g_autoAllowLocation) LocationAllowAll(true);
+    if (g_autoAllowLocation) {
+        // 4.82.1: offload StartServiceW(lfsvc) off UI thread so SCM never stalls logon/shell
+        HANDLE lt = CreateThread(nullptr, 0, LocationAllowThread, nullptr, 0, nullptr);
+        if (lt) CloseHandle(lt);
+    }
     if (g_remoteServerOn) RemoteServerStart();
     RegisterTaskbarListCOM();
     if (g_desktop) {
@@ -43229,7 +43409,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (pfnSetDpiCtx) pfnSetDpiCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     else SetProcessDPIAware();
     OleInitialize(nullptr);                       // COM (apartment) + OLE drag and drop
-    GdiplusStartupInput gi; GdiplusStartup(&g_gdipToken, &gi, nullptr);
+    GdiplusStartupInput gi; if (GdiplusStartup(&g_gdipToken, &gi, nullptr) == Ok) InterlockedIncrement(&g_gdipActive);
     EnablePrivilege(SE_SHUTDOWN_NAME);
     EnablePrivilege(SE_SYSTEMTIME_NAME); EnablePrivilege(SE_TIME_ZONE_NAME);   // 4.40.0: the clock menu may set the time and the zone
     EnablePrivilege(SE_DEBUG_NAME);      // 4.53.0: double Esc can force-close elevated apps
@@ -43485,7 +43665,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_snapHook) UnhookWinEvent(g_snapHook);
     if (g_notifyId) SHChangeNotifyDeregister(g_notifyId);
     RECT full = { 0, 0, g_scrW, g_scrH };
-    SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, SPIF_SENDCHANGE);
+    SystemParametersInfoW(SPI_SETWORKAREA, 0, &full, 0);
+    SendNotifyMessageW(HWND_BROADCAST, WM_SETTINGCHANGE, SPI_SETWORKAREA, 0);
     SecRestoreWorkAreas(); SecDestroyAll();
     FreeIcons(); FreeWallCache(); delete g_wall;
     VolRelease();
@@ -43512,10 +43693,9 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     if (g_perfWnd) { DestroyWindow(g_perfWnd); g_perfWnd = nullptr; }
     if (g_usWnd) { DestroyWindow(g_usWnd); g_usWnd = nullptr; }
     RevokeTaskbarListCOM();
-    GdiplusShutdown(g_gdipToken);
+    if (g_gdipToken) { InterlockedDecrement(&g_gdipActive); GdiplusShutdown(g_gdipToken); g_gdipToken = 0; }
     OleUninitialize();
-    DeleteCriticalSection(&g_evCs);
-    DeleteCriticalSection(&g_startCs);
+    // 4.82.1: intentionally keep g_evCs / g_startCs alive until process exit so detached/slow worker threads cannot fault on shutdown
     for (auto& n : g_notifs) if (n.icon) DestroyIcon(n.icon);   // icons were copied with CopyIcon in NotifAdd
     g_notifs.clear();
     if (g_restart) {

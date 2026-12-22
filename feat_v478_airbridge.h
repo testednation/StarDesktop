@@ -1600,12 +1600,12 @@ static bool Ab478SvcRegSetMulti(const wchar_t* name, const std::vector<std::wstr
     RegCloseKey(k);
     return r == ERROR_SUCCESS;
 }
-static CRITICAL_SECTION g_ab478PushCs; static bool g_ab478PushCsInit = false;
+static CRITICAL_SECTION g_ab478PushCs; static volatile LONG g_ab478PushCsInit = 0;
 static std::vector<Ab478PushSub> g_ab478Subs;
 static bool g_ab478SubsLoaded = false;
 static std::string g_ab478VapidPriv;         // 32 raw bytes, empty until ensured
 static void Ab478PushEnsureCs() {
-    if (!g_ab478PushCsInit) { InitializeCriticalSection(&g_ab478PushCs); g_ab478PushCsInit = true; }
+    EnsureCsOnce(&g_ab478PushCsInit, &g_ab478PushCs);
 }
 static void Ab478SubsLoadLocked() {
     if (g_ab478SubsLoaded) return;

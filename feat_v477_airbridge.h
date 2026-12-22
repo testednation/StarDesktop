@@ -325,10 +325,10 @@ struct Ab477WsClient {
     Ab477WsClient() { InitializeCriticalSection(&sendCs); }
     ~Ab477WsClient() { DeleteCriticalSection(&sendCs); }
 };
-static CRITICAL_SECTION g_ab477WsCs; static bool g_ab477WsCsInit = false;
+static CRITICAL_SECTION g_ab477WsCs; static volatile LONG g_ab477WsCsInit = 0;
 static std::vector<std::shared_ptr<Ab477WsClient>> g_ab477WsClients;
 static void Ab477WsEnsureCs() {
-    if (!g_ab477WsCsInit) { InitializeCriticalSection(&g_ab477WsCs); g_ab477WsCsInit = true; }
+    EnsureCsOnce(&g_ab477WsCsInit, &g_ab477WsCs);
 }
 static int Ab477WsClientCount() {
     Ab477WsEnsureCs();
@@ -338,13 +338,14 @@ static int Ab477WsClientCount() {
     return n;
 }
 static bool Ab477WsSendFrame(const std::shared_ptr<Ab477WsClient>& c, int opcode, const std::string& payload) {
-    if (!c || c->dead) return false;
+    if (!c || InterlockedCompareExchange(&c->dead, 0, 0)) return false;
     std::string frame = Ab477WsEncodeFrame(opcode, payload);
     EnterCriticalSection(&c->sendCs);
+    if (InterlockedCompareExchange(&c->dead, 0, 0)) { LeaveCriticalSection(&c->sendCs); return false; }
     bool ok = c->tls ? Ab477TlsSend(c->tls, frame.data(), frame.size())
                      : AbSendAll(c->s, frame.data(), frame.size());
-    LeaveCriticalSection(&c->sendCs);
     if (!ok) { InterlockedExchange(&c->dead, 1); shutdown(c->s, SD_BOTH); }
+    LeaveCriticalSection(&c->sendCs);
     return ok;
 }
 // Push a JSON text event to every WS client (or only one device when
@@ -527,9 +528,11 @@ static bool Ab477WsUpgrade(SOCKET s, const std::string& head, const std::string&
     g_ab477WsClients.erase(std::remove(g_ab477WsClients.begin(), g_ab477WsClients.end(), client),
                            g_ab477WsClients.end());
     LeaveCriticalSection(&g_ab477WsCs);
+    EnterCriticalSection(&client->sendCs);
     InterlockedExchange(&client->dead, 1);
-    if (client->tls) Ab477TlsClose(client->tls);
+    if (client->tls) { Ab477TlsClose(client->tls); client->tls = nullptr; }
     closesocket(s);
+    LeaveCriticalSection(&client->sendCs);
     Ab477PresenceChanged();
     return true;
 }

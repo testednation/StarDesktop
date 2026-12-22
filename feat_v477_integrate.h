@@ -22,25 +22,33 @@ static volatile LONG g_ci477Indexing = 0;
 static volatile LONG g_ci477Cancel = 0;
 static std::wstring g_ci477Status = L"off";
 static CRITICAL_SECTION g_ci477StatusCs;
-static bool g_ci477StatusCsReady = false;
+static volatile LONG g_ci477StatusCsReady = 0;
 static void Ci477SetStatus(const std::wstring& s) {
-    if (!g_ci477StatusCsReady) { InitializeCriticalSection(&g_ci477StatusCs); g_ci477StatusCsReady = true; }
+    EnsureCsOnce(&g_ci477StatusCsReady, &g_ci477StatusCs);
     EnterCriticalSection(&g_ci477StatusCs); g_ci477Status = s; LeaveCriticalSection(&g_ci477StatusCs);
 }
 static std::wstring Ci477GetStatus() {
-    if (!g_ci477StatusCsReady) return g_ci477Status;
+    EnsureCsOnce(&g_ci477StatusCsReady, &g_ci477StatusCs);
     EnterCriticalSection(&g_ci477StatusCs); std::wstring s = g_ci477Status; LeaveCriticalSection(&g_ci477StatusCs);
     return s;
 }
 static bool Ci477EnsureLoaded() {
-    if (InterlockedCompareExchange(&g_ci477Loaded, 0, 0)) return true;
-    std::wstring d = Ci477DirPath();
-    if (d.empty() || !g_ci477.Open(d)) return false;
-    g_ci477.Load();
-    DWORD capMB = RegGetDword(L"ContentIndexCapMB", 0);
-    g_ci477.SetSizeCapBytes((ULONGLONG)capMB * 1024ULL * 1024ULL);
-    InterlockedExchange(&g_ci477Loaded, 1);
-    return true;
+    LONG st = InterlockedCompareExchange(&g_ci477Loaded, 0, 0);
+    if (st == 2) return true;
+    if (InterlockedCompareExchange(&g_ci477Loaded, 1, 0) == 0) {
+        std::wstring d = Ci477DirPath();
+        if (d.empty() || !g_ci477.Open(d)) {
+            InterlockedExchange(&g_ci477Loaded, 0);
+            return false;
+        }
+        g_ci477.Load();
+        DWORD capMB = RegGetDword(L"ContentIndexCapMB", 0);
+        g_ci477.SetSizeCapBytes((ULONGLONG)capMB * 1024ULL * 1024ULL);
+        InterlockedExchange(&g_ci477Loaded, 2);
+        return true;
+    }
+    while ((st = InterlockedCompareExchange(&g_ci477Loaded, 0, 0)) == 1) SwitchToThread();
+    return st == 2;
 }
 static bool Ci477TextLike(const std::wstring& ext) {
     static const wchar_t* kExts[] = {
@@ -547,13 +555,10 @@ struct Ci478Watcher {
 };
 static std::vector<Ci478Watcher*> g_ci478Watchers;
 static CRITICAL_SECTION g_ci478WatchCs;
-static bool g_ci478WatchCsReady = false;
+static volatile LONG g_ci478WatchCsReady = 0;
 static volatile LONG64 g_ci478LastSaveTick = 0;
 static void Ci478WatchEnsureCs() {
-    if (!g_ci478WatchCsReady) {
-        InitializeCriticalSection(&g_ci478WatchCs);
-        g_ci478WatchCsReady = true;
-    }
+    EnsureCsOnce(&g_ci478WatchCsReady, &g_ci478WatchCs);
 }
 static void Ci478MaybeSave(bool force) {
     if (!g_ci477.Dirty()) return;
@@ -1000,9 +1005,9 @@ static void ContentIndex477Command(const std::wstring& argRaw) {
 // ------------------------------------------------- pending network results
 static std::vector<UltraRow> g_net477Pending;
 static CRITICAL_SECTION g_net477Cs;
-static bool g_net477CsReady = false;
+static volatile LONG g_net477CsReady = 0;
 static void Net477PushPending(std::vector<UltraRow> rows) {
-    if (!g_net477CsReady) { InitializeCriticalSection(&g_net477Cs); g_net477CsReady = true; }
+    EnsureCsOnce(&g_net477CsReady, &g_net477Cs);
     EnterCriticalSection(&g_net477Cs);
     g_net477Pending = std::move(rows);
     LeaveCriticalSection(&g_net477Cs);
@@ -1126,7 +1131,7 @@ static void Ultra477MergeExtras(const std::wstring& nameQ, const std::wstring& c
             if (!dup) matched.push_back(std::move(r));
         }
     };
-    if (g_net477CsReady) {
+    if (InterlockedCompareExchange(&g_net477CsReady, 0, 0) == 2) {
         std::vector<UltraRow> pend;
         EnterCriticalSection(&g_net477Cs);
         pend.swap(g_net477Pending);

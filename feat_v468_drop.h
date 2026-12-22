@@ -34,7 +34,7 @@ static std::wstring DropGetLanIp() {
 struct PortCheckResult { bool online = false; int rttMs = -1; std::wstring host; int port = 443; ULONGLONG checkedAt = 0; };
 static std::map<std::wstring, PortCheckResult> g_portCache;
 static CRITICAL_SECTION g_portCs;
-static bool g_portCsInit = false;
+static volatile LONG g_portCsInit = 0;
 
 static bool TcpPortProbe(const std::wstring& host, int port, int timeoutMs, int& rttMs) {
     rttMs = -1;
@@ -87,7 +87,7 @@ static DWORD WINAPI PortProbeThread(LPVOID lp) {
     if (key && ParseHostPort(*key, host, port)) {
         int rtt = -1;
         bool ok = TcpPortProbe(host, port, 1500, rtt);
-        if (!g_portCsInit) { InitializeCriticalSection(&g_portCs); g_portCsInit = true; }
+        EnsureCsOnce(&g_portCsInit, &g_portCs);
         EnterCriticalSection(&g_portCs);
         g_portCache[*key] = { ok, rtt, host, port, GetTickCount64() };
         LeaveCriticalSection(&g_portCs);
@@ -97,7 +97,7 @@ static DWORD WINAPI PortProbeThread(LPVOID lp) {
 }
 
 static std::wstring PortTokenValue(const std::wstring& spec) {
-    if (!g_portCsInit) { InitializeCriticalSection(&g_portCs); g_portCsInit = true; }
+    EnsureCsOnce(&g_portCsInit, &g_portCs);
     std::wstring key = Lower(Trim(spec));
     ULONGLONG now = GetTickCount64();
     bool needProbe = false;
@@ -229,7 +229,7 @@ static std::wstring g_shareFilePath;
 static std::wstring g_shareToken;
 static std::wstring g_shareHostIp;
 static CRITICAL_SECTION g_shareCs;
-static bool g_shareCsInit = false;
+static volatile LONG g_shareCsInit = 0;
 
 static std::wstring DropDownloadsDir() {
     std::wstring d = HomeDirW() + L"\\Downloads\\StarDrop";
@@ -430,7 +430,7 @@ static bool AirBridgeRunning();
 static std::wstring AirBridgeShareFile(const std::wstring& filePath);
 static std::wstring ShareStartFile(const std::wstring& filePath) {
     if (AirBridgeRunning()) return AirBridgeShareFile(filePath);   // 4.76.0: room vault takes over :8974
-    if (!g_shareCsInit) { InitializeCriticalSection(&g_shareCs); g_shareCsInit = true; }
+    EnsureCsOnce(&g_shareCsInit, &g_shareCs);
     std::wstring ip = DropGetLanIp();
     std::wstring tok = DropGenToken();
     EnterCriticalSection(&g_shareCs);
@@ -458,7 +458,7 @@ struct DropPeer {
 };
 
 static CRITICAL_SECTION g_dropCs;
-static bool g_dropCsInit = false;
+static volatile LONG g_dropCsInit = 0;
 static std::vector<DropPeer> g_dropPeers;
 static volatile LONG g_lsRunning = 0;
 static std::string g_lsFingerprint;
@@ -466,7 +466,7 @@ static std::string g_lsAlias;
 static std::wstring g_dropDefaultPeer;
 
 static void DropEnsureInit() {
-    if (!g_dropCsInit) { InitializeCriticalSection(&g_dropCs); g_dropCsInit = true; }
+    EnsureCsOnce(&g_dropCsInit, &g_dropCs);
     if (g_lsAlias.empty()) {
         wchar_t comp[128] = {}; DWORD n = 128;
         if (!GetComputerNameW(comp, &n) || !comp[0]) wcscpy_s(comp, L"StarDesktop-PC");
@@ -799,14 +799,17 @@ static void DropRelayOnReceive(const std::wstring& sender, const std::wstring& s
                 CreateDirectoryW(r.targetVal.c_str(), nullptr);
                 CopyFileW(savedFile.c_str(), (r.targetVal + L"\\" + FileNameOf(savedFile)).c_str(), FALSE);
             } else if (r.targetKind == L"peer") {
+                DropEnsureInit();
+                DropPeer matchedPeer; bool foundPeer = false;
                 EnterCriticalSection(&g_dropCs);
                 for (const auto& p : g_dropPeers) {
                     if (Lower(p.alias).find(Lower(r.targetVal)) != std::wstring::npos || p.ip == r.targetVal) {
-                        DropSendFilesToPeer(p, { savedFile });
+                        matchedPeer = p; foundPeer = true;
                         break;
                     }
                 }
                 LeaveCriticalSection(&g_dropCs);
+                if (foundPeer) DropSendFilesToPeer(matchedPeer, { savedFile });
             }
         }
     }
@@ -861,13 +864,17 @@ static void DropRadarPasteClipboard(HWND h) {
     } else if (IsClipboardFormatAvailable(CF_DIB)) {
         HANDLE hd = GetClipboardData(CF_DIB);
         if (hd) {
-            BITMAPINFO* bi = (BITMAPINFO*)GlobalLock(hd);
+            SIZE_T gsz = GlobalSize(hd);
+            BITMAPINFO* bi = (gsz >= sizeof(BITMAPINFOHEADER)) ? (BITMAPINFO*)GlobalLock(hd) : nullptr;
             if (bi) {
                 size_t pal = (bi->bmiHeader.biBitCount <= 8) ? (size_t)(bi->bmiHeader.biClrUsed ? bi->bmiHeader.biClrUsed : (1u << bi->bmiHeader.biBitCount)) * sizeof(RGBQUAD) : 0;
-                BYTE* bits = (BYTE*)bi + bi->bmiHeader.biSize + pal;
-                HDC dc = GetDC(nullptr);
-                HBITMAP hb = CreateDIBitmap(dc, &bi->bmiHeader, CBM_INIT, bits, bi, DIB_RGB_COLORS);
-                if (dc) ReleaseDC(nullptr, dc);
+                HBITMAP hb = nullptr;
+                if (bi->bmiHeader.biSize >= sizeof(BITMAPINFOHEADER) && (size_t)bi->bmiHeader.biSize + pal < (size_t)gsz) {
+                    BYTE* bits = (BYTE*)bi + bi->bmiHeader.biSize + pal;
+                    HDC dc = GetDC(nullptr);
+                    hb = CreateDIBitmap(dc, &bi->bmiHeader, CBM_INIT, bits, bi, DIB_RGB_COLORS);
+                    if (dc) ReleaseDC(nullptr, dc);
+                }
                 GlobalUnlock(hd);
                 if (hb) {
                     wchar_t td[MAX_PATH] = {}; GetTempPathW(MAX_PATH, td);

@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.0"><img src="https://img.shields.io/badge/release-v4.82.0-blue?style=flat-square" alt="Release v4.82.0"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1"><img src="https://img.shields.io/badge/release-v4.82.1-blue?style=flat-square" alt="Release v4.82.1"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows 10/11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -39,16 +39,16 @@
 
 ---
 
-## Download (`v4.82.0`)
+## Download (`v4.82.1`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.0):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.82.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
-| [`StarDesktop-Portable-4.82.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
-| [`StarDesktop-Portable-x86-4.82.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
-| [`StarDesktop-AirBridge-Extension-4.82.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
+| [`StarDesktop-Setup-4.82.1.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `see SHA256SUMS` |
+| [`StarDesktop-Portable-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `see SHA256SUMS` |
+| [`StarDesktop-Portable-x86-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386) | `see SHA256SUMS` |
+| [`StarDesktop-AirBridge-Extension-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `see SHA256SUMS` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -56,6 +56,7 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 
 ## Highlights
 
+- **Crash, Hang & Flicker Hardening (`4.82.1`):** Fixed the startup `0xC0000005` crash loop (`g_taskCs` entered by `BarRender`/`SecRender` before deferred `RegisterTaskbarListCOM()` — replaced with static `SRWLOCK g_taskLock`), fixed 17 racy/uninitialized lazy `CRITICAL_SECTION`s via 3-state `EnsureCsOnce`, resolved an AirBridge AB-BA deadlock and WebSocket TLS UAF, fixed external-restore Genie iterator invalidation & integrity-level buffer sizing, fixed `SnipPaint` out-of-bounds vector access and GDI+ shutdown guards, removed 30-second UI-thread hang vectors (`IsHungAppWindow`, `ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`, async `LocationAllowAll`), and eliminated 20+ flicker/flash sources (chevron hover loop, floating widget present-skip, Quick Settings `WM_APP_BRIGHT` churn, Spotlight `WS_CLIPCHILDREN`, pre-paint before `UpdateLayeredWindow`/`AnimShow`, Launchpad & Space HUD animation flashes, Aero Peek vs Dim-inactive fight, Dock/SecBar/Loupe/Prompt/PinImg flicker).
 - **Hard Leftovers (`4.82`):** CAB Quantum archives decode in search + content index (verified byte-exact against cabextract fixtures); central index replication (`:indexserver repl`, off by default, replication-scoped tokens, snapshot/delta + tombstones); JBIG2 PDF images decode (arithmetic symbol/text + generic/MMR subset, feeds OCR; Huffman/refinement/halftone unsupported and counted); external restores reverse-Genie from the Dock; `--shot` simulated screenshots; SASLprep NFKC for AES-256 PDF passwords. Still not shipped, honestly: 7z PPMd (two clean-room attempts not byte-exact vs 7z fixtures), JPX (third-party WIC codec only), compressed RAR (proprietary), PDF R7/AES-GCM.
 - **Partial Rows Closed (`4.81`):** macOS menu bar menus actually work (star/app/File/Edit/View/Window/Help), Genie minimize warps a snapshot into the Dock, Spotlight pill search in mac themes; PDF CCITT/DCT image streams decode and OCR via Windows OCR when available; cab/7z/rar entries extract into the content index with a USN journal tail on NTFS; central index gains per-user tokens (`:indexserver users`, /admin); Graph sign-in via browser PKCE (`:graphsearch auth browser`); AirBridge extension pairings survive restarts and `:airbridge service refresh` applies settings live. Honest limits in `docs/search-parity.md` / `docs/airbridge.md`.
 

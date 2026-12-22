@@ -72,10 +72,10 @@ struct MftWatcher {
     bool fallback = false;        // notifications unavailable: periodic rescan
 };
 static CRITICAL_SECTION g_watchCs;
-static bool g_watchCsReady = false;
+static volatile LONG g_watchCsReady = 0;
 static std::vector<MftWatcher*> g_watchers;
 static void WatchEnsureCs() {
-    if (!g_watchCsReady) { InitializeCriticalSection(&g_watchCs); g_watchCsReady = true; }
+    EnsureCsOnce(&g_watchCsReady, &g_watchCs);
 }
 static void WatchScheduleRescan(MftWatcher* w) {
     ULONGLONG now = GetTickCount64();

@@ -244,7 +244,7 @@ struct AbShareRec { std::string token, rel, toDev; int quota = 1; long long expi
 static AbSettings g_abSet;
 static bool g_abLoaded = false;
 static volatile LONG g_abRunning = 0;
-static CRITICAL_SECTION g_abCs; static bool g_abCsInit = false;
+static CRITICAL_SECTION g_abCs; static volatile LONG g_abCsInit = 0;
 static std::string g_abSecret;
 static std::map<std::string, AbDevice> g_abDevices;
 static std::map<std::string, AbPinRate> g_abPinRates;
@@ -262,7 +262,7 @@ static std::wstring AbVaultDir() {
     return d;
 }
 static void AbEnsureInit() {
-    if (!g_abCsInit) { InitializeCriticalSection(&g_abCs); g_abCsInit = true; }
+    EnsureCsOnce(&g_abCsInit, &g_abCs);
     if (g_abLoaded) return;
     g_abLoaded = true;
     { std::wstring v = RegGetStr(L"AbRoom"); if (!v.empty()) g_abSet.room = v; }
@@ -1181,6 +1181,8 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
         }
     } else if (method == "GET" && path == "/api/state") {
         if (needAuth()) {
+            // 4.82.1: compute extra (which may acquire g_ab481Cs) BEFORE g_abCs to preserve g_ab481Cs -> g_abCs lock order
+            std::string extra = Ab477StateJsonExtra(isHost, devId);
             EnterCriticalSection(&g_abCs);
             std::string devs;
             ULONGLONG now = GetTickCount64();
@@ -1200,7 +1202,7 @@ static DWORD WINAPI AbConnThread(LPVOID lp) {
                 ",\"chat\":" + std::string(g_abSet.chat ? "true" : "false") +
                 ",\"battery\":" + AbBatteryJson() + ",\"chatSeq\":" + std::to_string(g_abChatSeq) +
                 ",\"clipSeq\":" + std::to_string(g_abClipSeq) + ",\"devices\":[" + devs + "]" +
-                Ab477StateJsonExtra(isHost, devId) + "}";
+                extra + "}";
             LeaveCriticalSection(&g_abCs);
             AbJson(s, 200, j);
         }
@@ -1700,9 +1702,15 @@ static LRESULT CALLBACK AbFlyProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_ERASEBKGND: return 1;
     case WM_TIMER:
         if (w == 1) {
-            if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { ShowWindow(h, SW_HIDE); return 0; }
-            if (GetTickCount64() - g_abFlyShownAt > 15000 && g_abFlyHover == -2) { ShowWindow(h, SW_HIDE); return 0; }
-            InvalidateRect(h, nullptr, FALSE);
+            if (!IsWindowVisible(h)) { KillTimer(h, 1); return 0; }
+            if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) { KillTimer(h, 1); ShowWindow(h, SW_HIDE); return 0; }
+            if (GetTickCount64() - g_abFlyShownAt > 15000 && g_abFlyHover == -2) { KillTimer(h, 1); ShowWindow(h, SW_HIDE); return 0; }
+            static size_t s_lastFlyPeers = (size_t)-1; static int s_lastFlyHover = -99; static bool s_lastFlyRun = false;
+            bool run = AirBridgeRunning();
+            if (g_abFlyPeers.size() != s_lastFlyPeers || g_abFlyHover != s_lastFlyHover || run != s_lastFlyRun) {
+                s_lastFlyPeers = g_abFlyPeers.size(); s_lastFlyHover = g_abFlyHover; s_lastFlyRun = run;
+                InvalidateRect(h, nullptr, FALSE);
+            }
         }
         return 0;
     case WM_PAINT: {
@@ -1782,7 +1790,9 @@ static void AirBridgeFlyoutShow() {
     int x = mi.rcWork.left + ((mi.rcWork.right - mi.rcWork.left) - AB_FLY_W) / 2;
     int y = mi.rcWork.top + 10;
     g_abFlyShownAt = GetTickCount64();
+    SetTimer(g_abFlyWnd, 1, 250, nullptr);
     SetWindowPos(g_abFlyWnd, HWND_TOPMOST, x, y, AB_FLY_W, AB_FLY_H, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    InvalidateRect(g_abFlyWnd, nullptr, FALSE);
     InvalidateRect(g_abFlyWnd, nullptr, FALSE);
 }
 // Hot-edge drag detection: while the server is on, holding the left button
@@ -1856,16 +1866,24 @@ static void AirBridgeCommand(const std::wstring& argRaw) {
     auto rest = [&](size_t n) { return Trim(arg.substr(n)); };
     if (low == L"pin" || starts(L"pin ")) {   // not "pinqr" (toggle below)
         std::wstring v = rest(3);
-        if (Lower(v) == L"off" || v.empty()) { g_abSet.pin.clear(); AbSaveSettings(); tip(L"PIN off — anyone on your Wi-Fi can join."); }
+        if (Lower(v) == L"off" || v.empty()) {
+            EnterCriticalSection(&g_abCs); g_abSet.pin.clear(); LeaveCriticalSection(&g_abCs);
+            AbSaveSettings(); tip(L"PIN off — anyone on your Wi-Fi can join.");
+        }
         else if (v.size() == 4 && iswdigit(v[0]) && iswdigit(v[1]) && iswdigit(v[2]) && iswdigit(v[3])) {
-            g_abSet.pin = v; AbSaveSettings(); tip(L"Room PIN set. Devices must enter it to join.");
+            EnterCriticalSection(&g_abCs); g_abSet.pin = v; LeaveCriticalSection(&g_abCs);
+            AbSaveSettings(); tip(L"Room PIN set. Devices must enter it to join.");
         } else tip(L"PIN must be exactly 4 digits, or: :airbridge pin off");
         return;
     }
     if (starts(L"room")) {
         std::wstring v = rest(4);
-        if (!v.empty()) { g_abSet.room = v.substr(0, 48); AbSaveSettings(); Ab477Broadcast("{\"type\":\"state\"}"); }
-        tip(L"Room name: " + g_abSet.room); return;
+        if (!v.empty()) {
+            EnterCriticalSection(&g_abCs); g_abSet.room = v.substr(0, 48); LeaveCriticalSection(&g_abCs);
+            AbSaveSettings(); Ab477Broadcast("{\"type\":\"state\"}");
+        }
+        EnterCriticalSection(&g_abCs); std::wstring rn = g_abSet.room; LeaveCriticalSection(&g_abCs);
+        tip(L"Room name: " + rn); return;
     }
     if (starts(L"capacity") || starts(L"limit")) {
         std::wstring v = rest(starts(L"capacity") ? 8 : 5);

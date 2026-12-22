@@ -1108,12 +1108,9 @@ struct V481UsnTail {
 };
 static std::vector<V481UsnTail*> g_v481UsnTails;
 static CRITICAL_SECTION g_v481UsnCs;
-static bool g_v481UsnCsReady = false;
+static volatile LONG g_v481UsnCsReady = 0;
 static void V481UsnEnsureCs() {
-    if (!g_v481UsnCsReady) {
-        InitializeCriticalSection(&g_v481UsnCs);
-        g_v481UsnCsReady = true;
-    }
+    EnsureCsOnce(&g_v481UsnCsReady, &g_v481UsnCs);
 }
 // Resolve parent FRN + name to a full path through the MFT index
 // (exact name/parent from the record; works for deletes too).

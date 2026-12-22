@@ -3,10 +3,10 @@
 
 #define MS_VER_MAJOR 4
 #define MS_VER_MINOR 82
-#define MS_VER_PATCH 0
+#define MS_VER_PATCH 1
 #define MS_VER_BUILD 0
 
-#define MS_VER_STR   "4.82.0"
-#define MS_VER_WSTR  L"4.82.0"
+#define MS_VER_STR   "4.82.1"
+#define MS_VER_WSTR  L"4.82.1"
 #define MS_PRODUCT   "StarDesktop"
 #define MS_COMPANY   "Nossy Drelich"

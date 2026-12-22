@@ -878,8 +878,7 @@ static std::string Idx481NewUserToken() {
 static CRITICAL_SECTION g_idx481Cs;
 static volatile LONG g_idx481CsInit = 0;
 static void Idx481EnsureCs() {
-    if (InterlockedCompareExchange(&g_idx481CsInit, 1, 0) == 0)
-        InitializeCriticalSection(&g_idx481Cs);
+    EnsureCsOnce(&g_idx481CsInit, &g_idx481Cs);
 }
 static Idx481UserStore Idx481LoadUsers() {   // caller holds g_idx481Cs
     return Idx481UsersParse(RegGetStr(L"IndexUsers481"));

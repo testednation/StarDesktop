@@ -327,6 +327,8 @@ static void VdHudRender(HWND h, BYTE masterAlpha) {
     ReleaseDC(nullptr, sdc);
 }
 
+static int g_vdHudLastAlpha = -1;
+static int g_vdHudLastDesk = -1;
 static LRESULT CALLBACK VdHudProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_ERASEBKGND: return 1;
@@ -337,17 +339,23 @@ static LRESULT CALLBACK VdHudProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             const ULONGLONG fadeIn = 90, hold = 900, fadeOut = 240;
             if (dt >= fadeIn + hold + fadeOut) {
                 KillTimer(h, 1);
+                g_vdHudLastAlpha = -1;
                 ShowWindow(h, SW_HIDE);
             } else {
                 BYTE a = 255;
                 if (dt < fadeIn) a = (BYTE)(255 * dt / fadeIn);
                 else if (dt > fadeIn + hold) a = (BYTE)(255 * (fadeIn + hold + fadeOut - dt) / fadeOut);
-                VdHudRender(h, a);
+                if ((int)a != g_vdHudLastAlpha || g_vdHudDesk != g_vdHudLastDesk) {
+                    g_vdHudLastAlpha = (int)a;
+                    g_vdHudLastDesk = g_vdHudDesk;
+                    VdHudRender(h, a);
+                }
             }
         }
         return 0;
     case WM_DESTROY:
         KillTimer(h, 1);
+        g_vdHudLastAlpha = -1;
         g_vdHudWnd = nullptr;
         return 0;
     }
@@ -375,9 +383,15 @@ static void VdHudShow(int desk) {
             CLS_VDHUD, L"", WS_POPUP, x, y, W, H, nullptr, nullptr, g_inst, nullptr);
     }
     if (!g_vdHudWnd) return;
-    SetWindowPos(g_vdHudWnd, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE);
-    VdHudRender(g_vdHudWnd, 235);
-    ShowWindow(g_vdHudWnd, SW_SHOWNOACTIVATE);
+    RECT cur = {}; GetWindowRect(g_vdHudWnd, &cur);
+    RECT want = { x, y, x + W, y + H };
+    if (!FlickerRectEq(cur, want))
+        SetWindowPos(g_vdHudWnd, HWND_TOPMOST, x, y, W, H, SWP_NOACTIVATE | SWP_NOREDRAW);
+    BYTE initAlpha = IsWindowVisible(g_vdHudWnd) ? 255 : 24;
+    g_vdHudLastAlpha = (int)initAlpha;
+    g_vdHudLastDesk = desk;
+    VdHudRender(g_vdHudWnd, initAlpha);
+    if (!IsWindowVisible(g_vdHudWnd)) ShowWindow(g_vdHudWnd, SW_SHOWNOACTIVATE);
     SetTimer(g_vdHudWnd, 1, 16, nullptr);
 }
 

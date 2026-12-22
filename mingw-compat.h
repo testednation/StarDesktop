@@ -9,6 +9,10 @@
 #define __except(...) catch (...)
 
 #include <cstdint>
+#include <cstdlib>
+#if !defined(_UCRT) && defined(__MINGW32__)
+#define _set_abort_behavior(f, m) ((unsigned)0)
+#endif
 
 // Older MinGW-w64 headers use the pre-Windows-8 names for the USN/MFT
 // structures. The layouts are identical to the _V0/_V2 SDK names used by
