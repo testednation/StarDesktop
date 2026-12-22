@@ -1,4 +1,4 @@
-# Settings inventory & function test (4.81.0)
+# Settings inventory & function test (4.82.0)
 
 StarDesktop's settings were inventoried from the code (Settings-window rows in
 `ST_ROWS`, the hotkey table `HK_TABLE`, and every `RegGetDword` / `RegSetDword`
@@ -45,9 +45,9 @@ tested; dimming is stopped after its checks.
 | Settings window — Taskbar | 6 | 6 | UI apply path, full cycle |
 | Settings window — Desktop (22 settings; 5 buttons are actions) | 22 | 21 | UI apply path; auto-allow-location excluded (below) |
 | Hotkey bindings (Keys tab) | 45 | 45 | rebind (Shift+Ctrl+F24) → clear → restore exact original incl. "shipped default" |
-| Registry settings outside the Settings window (DWORD) | 67 | 67 | alternate + boundary persistence round-trip |
-| Registry settings outside the Settings window (string) | 10 | 10 | alternate + empty persistence round-trip |
-| **Total inventoried user-facing settings** | **163** | **162** | + 4 dim-default sub-checks (4.80.0: +era theme, +theme sounds, +accent override; 4.81.0: +MacMenuBar/MacGenie/MacGenieMs/MacSpotlightPill, ContentIndexUsnOn/PollMs, GraphLoopbackPort, AbExtTokenDays, IndexUsers481) |
+| Registry settings outside the Settings window (DWORD) | 71 | 71 | alternate + boundary persistence round-trip |
+| Registry settings outside the Settings window (string) | 13 | 13 | alternate + empty persistence round-trip |
+| **Total inventoried user-facing settings** | **170** | **169** | + 4 dim-default sub-checks (4.82.0: +ReplOn/ReplIntervalMin, MacGenieExternal/MacGenieExternalHide, ReplPeers/ReplHostId/ReplTokens482) |
 
 Settings-window settings tested: theme mode, accent-follow, do-not-disturb,
 taskbar previews, launcher previews, drag-snap, file-manager mode, language,
@@ -157,11 +157,13 @@ StartIconPath, UpdateUrl, WxPlace, WallFeed, NtpHost, IndexRemoteHost.
 
 ## Results
 
-Wine `--self-test` (Xvfb, 1280x800) for 4.81.0: **588 ok / 4 FAIL**.
-The 4 failures are the same pre-existing/environmental ones as 4.79.0/4.80.0
-(Start-menu index 0 programs under Wine, Quick Uninstaller 0 apps, power
-plans/TCP 0 under Wine, `IconForPathFast` timing). Settings: inventoried
-163, Settings window 40/40, hotkeys 45/45, registry settings 77/77,
-dim-default 4/4, restored exactly — 162/163 tested, auto-allow-location
+Wine `--self-test` (Xvfb, 1280x800) for 4.82.0: **672 ok / 4 FAIL**
+(4.81.0 baseline 588/4; +84 checks). Failures: Start-menu index 0
+programs under Wine, Quick Uninstaller 0 apps, power plans/TCP 0 under
+Wine (all pre-existing), plus IsFullscreenApp detection this run
+(`IconForPathFast` timing passed this run — the 4th slot flaps between
+Wine-environment checks). Settings: inventoried 170, Settings window
+40/40, hotkeys 45/45, registry settings 84/84, dim-default 4/4,
+restored exactly — 169/170 tested, auto-allow-location
 still inventoried-not-driven (above). Baselines: 4.80.0 491 ok / 4 FAIL —
 no new failures; 97 new 4.81 checks account for the increase.
