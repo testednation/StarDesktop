@@ -43385,6 +43385,12 @@ static void RunDeferredStartup() {
 
 int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_inst = hi; g_mainTid = GetCurrentThreadId();
+    // 4.82.1: suppress Windows hard-error / 0x40000015 Fatal Application Exit popups in ALL modes (--self-test, --shot, watchdog, shell)
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+    SetUnhandledExceptionFilter(TopFilter);
+    std::set_terminate(OnTerminate);
+    signal(SIGABRT, OnAbortSignal);
+    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     const wchar_t* cmdLine = GetCommandLineW();
     { int shotRc = 0; if (Mac482ShotTryCommandLine(cmdLine, &shotRc)) return shotRc; }   // 4.82.0 --shot
     if (wcsstr(cmdLine, L"--self-test") != nullptr) return RunSelfTest();     // before anything else: never touches the shell
@@ -43398,12 +43404,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     }
     if (!g_isChild && wcsstr(cmdLine, L"--nowatchdog") == nullptr) return RunWatchdog();
     { ULONG guarantee = 64 * 1024; SetThreadStackGuarantee(&guarantee); }       // room for the overflow handler to log and for _resetstkoflw
-    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);      // no "stopped working" dialog: the process just ends and is restarted
-    SetUnhandledExceptionFilter(TopFilter);
     AddVectoredExceptionHandler(1, VehFilter);   // logs stack overflows (they bypass the other handlers)
-    std::set_terminate(OnTerminate);
-    signal(SIGABRT, OnAbortSignal);
-    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
     typedef BOOL(WINAPI* PFN_SetProcessDpiAwarenessContext)(DPI_AWARENESS_CONTEXT);
     auto pfnSetDpiCtx = (PFN_SetProcessDpiAwarenessContext)GetProcAddress(GetModuleHandleW(L"user32.dll"), "SetProcessDpiAwarenessContext");
     if (pfnSetDpiCtx) pfnSetDpiCtx(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
