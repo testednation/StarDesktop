@@ -1109,6 +1109,10 @@ static bool Idx478CacheRead(const Idx478Remote& remote, bool content,
     }
     return true;
 }
+static size_t Repl482MergeSearch(const std::wstring&, bool,   // 4.82.0
+    std::vector<UltraRow>&, size_t);
+static std::wstring Repl482Command(const std::vector<std::wstring>&);
+static void Repl482ServiceSync();
 static thread_local bool g_ultra477InMerge = false;
 static void Ultra477MergeExtras(const std::wstring& nameQ, const std::wstring& cq,
                                 std::vector<UltraRow>& matched) {
@@ -1143,6 +1147,14 @@ static void Ultra477MergeExtras(const std::wstring& nameQ, const std::wstring& c
                 live.push_back(std::move(r));
             }
             merge(live);
+        }
+    }
+    {   // 4.82.0 replicated rows (marked [host], stale-labelled)
+        bool content = !Trim(cq).empty();
+        std::wstring q = content ? Trim(cq) : Trim(nameQ);
+        if (!q.empty()) {
+            std::vector<UltraRow> repl;
+            if (Repl482MergeSearch(q, content, repl, 200)) merge(repl);
         }
     }
     // 4.78.0 multi-host remotes: content query when present (shared
@@ -1619,6 +1631,7 @@ static void IndexServer477Command(const std::wstring& argRaw) {
         return;
     }
     if (w0 == L"users") { tip(Idx481UsersCommand(w)); return; }   // 4.81.0 user accounts
+    if (w0 == L"repl") { tip(Repl482Command(w)); return; }   // 4.82.0 replication
     if (w0 == L"remotes" || w0 == L"remote") {
         std::vector<Idx478Remote> remotes = Idx478LoadRemotes();
         std::wstring sub = w.size() >= 2 ? Lower(w[1]) : L"list";
@@ -1737,10 +1750,12 @@ static void IndexServer477Command(const std::wstring& argRaw) {
             std::to_wstring(enabled) + L"/" + std::to_wstring(remotes.size()) +
             L" enabled · :indexserver on|off|token <secret>|rotate|"
             L"tls on|only|off [port]|content on|off|admin|"
-            L"remotes add|remove|enable|disable|list");
+            L"remotes add|remove|enable|disable|list|users|"
+            L"repl on|off|status|sync|peer|token");
     }
 }
 static void Index477MaybeAutostart() {
+    Repl482ServiceSync();   // 4.82.0 no-op unless ReplOn + peers
     if (RegGetDword(L"IndexServerOn", 0)) Idx478ServerSync();
     if (RegGetDword(L"ContentIndexOn", 0)) {
         Ci477StartIndexing();
