@@ -423,6 +423,8 @@ static SettingsTestResult SettingsTestRun() {
         { L"MacGenieMs", 500, 120 }, { L"MacSpotlightPill", 0, 1 },
         { L"ContentIndexUsnOn", 0, 1 }, { L"ContentIndexUsnPollMs", 3000, 250 },
         { L"GraphLoopbackPort", 8978, 0 }, { L"AbExtTokenDays", 7, 0 },
+        { L"ReplOn", 1, 0 }, { L"ReplIntervalMin", 30, 1 },   // 4.82.0
+        { L"MacGenieExternal", 0, 1 }, { L"MacGenieExternalHide", 1, 0 },
     };
     for (const RegSetting& s : kRegSettings) {
         ++r.regTested; ++r.inventoried;
@@ -439,6 +441,7 @@ static SettingsTestResult SettingsTestRun() {
         L"FileManager", L"SearchUncRoots", L"SearchExcludeDirs", L"StartIconPath",
         L"UpdateUrl", L"WxPlace", L"WallFeed", L"NtpHost", L"IndexRemoteHost",
         L"IndexUsers481",   // 4.81.0 central-index user store (hashes only)
+        L"ReplPeers", L"ReplHostId", L"ReplTokens482",   // 4.82.0 replication
     };
     for (const wchar_t* key : kStrSettings) {
         ++r.regTested; ++r.inventoried;
