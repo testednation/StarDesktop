@@ -68,14 +68,87 @@ static std::vector<std::string> Fmt478PasswordCandidates(
     else if (pdf) add("");
     return out;
 }
-// SASLprep-ish PDF password preparation (ISO 32000-2): the password is
-// UTF-8, truncated to 127 bytes without splitting a UTF-8 sequence. Full
-// RFC 4013 mapping (NFKC, bidi, prohibited chars) is not implemented.
+// SASLprep PDF password preparation (ISO 32000-2 / RFC 4013), 4.82.0:
+// map (non-ASCII space -> space, commonly-mapped-to-nothing removed),
+// NFKC via Windows NormalizeString (dynamic Normaliz.dll; absent ->
+// unnormalized fallback), prohibited-output check (controls, private
+// use, non-characters, surrogates, inappropriate plain-text), then
+// UTF-8 truncated to 127 bytes without splitting a sequence. If the
+// password contains prohibited characters RFC 4013 says reject; we
+// return the unprepped password instead so a writer that did not prep
+// can still be unlocked (labelled, never silently altered).
 static std::string Fmt478PdfPasswordPrep(const std::string& password) {
-    if (password.size() <= 127) return password;
-    size_t n = 127;
-    while (n > 0 && ((BYTE)password[n] & 0xC0) == 0x80) --n;
-    return password.substr(0, n);
+    auto trunc127 = [](std::string v) {
+        if (v.size() <= 127) return v;
+        size_t n = 127;
+        while (n > 0 && ((BYTE)v[n] & 0xC0) == 0x80) --n;
+        return v.substr(0, n);
+    };
+    std::wstring w = StFromUtf8(password);
+    if (w.empty() && !password.empty()) return trunc127(password);
+    std::wstring mapped;
+    for (wchar_t c : w) {
+        if (c == 0x00A0 || (c >= 0x2000 && c <= 0x200B) || c == 0x202F ||
+            c == 0x205F || c == 0x3000) { mapped += L' '; continue; }
+        if (c == 0x00AD || c == 0x1806 || c == 0x200C || c == 0x200D ||
+            c == 0xFEFF || (c >= 0xFE00 && c <= 0xFE0F)) continue;
+        mapped += c;
+    }
+    typedef int (WINAPI* NormalizeStringFn)(int, LPCWSTR, int, LPWSTR, int);
+    static NormalizeStringFn normalize = []() -> NormalizeStringFn {
+        HMODULE m = LoadLibraryW(L"Normaliz.dll");
+        return m ? (NormalizeStringFn)GetProcAddress(m, "NormalizeString")
+                 : nullptr;
+    }();
+    std::wstring norm = mapped;
+    if (normalize && !mapped.empty()) {
+        const int kNormalizationKC = 5;
+        int need = normalize(kNormalizationKC, mapped.c_str(),
+                             (int)mapped.size(), nullptr, 0);
+        if (need > 0) {
+            std::wstring buf((size_t)need, L'\0');
+            int got = normalize(kNormalizationKC, mapped.c_str(),
+                                (int)mapped.size(), buf.data(), need);
+            if (got > 0) { buf.resize((size_t)got); norm = buf; }
+        }
+    }
+    for (size_t i = 0; i < norm.size(); ++i) {
+        uint32_t cp = norm[i];
+        if (cp >= 0xD800 && cp <= 0xDBFF && i + 1 < norm.size() &&
+            norm[i + 1] >= 0xDC00 && norm[i + 1] <= 0xDFFF) {
+            cp = 0x10000 + ((cp - 0xD800) << 10) + (norm[i + 1] - 0xDC00);
+            ++i;
+        }
+        bool prohibited =
+            cp < 0x20 || (cp >= 0x7F && cp <= 0xA0) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) ||
+            (cp >= 0xE000 && cp <= 0xF8FF) ||
+            (cp >= 0xF0000 && cp <= 0xFFFFD) ||
+            (cp >= 0x100000 && cp <= 0x10FFFD) ||
+            (cp & 0xFFFE) == 0xFFFE ||
+            (cp >= 0xFDD0 && cp <= 0xFDEF) ||
+            (cp >= 0xFFF9 && cp <= 0xFFFD) ||
+            (cp >= 0x2FF0 && cp <= 0x2FFB) ||
+            (cp >= 0x0340 && cp <= 0x0341) ||
+            (cp >= 0x200E && cp <= 0x200F) ||
+            (cp >= 0x202A && cp <= 0x202E) ||
+            (cp >= 0x206A && cp <= 0x206F);
+        if (prohibited) return trunc127(password);
+    }
+    return trunc127(StToUtf8(norm));
+}
+static void STCheck(bool, const std::wstring&, const std::wstring&);
+static void V482SaslSelfTest() {
+    // U+00A0 -> space, U+00AD removed, fullwidth A (U+FF21) NFKC -> A,
+    // ligature fi (U+FB01) NFKC -> fi (when NormalizeString present).
+    std::string in = StToUtf8(L"a\u00A0b\u00ADc\uFF21\uFB01");
+    std::string out = Fmt478PdfPasswordPrep(in);
+    bool ok = out == "a bcAfi" || out == StToUtf8(L"a bc\uFF21\uFB01");
+    std::string longPw(200, 'x');
+    ok = ok && Fmt478PdfPasswordPrep(longPw).size() == 127;
+    ok = ok && Fmt478PdfPasswordPrep("plain") == "plain";
+    STCheck(ok, L"4.82.0 SASLprep NFKC/map/truncate PDF password prep",
+            StFromUtf8(out));
 }
 
 // ------------------------------------------------------------------ common
@@ -697,7 +770,9 @@ static bool Pdf481IsImageFilter(const std::string& filter);   // 4.81.0 feat_v48
 static bool Pdf481ImageFilterToContent(const std::string& filter,
                                        const std::string& dict,
                                        const std::string& data, size_t cap,
-                                       std::string& content, std::string& reason);
+                                       std::string& content, std::string& reason,
+                                       const std::string& jbig2Globals = "");
+static thread_local std::string g_pdf482Jbig2Globals;   // 4.82.0
 static bool Pdf477DecodeStreamData(const std::string& dict, const std::string& raw,
                                    std::string& out, size_t cap) {
     // Filter list: /Filter /Name or /Filter [/A /B]; DecodeParms likewise
@@ -807,7 +882,8 @@ static bool Pdf477DecodeStreamData(const std::string& dict, const std::string& r
         } else if (Pdf481IsImageFilter(f)) {   // 4.81.0 CCITT/DCT (+JPX probe, JBIG2 detect)
             if (fi + 1 != filters.size()) return false;   // image filter must be last
             std::string reason;
-            if (!Pdf481ImageFilterToContent(f, dict, cur, cap, next, reason))
+            if (!Pdf481ImageFilterToContent(f, dict, cur, cap, next, reason,
+                                            g_pdf482Jbig2Globals))
                 return false;   // corrupt/unsupported: skip just this object
             cur = next;
         } else {
@@ -1353,7 +1429,27 @@ static bool Pdf477DecodedStream(const Pdf477Doc& doc, const Pdf477Object& obj,
         if (!Pdf477DecryptObjectData(doc.crypt, obj.num, obj.gen, true, raw, raw))
             return false;
     }
-    return Pdf477DecodeStreamData(obj.dict, raw, out, 64 * 1024 * 1024);
+    // 4.82.0: resolve /JBIG2Globals N G R for JBIG2Decode images.
+    g_pdf482Jbig2Globals.clear();
+    size_t gat = Pdf477FindName(obj.dict, "/JBIG2Globals");
+    if (gat != std::string::npos) {
+        int gnum = atoi(obj.dict.c_str() + gat + 13);
+        auto git = doc.objects.find(gnum);
+        if (gnum > 0 && git != doc.objects.end() && git->second.hasStream) {
+            std::string graw = git->second.stream;
+            if (!doc.crypt.present ||
+                Pdf477DecryptObjectData(doc.crypt, git->second.num,
+                                        git->second.gen, true, graw, graw)) {
+                std::string gdec;
+                if (Pdf477DecodeStreamData(git->second.dict, graw, gdec,
+                                           64 * 1024 * 1024))
+                    g_pdf482Jbig2Globals = gdec;
+            }
+        }
+    }
+    bool ok = Pdf477DecodeStreamData(obj.dict, raw, out, 64 * 1024 * 1024);
+    g_pdf482Jbig2Globals.clear();
+    return ok;
 }
 
 // Expand object streams: embedded objects join doc.objects (they never have
@@ -3218,10 +3314,13 @@ static bool Arc477Cab(const std::wstring& path, const std::wstring& needle,
         const Folder& folder = folders[fi];
         int compression = folder.type & 0x1F;
         int lzxWindowBits = (folder.type >> 8) & 0x1F;
-        if (compression != 0 && compression != 1 && compression != 3)
-            continue;   // Quantum (2): skipped honestly
+        if (compression != 0 && compression != 1 && compression != 2 &&
+            compression != 3)
+            continue;
         if (compression == 3 && (lzxWindowBits < 15 || lzxWindowBits > 21))
             continue;
+        if (compression == 2 && (lzxWindowBits < 10 || lzxWindowBits > 21))
+            continue;   // Quantum window bits 10..21
         // Parts in this folder, ordered by uncompressed offset.
         std::vector<const FileEnt*> mine;
         for (auto& fe : files)
@@ -3253,7 +3352,29 @@ static bool Arc477Cab(const std::wstring& path, const std::wstring& needle,
         Fmt478Lzx lzx;
         if (compression == 3) lzx.Reset(lzxWindowBits, true);
         bool folderOk = true;
-        for (int blk = 0; blk < folder.cData; ++blk) {
+        if (compression == 2) {
+            // Quantum (4.82.0): arithmetic coder restarts per CFDATA
+            // block, models/window persist — decode whole folder.
+            std::vector<Quantum482Block> qblocks;
+            ULONGLONG qTotal = 0;
+            size_t qAt = folder.coff;
+            for (int blk = 0; blk < folder.cData && folderOk; ++blk) {
+                if (qAt + 8 > data.size()) { folderOk = false; break; }
+                uint16_t cbData = Fmt477Rd16(d + qAt + 4);
+                uint16_t cbUncomp = Fmt477Rd16(d + qAt + 6);
+                size_t payload = qAt + 8 + cbCFData;
+                if (payload + cbData > data.size()) { folderOk = false; break; }
+                qblocks.push_back({ d + payload, cbData, cbUncomp });
+                qTotal += cbUncomp;
+                qAt = payload + cbData;
+            }
+            std::vector<unsigned char> qout;
+            if (folderOk && qTotal <= sink.limit &&
+                Quantum482DecodeBlocks(lzxWindowBits, qblocks, qout, qTotal))
+                sink.Emit(qout.data(), qout.size());
+            else folderOk = false;
+        }
+        for (int blk = 0; compression != 2 && blk < folder.cData; ++blk) {
             if (datAt + 8 > data.size()) { folderOk = false; break; }
             uint16_t cbData = Fmt477Rd16(d + datAt + 4);
             uint16_t cbUncomp = Fmt477Rd16(d + datAt + 6);
