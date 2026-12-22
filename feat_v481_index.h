@@ -127,7 +127,7 @@ static void STCheck(bool ok, const std::wstring& what,
 // decoder could be verified against, so it stays skipped. Compressed
 // RAR is proprietary and stays skipped permanently in this design.
 static bool V481PpmdSupported() { return false; }
-static bool V481QuantumSupported() { return false; }
+static bool V481QuantumSupported() { return true; }   // 4.82.0 verified decoder
 
 // ------------------------------------------------------- archive extraction
 struct V481ExtractInfo {
@@ -328,8 +328,12 @@ static std::wstring V481ExtractCabBytes(const std::string& data,
         for (auto& fe : files)
             if (fe.folder == fi) mine.push_back(&fe);
         if (mine.empty()) continue;
-        if (compression != 0 && compression != 1 && compression != 3) {
-            // Quantum (2) and anything unknown: skipped honestly.
+        if (compression != 0 && compression != 1 && compression != 2 &&
+            compression != 3) {
+            if (info) info->skippedUnsupported += (int)mine.size();
+            continue;
+        }
+        if (compression == 2 && (lzxWindowBits < 10 || lzxWindowBits > 21)) {
             if (info) info->skippedUnsupported += (int)mine.size();
             continue;
         }
@@ -392,7 +396,19 @@ static std::wstring V481ExtractCabBytes(const std::string& data,
         Fmt478Lzx lzx;
         if (compression == 3) lzx.Reset(lzxWindowBits, true);
         bool folderOk = true;
+        if (compression == 2) {
+            // Quantum (4.82.0 verified): whole-folder decode.
+            std::vector<Quantum482Block> qblocks;
+            for (const Block& b : blocks)
+                qblocks.push_back({ d + b.payload, b.cbData, b.cbUncomp });
+            std::vector<unsigned char> qout;
+            if (Quantum482DecodeBlocks(lzxWindowBits, qblocks, qout,
+                                       uncompTotal))
+                sink.Emit(qout.data(), qout.size());
+            else folderOk = false;
+        }
         for (const Block& b : blocks) {
+            if (compression == 2) break;
             if (compression == 0) {
                 if (b.cbUncomp && b.cbData != b.cbUncomp) {
                     folderOk = false;
@@ -1581,15 +1597,17 @@ static void V481IndexSelfTest() {
     }
     {
         std::string note = "quantum body QuantumNeedle481\n";
-        std::string cab = makeCab(2, { note },
+        // Garbage Quantum payload (window 18): decode must fail
+        // closed — no guessed text. Real fixtures: V482QuantumSelfTest.
+        std::string cab = makeCab((uint16_t)((18 << 8) | 2), { note.substr(0, 2) },
                                   { (uint16_t)note.size() },
                                   { { "note.txt", (uint32_t)note.size() } });
         V481ExtractInfo info;
         std::wstring text = V481ExtractCabBytes(cab, &info);
-        STCheck(!V481QuantumSupported() && text.empty() &&
-                    info.skippedUnsupported == 1,
-                L"4.81.0 CAB Quantum explicitly unsupported (skipped, "
-                L"no guessed text)",
+        STCheck(V481QuantumSupported() && text.empty() &&
+                    info.skippedUnsupported == 0,
+                L"4.82.0 CAB Quantum supported; garbage payload fails "
+                L"closed (no guessed text)",
                 L"skipped=" + std::to_wstring(info.skippedUnsupported));
     }
     // 7z builder: one folder, one coder, one file.
