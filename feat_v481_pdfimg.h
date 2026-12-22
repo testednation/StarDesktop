@@ -97,6 +97,7 @@ struct PdfImageParams {
     bool endOfBlock = true;         // /EndOfBlock
     bool blackIs1 = false;          // /BlackIs1
     bool hasJbig2Globals = false;   // /JBIG2Globals present in parms
+    std::string jbig2Globals;       // 4.82.0 resolved globals stream bytes
 };
 
 struct PdfImageOut {
@@ -999,113 +1000,38 @@ static bool Pdf481DecodeJpx(const PdfImageParams& p, const std::string& data,
 }
 
 // ---------------------------------------------------------------- JBIG2
-// Detection only (see header comment). Best-effort segment walk with
-// 1-byte segment numbers; reports what was found, never fabricates a
-// bitmap.
+// 4.82.0: real decoder (feat_v482_jbig2.h): arithmetic symbol
+// dictionary + text region, generic region templates 0-3 + TPGD + MMR.
+// Huffman SD/TR, refinement, halftone/pattern: unsupported, counted in
+// the reason. Generic/MMR pixel-exact vs Poppler; SD+TR round-trip
+// verified (see header).
+static bool Jbig2482Decode(const unsigned char*, size_t,
+                           const unsigned char*, size_t,
+                           std::vector<unsigned char>&, int&, int&,
+                           std::string&);
 static bool Pdf481DecodeJbig2(const PdfImageParams& p,
                               const std::string& data, PdfImageOut& out) {
-    out.unsupported = true;
-    static const unsigned char kSig[8] = {
-        0x97,0x4A,0x42,0x32,0x0D,0x0A,0x1A,0x0A
-    };
-    size_t at = 0;
-    bool fileHeader = data.size() >= 8 && memcmp(data.data(), kSig, 8) == 0;
-    if (fileHeader) at = 9;   // signature + organisation byte
-    static const char* const kTypeNames[] = {
-        "symbol dictionary", "intermediate text region",
-        "immediate text region", "immediate lossless text region",
-        "pattern dictionary", "intermediate halftone region",
-        "immediate halftone region", "immediate lossless halftone region",
-        "intermediate generic region", "immediate generic region",
-        "immediate lossless generic region",
-        "intermediate generic refinement region",
-        "immediate generic refinement region",
-        "immediate lossless generic refinement region",
-        "page information", "end of page", "end of stripe",
-        "end of file", "profiles", "tables", "colour palette",
-        "extension"
-    };
-    // Segment type values are sparse (0-7,16-26,38-40,48-53,62); map the
-    // common ones for the report.
-    auto typeName = [&](int t) -> const char* {
-        switch (t) {
-        case 0: return kTypeNames[0];
-        case 4: return kTypeNames[1];
-        case 6: return kTypeNames[2];
-        case 7: return kTypeNames[3];
-        case 16: return kTypeNames[4];
-        case 20: return kTypeNames[5];
-        case 22: return kTypeNames[6];
-        case 23: return kTypeNames[7];
-        case 36: return kTypeNames[8];
-        case 38: return kTypeNames[9];
-        case 39: return kTypeNames[10];
-        case 40: return kTypeNames[11];
-        case 42: return kTypeNames[12];
-        case 43: return kTypeNames[13];
-        case 48: return kTypeNames[14];
-        case 49: return kTypeNames[15];
-        case 50: return kTypeNames[16];
-        case 51: return kTypeNames[17];
-        case 52: return kTypeNames[18];
-        case 53: return kTypeNames[19];
-        case 62: return kTypeNames[21];
-        default: return "unknown type";
-        }
-    };
-    int segments = 0;
-    std::string types;
-    bool walkOk = data.size() > at;
-    while (walkOk && at < data.size()) {
-        size_t start = at;
-        if (at + 2 > data.size()) { walkOk = false; break; }
-        ++at;   // segment number (1 byte assumed)
-        unsigned flags = (unsigned char)data[at++];
-        int type = flags & 0x3F;
-        bool pageAssoc4 = (flags & 0x80) != 0;
-        if (at >= data.size()) { walkOk = false; break; }
-        unsigned refByte = (unsigned char)data[at++];
-        unsigned refCount = refByte >> 5;
-        if (refCount == 7) {
-            if (at + 4 > data.size()) { walkOk = false; break; }
-            refCount = ((unsigned)(unsigned char)data[at] << 24) |
-                       ((unsigned)(unsigned char)data[at + 1] << 16) |
-                       ((unsigned)(unsigned char)data[at + 2] << 8) |
-                       (unsigned char)data[at + 3];
-            refCount &= 0x1FFFFFFF;
-            at += 4 + (refCount + 7) / 8;
-        }
-        at += refCount;                    // referred-to segment numbers
-        at += pageAssoc4 ? 4 : 1;          // page association
-        if (at + 4 > data.size()) { walkOk = false; break; }
-        uint32_t len = ((uint32_t)(unsigned char)data[at] << 24) |
-                       ((uint32_t)(unsigned char)data[at + 1] << 16) |
-                       ((uint32_t)(unsigned char)data[at + 2] << 8) |
-                       (unsigned char)data[at + 3];
-        at += 4;
-        if (len == 0xFFFFFFFFu) { walkOk = false; break; }  // unknown len
-        if (at + len > data.size()) { walkOk = false; break; }
-        at += len;
-        ++segments;
-        if (types.find(typeName(type)) == std::string::npos) {
-            if (!types.empty()) types += ", ";
-            types += typeName(type);
-        }
-        if (type == 51) break;             // end of file
-        if (at == start) { walkOk = false; break; }
-        if (segments > 100000) { walkOk = false; break; }
+    std::vector<unsigned char> gray;
+    int w = 0, h = 0;
+    std::string note;
+    const unsigned char* g = p.jbig2Globals.empty()
+        ? nullptr : (const unsigned char*)p.jbig2Globals.data();
+    if (!Jbig2482Decode((const unsigned char*)data.data(), data.size(),
+                        g, p.jbig2Globals.size(), gray, w, h, note)) {
+        out.unsupported = note.rfind("unsupported:", 0) == 0;
+        out.reason = "JBIG2Decode: " + note;
+        if (p.hasJbig2Globals && p.jbig2Globals.empty())
+            out.reason += "; JBIG2Globals present but unresolved";
+        return false;
     }
-    out.reason = "JBIG2Decode not implemented (full JBIG2 decoder out of "
-                 "slice scope); detected ";
-    out.reason += fileHeader ? "JBIG2 file header, " : "embedded JBIG2, ";
-    if (segments > 0) {
-        out.reason += std::to_string(segments) + " segment(s): " + types;
-        if (!walkOk) out.reason += " (segment walk stopped early)";
-    } else {
-        out.reason += "segment walk failed (multi-byte segment numbers?)";
-    }
-    if (p.hasJbig2Globals) out.reason += "; JBIG2Globals present";
-    return false;
+    out.ok = true;
+    out.width = w;
+    out.height = h;
+    out.format = PdfImageOut::kGray8;
+    out.stride = w;
+    out.pixels = std::move(gray);
+    out.note = note;
+    return true;
 }
 
 // ------------------------------------------------------------ public API
@@ -1487,11 +1413,15 @@ static bool Pdf481ImageFilterToContent(const std::string& filter,
                                        const std::string& dict,
                                        const std::string& data, size_t cap,
                                        std::string& content,
-                                       std::string& reason) {
+                                       std::string& reason,
+                                       const std::string& jbig2Globals) {
     content.clear();
     reason.clear();
     PdfImageOut img;
-    if (!PdfDecodeImageStream(filter, dict, data, cap, img)) {
+    PdfImageParams params;
+    Pdf481ParseImageDict(dict, params);
+    params.jbig2Globals = jbig2Globals;
+    if (!PdfDecodeImageStream(filter, params, data, cap, img)) {
         reason = img.reason;
         return false;
     }
@@ -1805,10 +1735,9 @@ static void V481PdfSelfTest() {
         PdfImageOut jimg;
         bool jok = PdfDecodeImageStream("JBIG2Decode", jp, jbig2,
                                         64 * 1024 * 1024, jimg);
-        STCheck(!jok && jimg.unsupported &&
-                    jimg.reason.find("JBIG2") != std::string::npos &&
-                    jimg.reason.find("page information") != std::string::npos,
-                L"JBIG2Decode detected, unsupported with segment report",
+        STCheck(!jok &&
+                    jimg.reason.find("JBIG2") != std::string::npos,
+                L"JBIG2Decode malformed stream fails closed (4.82.0 real decoder; fixtures in V482Jbig2SelfTest)",
                 std::wstring(jimg.reason.begin(), jimg.reason.end()));
     }
     // OCR availability + call path returns cleanly either way.
