@@ -917,6 +917,7 @@ static Idx481Auth Idx481Authorize(const std::string& providedToken,
     LeaveCriticalSection(&g_idx481Cs);
     return auth;
 }
+static std::string Repl482AdminSectionHtml(bool);   // 4.82.0 feat_v482_repl.h
 // /admin page with the users section spliced in before </body> (S3).
 static std::string Idx481AdminHtmlWithUsers(
     const std::wstring& hostLabel, int port, bool tls, bool contentEnabled,
@@ -929,7 +930,8 @@ static std::string Idx481AdminHtmlWithUsers(
     EnterCriticalSection(&g_idx481Cs);
     Idx481UserStore store = Idx481LoadUsers();
     LeaveCriticalSection(&g_idx481Cs);
-    std::string section = Idx481AdminUsersHtml(store, masterToken, tls);
+    std::string section = Idx481AdminUsersHtml(store, masterToken, tls) +
+                          Repl482AdminSectionHtml(tls);
     size_t at = h.rfind("</body>");
     if (at == std::string::npos) return h + section;
     return h.substr(0, at) + section + h.substr(at);
