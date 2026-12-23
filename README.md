@@ -218,15 +218,16 @@ Right-click the taskbar → **Default shell and alternate shell** → **Make Sta
 Open source under the **MIT License** — see [LICENSE](LICENSE). Built by Nossy Drelich.
 
 <!-- latest-release:start -->
-## Latest release: StarDesktop 4.82.1
+## Latest release: StarDesktop 4.83.0
 
-Released 2026-12-22. [Release notes](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1)
+Released 2026-12-23. [Release notes](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0)
 
 Downloads:
-- [StarDesktop 4.82.1 AirBridge Chrome Extension (MV3)](https://gitlab.com/-/project/89930332/uploads/3825a1032b2b23170f139fed8034c089/StarDesktop-AirBridge-Extension-4.82.1.zip)
-- [StarDesktop 4.82.1 Windows XP SP3 Edition (32-bit)](https://gitlab.com/-/project/89930332/uploads/475d9b15331f5003f4f3332853b29625/StarDesktop-XP-4.82.1.zip)
-- [StarDesktop 4.82.1 Portable (32-bit x86)](https://gitlab.com/-/project/89930332/uploads/419687efe4bab39e219b345d02e5f372/StarDesktop-Portable-x86-4.82.1.zip)
-- [StarDesktop 4.82.1 Portable (x64 + x86)](https://gitlab.com/-/project/89930332/uploads/9ce6702dc594f91e5404289045ae7c27/StarDesktop-Portable-4.82.1.zip)
-- [StarDesktop 4.82.1 Installer (x64 + x86)](https://gitlab.com/-/project/89930332/uploads/23c643710791574bf74ec3a369e32e67/StarDesktop-Setup-4.82.1.exe)
+- [SHA256SUMS](https://gitlab.com/-/project/89930332/uploads/e5e0ac50daf888ecdd721a17e03f1e7d/SHA256SUMS)
+- [StarDesktop-AirBridge-Extension-4.83.0.zip](https://gitlab.com/-/project/89930332/uploads/2be6df2a3c31cc9e97d10ad6f01f22eb/StarDesktop-AirBridge-Extension-4.83.0.zip)
+- [StarDesktop-XP-4.83.0.zip](https://gitlab.com/-/project/89930332/uploads/0cc19a09af95b0c548d772852ecd7c54/StarDesktop-XP-4.83.0.zip)
+- [StarDesktop-Portable-x86-4.83.0.zip](https://gitlab.com/-/project/89930332/uploads/396666113d13eefb84ea5fd1b84c7a18/StarDesktop-Portable-x86-4.83.0.zip)
+- [StarDesktop-Portable-4.83.0.zip](https://gitlab.com/-/project/89930332/uploads/53dc90a4c17377b48a47ddaa090831c4/StarDesktop-Portable-4.83.0.zip)
+- [StarDesktop-Setup-4.83.0.exe](https://gitlab.com/-/project/89930332/uploads/204ecaa92316e222610e922177bf2626/StarDesktop-Setup-4.83.0.exe)
 
 <!-- latest-release:end -->
