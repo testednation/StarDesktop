@@ -1,4 +1,4 @@
-# Settings inventory & function test (4.82.0)
+# Settings inventory & function test (4.83.0; feature set = 4.82.1, inventory as of 4.82.0)
 
 StarDesktop's settings were inventoried from the code (Settings-window rows in
 `ST_ROWS`, the hotkey table `HK_TABLE`, and every `RegGetDword` / `RegSetDword`
