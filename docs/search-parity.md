@@ -1,6 +1,6 @@
 # Search parity matrix — StarDesktop 4.81.0 vs UltraSearch / UltraFinder
 
-Honest status as of 4.82.0 (hard leftovers: CAB Quantum verified, central-index replication, JBIG2 subset, SASLprep NFKC; PPMd/JPX/compressed-RAR still not shipped). **Done** = implemented and covered by `--self-test`
+Honest status as of 4.83.0 (version-bump release; feature set = 4.82.1, matrix below as of 4.82.0) (hard leftovers: CAB Quantum verified, central-index replication, JBIG2 subset, SASLprep NFKC; PPMd/JPX/compressed-RAR still not shipped). **Done** = implemented and covered by `--self-test`
 pure-logic checks where applicable. **Partial** = works with stated limits.
 **Not done** = not implemented; no fake parity.
 
