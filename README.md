@@ -216,3 +216,17 @@ Right-click the taskbar → **Default shell and alternate shell** → **Make Sta
 ## License
 
 Open source under the **MIT License** — see [LICENSE](LICENSE). Built by Nossy Drelich.
+
+<!-- latest-release:start -->
+## Latest release: StarDesktop 4.82.1
+
+Released 2026-12-22. [Release notes](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1)
+
+Downloads:
+- [StarDesktop 4.82.1 AirBridge Chrome Extension (MV3)](https://gitlab.com/-/project/89930332/uploads/3825a1032b2b23170f139fed8034c089/StarDesktop-AirBridge-Extension-4.82.1.zip)
+- [StarDesktop 4.82.1 Windows XP SP3 Edition (32-bit)](https://gitlab.com/-/project/89930332/uploads/475d9b15331f5003f4f3332853b29625/StarDesktop-XP-4.82.1.zip)
+- [StarDesktop 4.82.1 Portable (32-bit x86)](https://gitlab.com/-/project/89930332/uploads/419687efe4bab39e219b345d02e5f372/StarDesktop-Portable-x86-4.82.1.zip)
+- [StarDesktop 4.82.1 Portable (x64 + x86)](https://gitlab.com/-/project/89930332/uploads/9ce6702dc594f91e5404289045ae7c27/StarDesktop-Portable-4.82.1.zip)
+- [StarDesktop 4.82.1 Installer (x64 + x86)](https://gitlab.com/-/project/89930332/uploads/23c643710791574bf74ec3a369e32e67/StarDesktop-Setup-4.82.1.exe)
+
+<!-- latest-release:end -->
