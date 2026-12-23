@@ -10,7 +10,7 @@
 </p>
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1"><img src="https://img.shields.io/badge/release-v4.82.1-blue?style=flat-square" alt="Release v4.82.1"></a>
+  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0"><img src="https://img.shields.io/badge/release-v4.83.0-blue?style=flat-square" alt="Release v4.83.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20XP%20SP3%20%E2%80%93%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows XP SP3 to 11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -39,17 +39,17 @@
 
 ---
 
-## Download (`v4.82.1`)
+## Download (`v4.83.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1):
+Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0):
 
 | Package | Description | SHA-256 |
 | --- | --- | --- |
-| [`StarDesktop-Setup-4.82.1.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `19db1258dae3c177bcd56853d5f990d1309c95a954fdb0c763e43b5813551164` |
-| [`StarDesktop-Portable-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `cf6e14815519fb0801e7beaac7324e80798da6c0f656a31270b97ced862a5e36` |
-| [`StarDesktop-Portable-x86-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386, Windows Vista–11) | `aaa76b2e3db8459371d8976eecfafe6c639f6c153725b84bf875c8c15cfd75c3` |
-| [`StarDesktop-XP-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | Windows XP SP3 32-bit portable edition (`StarDesktopXP.exe`, PE32 i386, subsystem `5.01`, zero static Vista+ DLL/API imports) | `844983485cc204d55934f09f3a1b49846ab269428eb362de3e4c86e191c78601` |
-| [`StarDesktop-AirBridge-Extension-4.82.1.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.82.1) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `0fa82af5878450660dbe0798332a46d53ee945574965e6d88ba8bdff5b6dc25f` |
+| [`StarDesktop-Setup-4.83.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `927ddf567294ab2288ce5549e6a157b56001f5f41013358d72ce638905aa9511` |
+| [`StarDesktop-Portable-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `a861e6316d5f8a91f45ccdabab1bf06352480da87b42ec46eed6f96b317e5e82` |
+| [`StarDesktop-Portable-x86-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386, Windows Vista–11) | `886b726ad6df129cac6f0bfe144b3fbfd8dcf61931ff5a0fda4dc42a8a4a73c7` |
+| [`StarDesktop-XP-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Windows XP SP3 32-bit portable edition (`StarDesktopXP.exe`, PE32 i386, subsystem `5.01`, zero static Vista+ DLL/API imports) | `ad3dd77bf16f1f66357637d2c87b574b75c492158c8db67c75762610e5be653b` |
+| [`StarDesktop-AirBridge-Extension-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `926fabd6d8e82a31252b4614ef2302710477dfe35a41e3a467e9db501f8bf30c` |
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
