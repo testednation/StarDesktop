@@ -1,5 +1,12 @@
 # StarDesktop changelog
 
+## 4.83.0
+- **Version-bump release** (no new features; same feature set as 4.82.1, rebuilt and repackaged as 4.83.0):
+  - **Crash, deadlock & UI-thread hang fixes** (from 4.82.1): startup `0xC0000005` crash loop fixed via static `SRWLOCK g_taskLock`, thread-safe lazy critical sections (`EnsureCsOnce`, 17 sites), AirBridge AB-BA deadlock + WebSocket TLS use-after-free, external-restore Genie iterator invalidation, 30-second UI-thread hang vectors removed (`IsHungAppWindow`, `ShowWindowAsync`/`SWP_ASYNCWINDOWPOS`, async `LocationAllowAll`), bounds/null/GDI+ lifetime hardening, `0x40000015` hard-error suppression.
+  - **Flicker & redundant-repaint fixes** (from 4.82.1): chevron hover loop, floating-widget present-skip, Quick Settings/Spotlight churn, pre-paint before `UpdateLayeredWindow`/`AnimShow` (Genie, Space HUD, Dynamic Island, Launchpad, thumbnails), DimWinSweep paused during Aero Peek, double-buffered PinImg/Prompt dialogs.
+  - **Windows XP SP3 32-bit edition** (from 4.82.1): `StarDesktopXP.exe` (PE32 i386, subsystem `5.01`, `STAR_XP`/`xp-compat.h` dynamic shims, zero static Vista+ DLL/API imports) in `StarDesktop-XP-4.83.0.zip`, alongside x64, standalone x86 portable, installer, and AirBridge extension assets.
+  - Everything from 4.82.0 and earlier unchanged (CAB Quantum verified, central replication, JBIG2 subset, macOS functional menus/Genie/Spotlight, era themes, taskbar drag & drop, dim-off-by-default; 7z PPMd/JPX/compressed-RAR still not shipped — see 4.82.0 entry).
+
 ## 4.82.1
 - **Crash, deadlock & UI-thread hang fixes:**
   - **Fixed startup `0xC0000005` crash loop in `BarRender` / `SecRender` / `ThumbProc`:** `g_taskCs` was initialized inside deferred `RegisterTaskbarListCOM()` (15 ms after startup), so frame 1 of the taskbar entered an uninitialized `CRITICAL_SECTION` whenever any window was open (causing 5x crash-loop watchdog fallback to Explorer). Replaced with static `SRWLOCK g_taskLock = SRWLOCK_INIT` + RAII `TaskLockGuard` (valid from process load through exit, eliminating both startup AV and shutdown UAF).
