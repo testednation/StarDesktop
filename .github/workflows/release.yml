@@ -1,0 +1,105 @@
+name: Build & Publish StarDesktop Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 toolchain
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq mingw-w64 zip
+
+      - name: Build zero-dependency x64, x86, and Windows XP SP3 binaries
+        run: |
+          mkdir -p dist
+          VER=$(sed -n 's/^#define MS_VER_STR[[:space:]]*"\([^"]*\)".*/\1/p' version.h)
+          echo "VER=$VER" >> "$GITHUB_ENV"
+
+          # x64 (Windows Vista-11, PE32+ x86-64, zero external DLLs)
+          sed 's|\\\\|/|g' version.rc | x86_64-w64-mingw32-windres -O coff -o version-x64.res
+          x86_64-w64-mingw32-g++ -std=c++20 -fcoroutines -include version -include mingw-compat.h \
+            -O1 -s -Wa,-mbig-obj -static-libgcc -static-libstdc++ \
+            -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I. -fpermissive \
+            -Wno-attributes -Wno-unknown-pragmas -municode \
+            main.cpp version-x64.res -Wl,--subsystem,windows -o dist/StarDesktop.exe \
+            -luser32 -lgdi32 -lgdiplus -lshell32 -lshlwapi -lole32 -loleaut32 -luuid \
+            -lcomdlg32 -ldwmapi -ladvapi32 -lversion -liphlpapi -lws2_32 -lruntimeobject \
+            -lwlanapi -lurlmon -lwininet -lwintrust -lwbemuuid -lcomctl32 -lsecur32 -lcrypt32
+
+          # x86 (Windows Vista-11, PE32 i386, zero external DLLs)
+          sed 's|\\\\|/|g' version.rc | i686-w64-mingw32-windres -O coff -o version-x86.res
+          i686-w64-mingw32-g++ -std=c++20 -fcoroutines -include version -include mingw-compat.h \
+            -O1 -s -Wa,-mbig-obj -static-libgcc -static-libstdc++ \
+            -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I. -fpermissive \
+            -Wno-attributes -Wno-unknown-pragmas -municode \
+            main.cpp version-x86.res -Wl,--subsystem,windows -Wl,--large-address-aware -o dist/StarDesktop32.exe \
+            -luser32 -lgdi32 -lgdiplus -lshell32 -lshlwapi -lole32 -loleaut32 -luuid \
+            -lcomdlg32 -ldwmapi -ladvapi32 -lversion -liphlpapi -lws2_32 -lruntimeobject \
+            -lwlanapi -lurlmon -lwininet -lwintrust -lwbemuuid -lcomctl32 -lsecur32 -lcrypt32
+
+          # Windows XP SP3 32-bit (PE32 i386, subsystem 5.01, zero Vista+ static imports)
+          i686-w64-mingw32-g++ -std=c++20 -include version -include mingw-compat.h \
+            -O1 -s -Wa,-mbig-obj -static-libgcc -static-libstdc++ \
+            -DSTAR_XP -DUNICODE -D_UNICODE -D_WIN32_WINNT=0x0A00 -I. -fpermissive \
+            -Wno-attributes -Wno-unknown-pragmas -municode \
+            main.cpp version-x86.res -Wl,--subsystem,windows:5.01 -Wl,--large-address-aware -o dist/StarDesktopXP.exe \
+            -luser32 -lgdi32 -lgdiplus -lshell32 -lshlwapi -lole32 -loleaut32 -luuid \
+            -lcomdlg32 -ladvapi32 -lversion -liphlpapi -lws2_32 \
+            -lurlmon -lwininet -lwintrust -lwbemuuid -lcomctl32 -lsecur32 -lcrypt32
+
+      - name: Audit PE import tables
+        run: |
+          echo "=== x64 imports ==="
+          x86_64-w64-mingw32-objdump -p dist/StarDesktop.exe | grep "DLL Name"
+          echo "=== XP SP3 imports ==="
+          i686-w64-mingw32-objdump -p dist/StarDesktopXP.exe | grep -E "MajorSubsystemVersion|MinorSubsystemVersion|DLL Name"
+          if i686-w64-mingw32-objdump -p dist/StarDesktopXP.exe | grep -iE "dwmapi|wlanapi|runtimeobject|libgcc|libstdc"; then
+            echo "Forbidden static import detected in StarDesktopXP.exe!"
+            exit 1
+          fi
+
+      - name: Package portable archives and SHA256SUMS
+        run: |
+          cd dist
+          zip -9 "StarDesktop-Portable-${VER}.zip" StarDesktop.exe StarDesktop32.exe ../README.md ../LICENSE
+          zip -9 "StarDesktop-Portable-x86-${VER}.zip" StarDesktop32.exe ../README.md ../LICENSE
+          zip -9 "StarDesktop-XP-${VER}.zip" StarDesktopXP.exe ../README.md ../LICENSE
+          sha256sum StarDesktop.exe StarDesktop32.exe StarDesktopXP.exe \
+            "StarDesktop-Portable-${VER}.zip" "StarDesktop-Portable-x86-${VER}.zip" "StarDesktop-XP-${VER}.zip" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          gh release create "$TAG" \
+            dist/StarDesktop.exe \
+            dist/StarDesktop32.exe \
+            dist/StarDesktopXP.exe \
+            "dist/StarDesktop-Portable-${VER}.zip" \
+            "dist/StarDesktop-Portable-x86-${VER}.zip" \
+            "dist/StarDesktop-XP-${VER}.zip" \
+            dist/SHA256SUMS.txt \
+            --title "StarDesktop ${TAG}" \
+            --notes "StarDesktop ${TAG} — adds the **Tesla Open Deck** desktop dashboard style (Dark + Light EV cockpit, procedural GDI+ vector icons, live telemetry, media & open-deck action pads, paginated App Deck, floating Tesla dock, Desktop Style menus, Era Themes 11–12, Settings toggle, and \`:tesla\`/\`:opendeck\` commands). Zero-dependency x64, x86, and Windows XP SP3 binaries." \
+            || gh release upload "$TAG" --clobber \
+              dist/StarDesktop.exe \
+              dist/StarDesktop32.exe \
+              dist/StarDesktopXP.exe \
+              "dist/StarDesktop-Portable-${VER}.zip" \
+              "dist/StarDesktop-Portable-x86-${VER}.zip" \
+              "dist/StarDesktop-XP-${VER}.zip" \
+              dist/SHA256SUMS.txt
