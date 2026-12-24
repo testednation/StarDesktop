@@ -1,5 +1,18 @@
 # StarDesktop changelog
 
+## 4.84.0
+- **Tesla Open Deck Desktop Dashboard Style (`feat_v484_tesla_deck.h`):**
+  - Added a clean-room **Tesla Open Deck** EV cockpit + customizable open-deck desktop style written in pure Win32 + GDI+ (zero external DLLs/assets, full Per-Monitor DPI scaling, Dark Obsidian and Light Pearl modes).
+  - **Left Telemetry Cockpit Pane:** Live clock/date, EV battery/AC gauge pill, Day/Night toggle, virtual-desktop PRND-style Space selector (`D1..DN`), live EV Power/Regen load bar, speedometer-style CPU/RAM readout beside a procedural top-down EV silhouette with FSD-style perspective lane visualization, live CPU/RAM dual sparkline graph, clickable storage drive bars, and 6 quick cockpit controls (Search, Night Light, DND, Settings, Quick Settings, Lock).
+  - **Right Open Deck Workspace:** Tesla navigation-style Spotlight search pill, 3-tab view switcher (**Open Deck**, **Apps**, **Controls**), Now Playing Media card (album art + Prev/Play-Pause/Next + progress bar), Weather/Environment & IP card, 8 tactile Open Deck system action pads (Files, Terminal, Launchpad, Mission Control, Task Manager, Widgets, Snap Zones, Icons), paginated live App Deck grid, and tactile Audio/Brightness/Appearance Controls view.
+  - **Bottom Floating Tesla Dock Bar:** Settings/Controls, App Drawer, Search, centered pinned/app quick-launch strip, Tesla-style Volume stepper (`−` / Mute / `+`), and Quick Settings/Power button.
+  - **One-click activation from everywhere:**
+    - Right-click Desktop → **Desktop style** → **Tesla Open Deck Dashboard** (alongside Standard Desktop and Metro Tiles).
+    - Right-click Desktop/Taskbar → **Personalize → Era theme** → **Tesla Open Deck (Dark)** (`tesla-deck`) or **Tesla Open Deck (Light)** (`tesla-light`), with exact prior-layout round-trip when returning to `StarDesktop (default)`.
+    - **Settings → Desktop → Tesla Open Deck dashboard** (`HKCU\Software\StarDesktop\TeslaDeck`) and **Settings → General → Era theme** (13 themes).
+    - Launcher commands `:tesla` / `:opendeck` / `:deck` (`on|off|dark|light|overview|apps|controls`) and `:theme tesla-deck` / `:theme tesla-light`.
+  - Added Dark + Light 1280×720 offscreen render verification + hit-geometry checks in `RunSelfTestRender`, functional persistence & era-theme round-trip checks in `RunSelfTest`, and Settings function-test coverage in `feat_v479_settings.h` (171 inventoried / 170 function-tested).
+
 ## 4.83.0
 - **Version-bump release** (no new features; same feature set as 4.82.1, rebuilt and repackaged as 4.83.0):
   - **Crash, deadlock & UI-thread hang fixes** (from 4.82.1): startup `0xC0000005` crash loop fixed via static `SRWLOCK g_taskLock`, thread-safe lazy critical sections (`EnsureCsOnce`, 17 sites), AirBridge AB-BA deadlock + WebSocket TLS use-after-free, external-restore Genie iterator invalidation, 30-second UI-thread hang vectors removed (`IsHungAppWindow`, `ShowWindowAsync`/`SWP_ASYNCWINDOWPOS`, async `LocationAllowAll`), bounds/null/GDI+ lifetime hardening, `0x40000015` hard-error suppression.

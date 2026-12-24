@@ -34,41 +34,48 @@ struct EraTheme {
     int btnStyle;      // 0 flat, 1 raised/sunken bevel, 2 glass, 3 macOS
     int dockStyle;     // -1 leave dock alone, else DockSetStyle value + show dock
     int dockEdge; bool dockMag;
+    bool teslaDeck;    // 4.84.0: Tesla Open Deck desktop dashboard style
 };
 static const EraTheme g_eraThemes[] = {
     { L"StarDesktop (default)", L"default", 0, 0, 0, 0, 40, 0,
       RGB(0x28,0x20,0x18), RGB(0x18,0x20,0x28), RGB(0xFF,0x8C,0x00), RGB(0x14,0x1E,0x30), RGB(0x24,0x3B,0x55),
-      false, false, L"Segoe UI", 0, 0, 0, -1, 0, false },
+      false, false, L"Segoe UI", 0, 0, 0, -1, 0, false, false },
     { L"Windows 95/98/Me classic", L"win95", 0, 0, 0, 0, 32, 1,
       RGB(0xC0,0xC0,0xC0), RGB(0xC0,0xC0,0xC0), RGB(0x00,0x00,0x80), RGB(0x00,0x80,0x80), RGB(0x00,0x80,0x80),
-      false, false, L"MS Sans Serif", 1, 1, 1, -1, 0, false },
+      false, false, L"MS Sans Serif", 1, 1, 1, -1, 0, false, false },
     { L"Windows 2000", L"win2000", 0, 0, 0, 0, 32, 1,
       RGB(0xD4,0xD0,0xC8), RGB(0xD4,0xD0,0xC8), RGB(0x0A,0x24,0x6A), RGB(0x3A,0x6E,0xA5), RGB(0x3A,0x6E,0xA5),
-      false, false, L"Tahoma", 1, 1, 1, -1, 0, false },
+      false, false, L"Tahoma", 1, 1, 1, -1, 0, false, false },
     { L"Windows XP - Luna Blue", L"xp-blue", 3, 1, 0, 0, 40, 1,
       RGB(0x24,0x5E,0xD6), RGB(0x24,0x5E,0xD6), RGB(0x24,0x5E,0xD6), RGB(0x3A,0x7B,0xD5), RGB(0x7F,0xB2,0xE5),
-      false, false, L"Tahoma", 0, 2, 2, -1, 0, false },
+      false, false, L"Tahoma", 0, 2, 2, -1, 0, false, false },
     { L"Windows XP - Luna Olive", L"xp-olive", 3, 3, 0, 0, 40, 1,
       RGB(0x6E,0x8B,0x3D), RGB(0x6E,0x8B,0x3D), RGB(0x6E,0x8B,0x3D), RGB(0x7A,0x9A,0x52), RGB(0xB5,0xC7,0x8E),
-      false, false, L"Tahoma", 0, 2, 2, -1, 0, false },
+      false, false, L"Tahoma", 0, 2, 2, -1, 0, false, false },
     { L"Windows XP - Luna Silver", L"xp-silver", 3, 2, 0, 0, 40, 1,
       RGB(0x9F,0xB0,0xC0), RGB(0x9F,0xB0,0xC0), RGB(0x5A,0x6E,0x82), RGB(0x8E,0x99,0xA5), RGB(0xC3,0xC9,0xCF),
-      false, false, L"Tahoma", 0, 2, 2, -1, 0, false },
+      false, false, L"Tahoma", 0, 2, 2, -1, 0, false, false },
     { L"Windows Vista - Aero", L"vista", 4, 5, 0, 0, 40, 0,
       RGB(0x2A,0x2E,0x34), RGB(0x22,0x26,0x2C), RGB(0x4A,0x90,0xD9), RGB(0x1B,0x3A,0x4B), RGB(0x2E,0x6E,0x8E),
-      true, true, L"Segoe UI", 0, 2, 2, -1, 0, false },
+      true, true, L"Segoe UI", 0, 2, 2, -1, 0, false, false },
     { L"Windows 7 - Aero", L"win7", 2, 6, 0, 0, 40, 1,
       RGB(0x8E,0xB8,0xD8), RGB(0xD6,0xE4,0xF0), RGB(0x2E,0x74,0xB5), RGB(0x2E,0x74,0xB5), RGB(0x9E,0xC8,0xE8),
-      true, true, L"Segoe UI", 0, 2, 2, -1, 0, false },
+      true, true, L"Segoe UI", 0, 2, 2, -1, 0, false, false },
     { L"macOS - Light", L"macos-light", 0, 0, 0, 1, 28, 1,
       RGB(0xF2,0xF2,0xF2), RGB(0xF2,0xF2,0xF2), RGB(0x0A,0x84,0xFF), RGB(0x5E,0x8C,0xC8), RGB(0xB8,0xD4,0xF0),
-      true, true, L"Segoe UI Variable", 2, 3, 3, 1, 0, true },
+      true, true, L"Segoe UI Variable", 2, 3, 3, 1, 0, true, false },
     { L"macOS - Dark", L"macos-dark", 0, 0, 0, 1, 28, 0,
       RGB(0x2C,0x2C,0x2E), RGB(0x2C,0x2C,0x2E), RGB(0x0A,0x84,0xFF), RGB(0x1C,0x2B,0x4A), RGB(0x3A,0x2B,0x5E),
-      true, true, L"Segoe UI Variable", 2, 3, 3, 1, 0, true },
+      true, true, L"Segoe UI Variable", 2, 3, 3, 1, 0, true, false },
     { L"Windows 11", L"win11", 5, 4, 1, 0, 48, 0,
       RGB(0x20,0x20,0x20), RGB(0x2B,0x2B,0x2B), RGB(0x4C,0xC2,0xFF), RGB(0x20,0x20,0x20), RGB(0x0A,0x0A,0x0A),
-      true, true, L"Segoe UI Variable", 0, 0, 0, -1, 0, false },
+      true, true, L"Segoe UI Variable", 0, 0, 0, -1, 0, false, false },
+    { L"Tesla Open Deck (Dark)", L"tesla-deck", 5, 4, 1, 0, 48, 0,
+      RGB(0x10,0x13,0x1B), RGB(0x14,0x18,0x22), RGB(0x3E,0x6A,0xE1), RGB(0x09,0x0C,0x12), RGB(0x16,0x1F,0x30),
+      true, true, L"Segoe UI Variable", 2, 0, 0, -1, 0, false, true },
+    { L"Tesla Open Deck (Light)", L"tesla-light", 5, 4, 1, 0, 48, 1,
+      RGB(0xF4,0xF6,0xFA), RGB(0xF8,0xF9,0xFB), RGB(0x3E,0x6A,0xE1), RGB(0xE2,0xE8,0xF2), RGB(0xF5,0xF7,0xFB),
+      true, true, L"Segoe UI Variable", 2, 0, 0, -1, 0, false, true },
 };
 static int ThemeCount() { return (int)(sizeof(g_eraThemes) / sizeof(g_eraThemes[0])); }
 static const wchar_t* ThemeName(int i) { return (i >= 0 && i < ThemeCount()) ? g_eraThemes[i].name : L""; }
@@ -80,13 +87,14 @@ static int ThemeIdByKey(const std::wstring& keyIn) {
 }
 
 // The layout snapshot taken when leaving the default theme, so switching back
-// restores bar position/height/centre/skin/ui-mode/wallpaper exactly.
+// restores bar position/height/centre/skin/ui-mode/wallpaper/tesla-deck exactly.
 struct ThemeLayoutSnap {
     int uiMode, skin, center, barTop, barH, themeMode, barScheme, menuScheme, menuMode;
     COLORREF barCustom, menuCustom, accent;
     bool barAero, menuAero, accentFollow;
     int wallKind; COLORREF wallColor, wallGradA, wallGradB; int wallGradDir;
     int dockStyle, dockEdge; bool dockMag, dockOn;
+    bool teslaDeck;
 };
 static ThemeLayoutSnap ThemeSnapLayout() {
     ThemeLayoutSnap s;
@@ -100,30 +108,33 @@ static ThemeLayoutSnap ThemeSnapLayout() {
     s.wallGradA = g_wallGradA; s.wallGradB = g_wallGradB; s.wallGradDir = g_wallGradDir;
     s.dockStyle = DockGetStyle(); s.dockEdge = DockGetEdge();
     s.dockMag = DockGetMag(); s.dockOn = DockAnyOnFwd();
+    s.teslaDeck = g_teslaDesk;
     return s;
 }
 static std::wstring ThemeSnapSerialize(const ThemeLayoutSnap& s) {
     wchar_t buf[512];
-    swprintf_s(buf, L"%d,%d,%d,%d,%d,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%d",
+    swprintf_s(buf, L"%d,%d,%d,%d,%d,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%d,%d",
                s.uiMode, s.skin, s.center, s.barTop, s.barH, s.themeMode, s.barScheme, s.menuScheme, s.menuMode,
                (unsigned long)s.barCustom, (unsigned long)s.menuCustom, (unsigned long)s.accent,
                s.barAero ? 1 : 0, s.menuAero ? 1 : 0, s.accentFollow ? 1 : 0,
                s.wallKind, (unsigned long)s.wallColor, (unsigned long)s.wallGradA, (unsigned long)s.wallGradB,
-               s.wallGradDir, s.dockStyle, s.dockEdge, s.dockMag ? 1 : 0, s.dockOn ? 1 : 0);
+               s.wallGradDir, s.dockStyle, s.dockEdge, s.dockMag ? 1 : 0, s.dockOn ? 1 : 0,
+               s.teslaDeck ? 1 : 0);
     return buf;
 }
 static bool ThemeSnapParse(const std::wstring& str, ThemeLayoutSnap& s) {
     unsigned long bc = 0, mc = 0, ac = 0, wc = 0, wa = 0, wb = 0;
-    int ba = 0, ma = 0, af = 0, dm = 0, don = 0;
-    int n = swscanf_s(str.c_str(), L"%d,%d,%d,%d,%d,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%d",
+    int ba = 0, ma = 0, af = 0, dm = 0, don = 0, td = 0;
+    int n = swscanf_s(str.c_str(), L"%d,%d,%d,%d,%d,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%lu,%lu,%lu,%d,%d,%d,%d,%d,%d",
                       &s.uiMode, &s.skin, &s.center, &s.barTop, &s.barH, &s.themeMode, &s.barScheme,
                       &s.menuScheme, &s.menuMode, &bc, &mc, &ac, &ba, &ma, &af,
-                      &s.wallKind, &wc, &wa, &wb, &s.wallGradDir, &s.dockStyle, &s.dockEdge, &dm, &don);
-    if (n != 24) return false;
+                      &s.wallKind, &wc, &wa, &wb, &s.wallGradDir, &s.dockStyle, &s.dockEdge, &dm, &don, &td);
+    if (n < 24) return false;
     s.barCustom = (COLORREF)bc; s.menuCustom = (COLORREF)mc; s.accent = (COLORREF)ac;
     s.barAero = ba != 0; s.menuAero = ma != 0; s.accentFollow = af != 0;
     s.wallColor = (COLORREF)wc; s.wallGradA = (COLORREF)wa; s.wallGradB = (COLORREF)wb;
     s.dockMag = dm != 0; s.dockOn = don != 0;
+    s.teslaDeck = (n >= 25) ? (td != 0) : false;
     return true;
 }
 
@@ -158,6 +169,7 @@ static void ThemeApply(int id, bool persist) {
             WallKindSave(); FreeWallCache();
             DockSetStyle(s.dockStyle); DockSetEdge(s.dockEdge); DockSetMag(s.dockMag);
             DockShow(s.dockOn);
+            TeslaDeckSet(s.teslaDeck, persist);
             g_themeFont = L"Segoe UI"; g_themeLabelStyle = 0; g_themeStartStyle = 0; g_themeBtnStyle = 0;
             SetBarHeight(s.barH, true);
             ApplyBarSettings(); RefreshTheme();
@@ -191,6 +203,7 @@ static void ThemeApply(int id, bool persist) {
         DockSetStyle(t.dockStyle); DockSetEdge(t.dockEdge); DockSetMag(t.dockMag);
         DockShow(true);
     }
+    TeslaDeckSet(t.teslaDeck, persist);
     SetBarHeight(t.barH, true);
     ApplyBarSettings(); RefreshTheme();
     if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);

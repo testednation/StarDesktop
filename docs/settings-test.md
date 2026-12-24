@@ -1,8 +1,8 @@
-# Settings inventory & function test (4.83.0; feature set = 4.82.1, inventory as of 4.82.0)
+# Settings inventory & function test (4.84.0)
 
 StarDesktop's settings were inventoried from the code (Settings-window rows in
 `ST_ROWS`, the hotkey table `HK_TABLE`, and every `RegGetDword` / `RegSetDword`
-/ `RegGetStr` / `RegSetStr` key in `main.cpp` + `feat_*.h` — 236 literal
+/ `RegGetStr` / `RegSetStr` key in `main.cpp` + `feat_*.h` — 237 literal
 registry keys plus 45 hotkey keys), deduplicated, and classified. The
 function test lives in `feat_v479_settings.h`, runs as part of `--self-test`,
 and can be run any time from the launcher with `:settingstest`.
@@ -43,11 +43,11 @@ tested; dimming is stopped after its checks.
 |---|---|---|---|
 | Settings window — General (13 settings; 2 buttons are actions) | 13 | 13 | UI apply path, full cycle |
 | Settings window — Taskbar | 6 | 6 | UI apply path, full cycle |
-| Settings window — Desktop (22 settings; 5 buttons are actions) | 22 | 21 | UI apply path; auto-allow-location excluded (below) |
+| Settings window — Desktop (23 settings; 5 buttons are actions) | 23 | 22 | UI apply path; auto-allow-location excluded (below) |
 | Hotkey bindings (Keys tab) | 45 | 45 | rebind (Shift+Ctrl+F24) → clear → restore exact original incl. "shipped default" |
 | Registry settings outside the Settings window (DWORD) | 71 | 71 | alternate + boundary persistence round-trip |
 | Registry settings outside the Settings window (string) | 13 | 13 | alternate + empty persistence round-trip |
-| **Total inventoried user-facing settings** | **170** | **169** | + 4 dim-default sub-checks (4.82.0: +ReplOn/ReplIntervalMin, MacGenieExternal/MacGenieExternalHide, ReplPeers/ReplHostId/ReplTokens482) |
+| **Total inventoried user-facing settings** | **171** | **170** | + 4 dim-default sub-checks (4.84.0: +TeslaDeck row & Tesla Open Deck Dark/Light era themes) |
 
 Settings-window settings tested: theme mode, accent-follow, do-not-disturb,
 taskbar previews, launcher previews, drag-snap, file-manager mode, language,
@@ -58,7 +58,7 @@ overlays, update check, Dynamic Island, Alt+Tab Flip3D, Metro desktop tiles,
 power guard, instant power keys, smooth scroll, autostart, search-on-launch,
 Ctrl+volume, island position, island style, Remote Companion toggle, dock
 style (all 4), dock edge (all 4), dock space-aware, dim inactive windows,
-era theme (all 11, 4.80.0), classic theme sounds (4.80.0).
+Tesla Open Deck dashboard (4.84.0), era theme (all 13, 4.80.0/4.84.0), classic theme sounds (4.80.0).
 
 Registry-only settings tested (persistence): Accent, AeroTint, Animations,
 AutoMuteLock, AutoTheme, BarAero, BarCenter, BarCustom, BarOpacitySaved,

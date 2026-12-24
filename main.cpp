@@ -220,6 +220,9 @@ static COLORREF C_TEXT    = RGB(0xE0,0xE0,0xE0);
 static COLORREF C_MUTED   = RGB(0x85,0x85,0x85);
 
 static bool g_metroDesk = false;       // 4.53.0: Win8-style app tile grid on the desktop
+static bool g_teslaDesk = false;       // 4.84.0: Tesla Open Deck style dashboard on the desktop
+static int  g_teslaTab  = 0;           // 4.84.0: 0 Overview, 1 Apps Deck, 2 Controls
+static int  g_teslaPage = 0;           // 4.84.0: App Deck pagination index
 static bool g_metro    = false;        // Metro tablet mode: bigger targets everywhere
 static bool g_win7     = false;        // 4.19.0: Windows 7 / OpenShell-style two-column start menu (menu-only layout; the rest of the shell stays classic-sized)
 static bool g_xp       = false;        // 4.42.0: the Windows XP two-column start menu (Luna blues, green All Programs pill, no idle search field)
@@ -469,6 +472,15 @@ static void DrawTextC(Graphics& g, const std::wstring& s, COLORREF c, RectF r, f
     SolidBrush b(ToColor(c));
     g.DrawString(s.c_str(), -1, &f, r, &sf, &b);
 }
+// 4.84.0: Tesla Open Deck desktop dashboard forward declarations (defined in feat_v484_tesla_deck.h)
+static void TeslaDeckSet(bool on, bool persist = true);
+static void TeslaDeckPaint(HDC mem, Graphics& g, int w, int h);
+static void TeslaDeckPaintEx(HDC mem, Graphics& g, int w, int h, bool useFullBounds);
+static bool TeslaDeckMouseMove(HWND h, int x, int y);
+static void TeslaDeckMouseLeave(HWND h);
+static bool TeslaDeckClick(HWND h, int x, int y);
+static bool TeslaDeckRightClick(HWND h, POINT clientPt, POINT screenPt);
+static void TeslaDeckHandleCmd(const std::wstring& arg);
 
 // ------------------------------------------------------------------ crash log and diagnostics
 // Anything that faults inside a window procedure, hook or worker thread is written to %LOCALAPPDATA%\StarDesktop\crash.log:
@@ -12749,7 +12761,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         if (lv.empty() || lv == L"list") {
             std::wstring s = L"Current: " + std::wstring(ThemeName(g_themeId)) + L". Themes:";
             for (int i = 0; i < ThemeCount(); ++i) s += L"\n" + std::to_wstring(i) + L" " + ThemeName(i);
-            s += L"\n:theme win95 | macos-dark | default (restores your layout) | export | import <file> | accent RRGGBB | sound on";
+            s += L"\n:theme win95 | macos-dark | tesla-deck | tesla-light | default | export | import <file> | accent RRGGBB | sound on";
             TipShow(L"Era theme", s, 0, false, nullptr, 0, nullptr);
         } else if (lv == L"export") {
             TipShow(L"Era theme export", ThemeExportText() + L"Save as a .sdtheme text file; :theme import <file> reads it back.", 0, false, nullptr, 0, nullptr);
@@ -12782,6 +12794,10 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
             else { ThemeApply(id); TipShow(L"Era theme", L"Applied: " + std::wstring(ThemeName(id)) +
                 (id == 0 ? L" (your previous layout restored)." : L". :theme default restores your previous layout."), 0, false, nullptr, 0, nullptr); }
         }
+        return;
+    }
+    if (n == L"tesla" || n == L"opendeck" || n == L"deck") { // 4.84.0 Tesla Open Deck desktop dashboard
+        TeslaDeckHandleCmd(a);
         return;
     }
     if (n == L"settingstest") {
@@ -13683,6 +13699,7 @@ enum {
     T_D_DIMWIN, T_D_DIMWIN_H,                                                                                   // 4.75.0: dim inactive windows
     T_A_TOUR,
     T_G_ERA, T_G_ERA_H, T_G_THEME_SOUND, T_G_THEME_SOUND_H,   // 4.80.0 era themes
+    T_D_TESLADECK, T_D_TESLADECK_H,                           // 4.84.0 Tesla Open Deck desktop style
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 45
 };
@@ -13854,9 +13871,11 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_DIMWIN_H      */ { L"off by default; fade non-active windows to 75% opacity when on (:dimwindows on, 3s / 60% to adjust)", L"\u7acb\u5373\u5c06\u975e\u6d3b\u52a8\u7a97\u53e3\u6de1\u5316\u5230 75% \u4e0d\u900f\u660e\u5ea6" },
     /* T_A_TOUR          */ { L"Open Tutorial & Walkthrough (F2)", L"\u6253\u5f00\u4ea4\u4e92\u5f0f\u6559\u7a0b (F2)" },
     /* T_G_ERA           */ { L"Era theme", L"\u65f6\u4ee3\u4e3b\u9898" },
-    /* T_G_ERA_H         */ { L"RetroBar / macOS: layout, font, labels together (:theme)", L"RetroBar / macOS" },
+    /* T_G_ERA_H         */ { L"RetroBar / macOS / Tesla Open Deck: layout, font, labels together (:theme)", L"RetroBar / macOS / Tesla Open Deck" },
     /* T_G_THEME_SOUND   */ { L"Classic theme sounds", L"\u7ecf\u5178\u4e3b\u9898\u97f3\u6548" },
     /* T_G_THEME_SOUND_H */ { L"system sound when switching era themes", L"\u5207\u6362\u4e3b\u9898\u65f6\u64ad\u653e\u7cfb\u7edf\u97f3\u6548" },
+    /* T_D_TESLADECK     */ { L"Tesla Open Deck dashboard", L"Tesla Open Deck \u684c\u9762\u4eea\u8868\u76d8" },
+    /* T_D_TESLADECK_H   */ { L"EV cockpit telemetry, media & open-deck action tiles on desktop (:tesla)", L"\u684c\u9762\u663e\u793a Tesla \u98ce\u683c\u5ea7\u8231\u9065\u6d4b\u3001\u5a92\u4f53\u4e0e\u5feb\u6377\u9762\u677f (:tesla)" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -20448,6 +20467,7 @@ enum { ID_PERS_PAGE0 = 200, ID_WIN_LIGHT = 230, ID_WIN_DARK = 231, ID_MS_DARK = 
        ID_BAR_AERO = 237, ID_MENU_AERO = 238, ID_METRO = 239, ID_ANIM = 240, ID_AERO_TINT0 = 410, ID_AERO_TINT_MAX = 5,
        // 4.39.0: the taskbar skins (None + four) and the centred Windows 11 layout
        ID_SKIN0 = 440, ID_SKIN_MAX = 7, ID_BAR_CENTER = 447, ID_ERA0 = 460, ID_ERA_MAX = 16,
+       ID_DESKSTYLE_STD = 480, ID_DESKSTYLE_TESLA = 481, ID_DESKSTYLE_METRO = 482,
        // 4.20.0: window effects on the foreground window
        ID_FX_AOT = 240, ID_FX_OP_UP = 241, ID_FX_OP_DOWN = 242, ID_FX_CLAMP = 243 };
 
@@ -20527,11 +20547,17 @@ static HMENU BuildPersonalizeMenu() {
     HMENU pk = CreatePopupMenu();
     for (int i = 0; i < PackCount(); ++i) AppendMenuW(pk, MF_STRING, ID_PACK0 + i, PackName(i));
     AppendMenuW(p, MF_POPUP, (UINT_PTR)pk, L"Windows XP / 11 looks");
-    // 4.80.0: full era themes (RetroBar-style + macOS) - layout, metrics, font and labels together
+    // 4.80.0 / 4.84.0: full era themes (RetroBar / macOS / Tesla Open Deck)
     HMENU er = CreatePopupMenu();
     for (int i = 0; i < ThemeCount(); ++i)
         AppendMenuW(er, MF_STRING | (g_themeId == i ? MF_CHECKED : 0), ID_ERA0 + i, ThemeName(i));
-    AppendMenuW(p, MF_POPUP, (UINT_PTR)er, L"Era theme (RetroBar / macOS)");
+    AppendMenuW(p, MF_POPUP, (UINT_PTR)er, L"Era theme (RetroBar / macOS / Tesla)");
+    // 4.84.0: desktop style switcher
+    HMENU ds = CreatePopupMenu();
+    AppendMenuW(ds, MF_STRING | (!g_teslaDesk && !g_metroDesk ? MF_CHECKED : 0), ID_DESKSTYLE_STD,   L"Standard Desktop");
+    AppendMenuW(ds, MF_STRING | (g_teslaDesk ? MF_CHECKED : 0),                  ID_DESKSTYLE_TESLA, L"Tesla Open Deck Dashboard");
+    AppendMenuW(ds, MF_STRING | (g_metroDesk && !g_teslaDesk ? MF_CHECKED : 0),  ID_DESKSTYLE_METRO, L"Metro Tiles (Windows 8)");
+    AppendMenuW(p, MF_POPUP, (UINT_PTR)ds, L"Desktop style");
     // 4.39.0: the taskbar's own skin (the Luna gradients, the Windows 11 flat look) and the centred layout
     HMENU km = CreatePopupMenu();
     for (int i = 0; i <= SkinCount(); ++i) AppendMenuW(km, MF_STRING | (g_barSkin == i ? MF_CHECKED : 0), ID_SKIN0 + i, SkinName(i));
@@ -20562,6 +20588,21 @@ static bool HandlePersonalize(HWND desk, int id) {
     }
     if (id >= ID_PACK0 && id < ID_PACK0 + ID_PACK_MAX) { ApplyThemePack(id - ID_PACK0); return true; }   // 4.37.0
     if (id >= ID_ERA0 && id < ID_ERA0 + ID_ERA_MAX && id - ID_ERA0 < ThemeCount()) { ThemeApply(id - ID_ERA0); return true; }   // 4.80.0
+    if (id == ID_DESKSTYLE_STD) {
+        g_metroDesk = false; RegSetDword(L"MetroDesk", 0);
+        TeslaDeckSet(false, true);
+        return true;
+    }
+    if (id == ID_DESKSTYLE_TESLA) {
+        TeslaDeckSet(true, true);
+        return true;
+    }
+    if (id == ID_DESKSTYLE_METRO) {
+        TeslaDeckSet(false, true);
+        g_metroDesk = true; RegSetDword(L"MetroDesk", 1);
+        if (g_desktop) { FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); }
+        return true;
+    }
     if (id >= ID_SKIN0 && id < ID_SKIN0 + ID_SKIN_MAX) { SetBarSkin(id - ID_SKIN0); return true; }       // 4.39.0
     switch (id) {
     case ID_BAR_CENTER: SetBarCenter(!g_barCenter); return true;   // 4.39.0
@@ -20906,6 +20947,13 @@ static void DesktopMenu(HWND h, POINT pt) {
     AppendMenuW(wm, MF_STRING, ID_WP_CLEAR, L"Clear wallpaper");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)wm, L"Wallpaper");
     AppendMenuW(m, MF_POPUP, (UINT_PTR)BuildPersonalizeMenu(), L"Personalize");
+    {   // 4.84.0: one-click desktop style switcher (Standard / Tesla Open Deck / Metro Tiles)
+        HMENU dsm = CreatePopupMenu();
+        AppendMenuW(dsm, MF_STRING | (!g_teslaDesk && !g_metroDesk ? MF_CHECKED : 0), ID_DESKSTYLE_STD,   L"Standard Desktop");
+        AppendMenuW(dsm, MF_STRING | (g_teslaDesk ? MF_CHECKED : 0),                  ID_DESKSTYLE_TESLA, L"Tesla Open Deck Dashboard");
+        AppendMenuW(dsm, MF_STRING | (g_metroDesk && !g_teslaDesk ? MF_CHECKED : 0),  ID_DESKSTYLE_METRO, L"Metro Tiles (Windows 8)");
+        AppendMenuW(m, MF_POPUP, (UINT_PTR)dsm, L"Desktop style");
+    }
     AppendMenuW(m, MF_STRING, ID_REFRESH, L"Refresh");
     {   // 4.36.0: one New submenu for everything you can make on the desktop
         HMENU nm = CreatePopupMenu();
@@ -21896,12 +21944,15 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         HDC mem = s_deskBb.Ensure(dc, r.right, r.bottom);
         if (!mem) { EndPaint(h, &ps); return 0; }
         if (!g_wallCache || (int)g_wallCache->GetWidth() != r.right || (int)g_wallCache->GetHeight() != r.bottom) BuildWallCache(r.right, r.bottom);
-        {   // pass 1: wallpaper + selection boxes + metro tiles
+        {   // pass 1: wallpaper + selection boxes + metro tiles + Tesla Open Deck
             Graphics g(mem);
             g.DrawImage(g_wallCache, (INT)0, (INT)0, (INT)r.right, (INT)r.bottom);
             if (g_liveWallMode > 0) LiveWallPaint(g, r.right, r.bottom);
             g.SetSmoothingMode(SmoothingModeAntiAlias);
-            if (g_metroDesk && !g_apps.empty()) {
+            if (g_teslaDesk) {
+                // 4.84.0: Tesla Open Deck dashboard desktop style
+                TeslaDeckPaint(mem, g, r.right, r.bottom);
+            } else if (g_metroDesk && !g_apps.empty()) {
                 // 4.53.0: Win8-style tile grid on the right half of the desktop
                 int tileS = imin(120, imax(80, (r.right / 2 - 60) / 4));
                 int gap = 6, pad = 30;
@@ -21927,7 +21978,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     DrawTextC(g, g_apps[i].label, RGB(255, 255, 255), RectF((REAL)(tx + 4), (REAL)(ty + tileS - 22), (REAL)(tileS - 8), 18.f), 8.f, false, StringAlignmentNear);
                 }
             }
-            if (!g_deskHideIcons && g_deskGroup == 4) for (auto& fe : g_fences) {   // 4.33.0: fence bodies - a translucent box with a grip in the corner
+            if (!g_deskHideIcons && !g_teslaDesk && g_deskGroup == 4) for (auto& fe : g_fences) {   // 4.33.0: fence bodies - a translucent box with a grip in the corner
                 if (fe.page != g_deskPage || fe.rolled) continue;
                 int fw = fe.rc.right - fe.rc.left, fh = fe.rc.bottom - fe.rc.top;
                 Color fc, fe2; FenceColors(fe, fc, fe2);          // 4.35.0: the theme's own, or the fence's
@@ -21936,7 +21987,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 Pen gp(Color(120, 255, 255, 255), 1.5f);
                 for (int k = 1; k <= 3; ++k) g.DrawLine(&gp, (INT)(fe.rc.right - 2 - 4 * k), (INT)(fe.rc.bottom - 2), (INT)(fe.rc.right - 2), (INT)(fe.rc.bottom - 2 - 4 * k));
             }
-            if (!g_deskHideIcons) for (auto& hd : g_hdrs) {                      // stack headers: strip, chevron, and for a closed stack a pile of cards
+            if (!g_deskHideIcons && !g_teslaDesk) for (auto& hd : g_hdrs) {                      // stack headers: strip, chevron, and for a closed stack a pile of cards
                 int hw = hd.rc.right - hd.rc.left, hh = hd.rc.bottom - hd.rc.top;
                 { SolidBrush b(Color(130, 18, 18, 22)); g.FillRectangle(&b, (INT)hd.rc.left, (INT)hd.rc.top, (INT)hw, (INT)hh); }
                 { Pen p(Color(90, 255, 255, 255), 1.f); g.DrawRectangle(&p, (INT)hd.rc.left, (INT)hd.rc.top, (INT)(hw - 1), (INT)(hh - 1)); }
@@ -21953,7 +22004,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
             }
             g.SetSmoothingMode(SmoothingModeDefault);
-            if (!g_deskHideIcons) for (size_t i = 0; i < g_icons.size(); ++i) {
+            if (!g_deskHideIcons && !g_teslaDesk) for (size_t i = 0; i < g_icons.size(); ++i) {
                 if (g_icons[i].hid) continue;
                 bool sel = g_icons[i].sel, hot = (int)i == g_hot;
                 if (sel || hot) {
@@ -21998,7 +22049,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 }
             }
         }
-        if (!g_deskHideIcons) {
+        if (!g_deskHideIcons && !g_teslaDesk) {
             for (auto& d : g_icons)   // pass 2: icons (GDI)
                 if (d.icon && !d.hid) DrawIconEx(mem, d.rc.left + (CellW() - DeskIconPx()) / 2, d.rc.top + DeskIconTop(), d.icon, DeskIconPx(), DeskIconPx(), 0, nullptr, DI_NORMAL);
             for (auto& hd : g_hdrs)   // the icon on top of a closed stack
@@ -22007,7 +22058,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         {   // pass 3: labels
             Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-            if (!g_deskHideIcons) {
+            if (!g_deskHideIcons && !g_teslaDesk) {
                 for (auto& hd : g_hdrs) {
                     std::wstring lab = hd.closed ? hd.label : hd.label + L"  (" + std::to_wstring(hd.count) + L")";
                     RectF hr((REAL)hd.rc.left + 24, (REAL)hd.rc.top, (REAL)(hd.rc.right - hd.rc.left) - 28, (REAL)(hd.rc.bottom - hd.rc.top));
@@ -22036,7 +22087,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                     }
                 }
             }
-            if (!g_wall && g_icons.empty() && !g_deskHideIcons)
+            if (!g_wall && g_icons.empty() && !g_deskHideIcons && !g_teslaDesk)
                 DrawTextC(g, L"Right-click the desktop for wallpaper and options", C_MUTED, RectF(0, (REAL)r.bottom / 2, (REAL)r.right, 24), 11, false, StringAlignmentCenter);
         }
         {   // pass 4: desktop widgets (docked panel)
@@ -22102,6 +22153,11 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             }
             return 0;
         }
+        if (g_teslaDesk) {
+            TeslaDeckMouseMove(h, p.x, p.y);
+            TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, h, 0 }; TrackMouseEvent(&te);
+            return 0;
+        }
         int i = IconAt(p.x, p.y);
         if (i != g_hot) {
             int oldHot = g_hot; g_hot = i;
@@ -22114,7 +22170,9 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         } else if (g_peekFor >= 0 && g_peekFor != i) PeekHide();
         TRACKMOUSEEVENT te = { sizeof(te), TME_LEAVE, h, 0 }; TrackMouseEvent(&te);
         return 0; }
-    case WM_MOUSELEAVE: { int oldHot = g_hot; g_hot = -1;
+    case WM_MOUSELEAVE: {
+        if (g_teslaDesk) TeslaDeckMouseLeave(h);
+        int oldHot = g_hot; g_hot = -1;
         if (oldHot >= 0 && oldHot < (int)g_icons.size()) InvalidateRect(h, &g_icons[oldHot].rc, FALSE); }
         if (g_peekFor >= 0) {                       // 4.33.0: keep the peek while the pointer is over it, hide it otherwise
             RECT pr = {}; GetWindowRect(g_peekWnd, &pr);
@@ -22129,6 +22187,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             HideMenu(); SetFocus(h);
             WidgetClick(h, wi >> 16, wi & 0xFFFF);
             return 0; } }
+        if (g_teslaDesk && TeslaDeckClick(h, p.x, p.y)) return 0;
         if (g_deskGroup == 4) {                                // 4.33.0: fence grips and title bars
             for (int fi = 0; fi < (int)g_fences.size(); ++fi) {
                 const Fence& f = g_fences[(size_t)fi];
@@ -22365,7 +22424,9 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
             RECT wr = {}; GetWindowRect(h, &wr);
             POINT cp = { pt.x - wr.left, pt.y - wr.top };               // back to client space for the hit test
             int wi = WidgetHitTest(cp.x, cp.y);
-            if (wi >= 0) WidgetMenu(h, pt, wi >> 16); else DesktopMenu(h, pt);
+            if (wi >= 0) WidgetMenu(h, pt, wi >> 16);
+            else if (g_teslaDesk && TeslaDeckRightClick(h, cp, pt)) {}
+            else DesktopMenu(h, pt);
         }
         return 0; }
     case WM_APP_SHNOTIFY: SetTimer(h, 3, 300, nullptr); return 0;   // debounce
@@ -22397,15 +22458,15 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         else if (w == 7) {
             bool floaty = false;                                     // 4.24.0: a floating skin ticks with the panel off
             for (auto& c : g_cws) if (CwVisible(c) && c.floatOn) floaty = true;
-            if ((g_widgetsOn && WidgetPanelHeight() > 2 * Sc(12)) || floaty) {
+            if ((g_widgetsOn && WidgetPanelHeight() > 2 * Sc(12)) || floaty || g_teslaDesk) {
                 bool heavy = false; static int t7 = 0;
                 if (++t7 >= 5) { t7 = 0; heavy = true; }                       // every ~5 s: drives, address, key state
                 SampleCpu(); g_memPct = CurMemPct();
                 { double dn = 0, up = 0; NetSample(dn, up); SparklinePush((float)g_cpuPct, (float)g_memPct, (float)((dn + up) / 1024.0)); }
                 CwTick(h);                                                     // 4.23.0: skins - re-scan the folder, refresh sources
                 if (g_wOn[WA_KEYS]) SampleKeys();
-                if (heavy) { if (g_wOn[WA_DRIVES] || floaty) SampleDrives(false); if (g_wOn[WA_IP] || floaty) SampleIp(false); }
-                if (g_wOn[WA_MEDIA] || g_islandOn || floaty) SampleMedia();       // 4.34.0: title bar scan; 4.43.0: feeds island too
+                if (heavy) { if (g_wOn[WA_DRIVES] || floaty || g_teslaDesk) SampleDrives(false); if (g_wOn[WA_IP] || floaty || g_teslaDesk) SampleIp(false); }
+                if (g_wOn[WA_MEDIA] || g_islandOn || floaty || g_teslaDesk) SampleMedia();       // 4.34.0: title bar scan; 4.43.0: feeds island too
                 if (g_islandWnd && IsWindowVisible(g_islandWnd)) IslandRender(g_islandWnd);
                 EnsureWeather(CwHasWeather());                                // 4.33.0 / 4.67.0: refresh weather for panel OR floating Weather cards
                 if (g_wOn[WA_TIMER] && g_timerEnd && GetTickCount64() >= g_timerEnd) {
@@ -22432,7 +22493,9 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                         }
                     }
                 }
-                if (g_widgetsOn && WidgetPanelHeight() > 2 * Sc(12)) {
+                if (g_teslaDesk) {
+                    InvalidateRect(h, nullptr, FALSE);
+                } else if (g_widgetsOn && WidgetPanelHeight() > 2 * Sc(12)) {
                     RECT r = g_widgetRc; if (r.right <= r.left || r.bottom <= r.top) r = WidgetPanelRect();
                     InvalidateRect(h, &r, FALSE);
                 }
@@ -26022,7 +26085,7 @@ static std::vector<StHit> g_stRes;                            // the search resu
 static const int ST_TAB_IDS[5] = { T_TAB_GENERAL, T_TAB_TASKBAR, T_TAB_DESKTOP, T_TAB_KEYS, T_TAB_ABOUT };
 // row types: 0 toggle, 1 button, 3 choice (cycle), 4 stepper (cycle); label / hint are string-table ids (-1 = none)
 struct SetRow { int label; int hint; int type; int nOpts; };
-static const SetRow ST_ROWS[3][28] = {
+static const SetRow ST_ROWS[3][30] = {
     {   // General
         { T_G_THEME,      T_G_THEME_H,      3, 3 },
         { T_G_ACCENT,     T_G_ACCENT_H,     0, 0 },
@@ -26037,7 +26100,7 @@ static const SetRow ST_ROWS[3][28] = {
         { T_RECENT,       T_RECENT_H,       4, 5 },   // 4.31.0: the Recent strip: hidden / 3 / 6 / 9 / 12
         { T_G_UIMODE,     T_G_UIMODE_H,     4, 7 },   // 4.19.0 / 4.59.0: all 7 start menu layouts
         { T_G_FM_PICK,    T_G_FM_H,         1, 0 },
-        { T_G_ERA,        T_G_ERA_H,        3, 11 },   // 4.80.0: era themes (ThemeCount)
+        { T_G_ERA,        T_G_ERA_H,        3, 13 },   // 4.80.0 / 4.84.0: era themes incl. Tesla Open Deck (ThemeCount)
         { T_G_THEME_SOUND, T_G_THEME_SOUND_H, 0, 0 },  // 4.80.0
         { -1,             -1,               0, 0 },
     },
@@ -26078,10 +26141,11 @@ static const SetRow ST_ROWS[3][28] = {
         { T_D_AUTOLOC,      T_D_AUTOLOC_H,      0, 0 }, // 4.64.0: Auto-allow all Windows location permissions
         { T_D_NETREPAIR,    T_D_NETREPAIR_H,    1, 0 }, // 4.64.0: Internet repair button
         { T_D_DIMWIN,       T_D_DIMWIN_H,       0, 0 }, // 4.75.0: dim inactive windows (off by default since 4.79.0)
+        { T_D_TESLADECK,    T_D_TESLADECK_H,    0, 0 }, // 4.84.0: Tesla Open Deck desktop dashboard style
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
-static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 28; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
+static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 30; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
 static int ST_NRows(int tab) { if (tab <= 2) return ST_RowCount(tab); if (tab == 3) return HK_N + 1; return 4; }   // Keys: one row per shortcut, then "Reset all"
 static int ST_MaxScroll(int tab) {                    // every tab scrolls now, the list is longer than a short panel
     if (!g_setQuery.empty()) return imax(0, (int)g_stRes.size() * ST_ROWH - (StH() - ST_TOP));
@@ -26211,6 +26275,7 @@ static int ST_Value(int tab, int row) {
         if (row == 23) return DockGetSpaceAware() ? 1 : 0;
         if (row == 24) return g_autoAllowLocation ? 1 : 0;
         if (row == 26) { DimWinLoadSettings(); return g_dimWinOn ? 1 : 0; }   // 4.75.0
+        if (row == 27) return g_teslaDesk ? 1 : 0;                            // 4.84.0: Tesla Open Deck
     }
     return 0;
 }
@@ -26239,7 +26304,7 @@ static void ST_ApplyToggle(int tab, int row) {
         case 5: g_updateCheck = !g_updateCheck; RegSetDword(L"UpdateCheck", g_updateCheck ? 1 : 0); if (g_updateCheck) UpdateCheckStart(); break;
         case 9: SetIslandOn(!g_islandOn); break;                                                      // 4.43.0
         case 10: g_swFlip3D = !g_swFlip3D; RegSetDword(L"AltTabFlip3D", g_swFlip3D ? 1 : 0); break;  // 4.53.0
-        case 11: g_metroDesk = !g_metroDesk; RegSetDword(L"MetroDesk", g_metroDesk ? 1 : 0); if (g_desktop) { FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); } break;  // 4.53.0
+        case 11: g_metroDesk = !g_metroDesk; if (g_metroDesk && g_teslaDesk) { g_teslaDesk = false; RegSetDword(L"TeslaDeck", 0); } RegSetDword(L"MetroDesk", g_metroDesk ? 1 : 0); if (g_desktop) { FreeWallCache(); InvalidateRect(g_desktop, nullptr, FALSE); } break;  // 4.53.0
         case 12: g_powerGuard = !g_powerGuard; RegSetDword(L"PowerGuard", g_powerGuard ? 1 : 0); break;   // 4.55.0
         case 13: g_instantPowerOn = !g_instantPowerOn; RegSetDword(L"InstantPowerOn", g_instantPowerOn ? 1 : 0); break;
         case 14: g_smoothScroll = !g_smoothScroll; RegSetDword(L"SmoothScroll", g_smoothScroll ? 1 : 0); SmoothScrollReset(); break;
@@ -26250,6 +26315,7 @@ static void ST_ApplyToggle(int tab, int row) {
         case 23: DockSetSpaceAware(!DockGetSpaceAware()); break;
         case 24: LocationToggleAuto(true); break;
         case 26: DimWinLoadSettings(); DimWinSetOn(!g_dimWinOn); break;   // 4.75.0
+        case 27: TeslaDeckSet(!g_teslaDesk, true); break;                 // 4.84.0: Tesla Open Deck
         }
     }
 }
@@ -27837,6 +27903,8 @@ static LRESULT CALLBACK QsProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     }
     return DefWindowProcW(h, m, w, l);
 }
+
+#include "feat_v484_tesla_deck.h"   // 4.84.0: Tesla Open Deck style desktop dashboard
 
 // click on the indicator / tray side of the bar
 static void RightClick(HWND h, int rz, bool rightBtn) {
@@ -38873,6 +38941,55 @@ static void RunSelfTestRender() {
         g_barCustom = bc; g_barScheme = scheme; g_vdCount = vd;
         g_btns = svBtns; g_pins = svPins; g_startRect = sr;
     }
+    // 4.84.0: Tesla Open Deck desktop dashboard render pass (Dark + Light, 1280x720)
+    {
+        int svMode = g_themeMode, svTab = g_teslaTab, svPage = g_teslaPage;
+        bool svTesla = g_teslaDesk;
+        std::vector<TeslaHit> svHits = g_teslaHits;
+        int svHot = g_teslaHot;
+        bool ok = true;
+        int hitsDark = 0, hitsLight = 0;
+        for (int passIdx = 0; passIdx < 2; ++passIdx) {
+            g_themeMode = passIdx; // 0 dark, 1 light
+            g_teslaDesk = true; g_teslaTab = 0; g_teslaPage = 0; g_teslaHot = -1;
+            HDC sdc = GetDC(nullptr);
+            HDC mdc = sdc ? CreateCompatibleDC(sdc) : nullptr;
+            HBITMAP bmp = sdc ? CreateCompatibleBitmap(sdc, 1280, 720) : nullptr;
+            if (mdc && bmp) {
+                HGDIOBJ old = SelectObject(mdc, bmp);
+                {
+                    Graphics tg(mdc);
+                    FillRectC(tg, passIdx == 0 ? RGB(0x0B, 0x0F, 0x18) : RGB(0xE6, 0xEC, 0xF5), 0, 0, 1280, 720);
+                    TeslaDeckPaintEx(mdc, tg, 1280, 720, true);
+                }
+                int cnt = (int)g_teslaHits.size();
+                if (passIdx == 0) hitsDark = cnt; else hitsLight = cnt;
+                if (cnt < 15) ok = false;
+                for (const auto& ht : g_teslaHits) {
+                    if (ht.rc.right <= ht.rc.left || ht.rc.bottom <= ht.rc.top ||
+                        ht.rc.left < 0 || ht.rc.top < 0 || ht.rc.right > 1280 || ht.rc.bottom > 720) ok = false;
+                }
+                wchar_t shotp[MAX_PATH] = {};
+                if (passIdx == 0 && GetEnvironmentVariableW(L"ST_TESLA_SHOT", shotp, MAX_PATH)) {
+                    Bitmap outBmp(bmp, nullptr);
+                    SavePng(&outBmp, shotp);
+                }
+                if (passIdx == 1 && GetEnvironmentVariableW(L"ST_TESLA_SHOT_LIGHT", shotp, MAX_PATH)) {
+                    Bitmap outBmp(bmp, nullptr);
+                    SavePng(&outBmp, shotp);
+                }
+                SelectObject(mdc, old);
+            } else ok = false;
+            if (bmp) DeleteObject(bmp);
+            if (mdc) DeleteDC(mdc);
+            if (sdc) ReleaseDC(nullptr, sdc);
+        }
+        STCheck(ok, L"render pass: Tesla Open Deck desktop dashboard renders (Dark + Light, valid hit geometry)",
+                L"darkHits=" + std::to_wstring(hitsDark) + L" lightHits=" + std::to_wstring(hitsLight));
+        if (ok) ++pass; else ++fail;
+        g_themeMode = svMode; g_teslaTab = svTab; g_teslaPage = svPage;
+        g_teslaDesk = svTesla; g_teslaHits = svHits; g_teslaHot = svHot;
+    }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
     g_metro = true; BuildWallCache(1920, 1080);    STCheck(g_wallCache && g_wallCache->GetWidth() == 1920 && g_wallCache->GetHeight() == 1080,
             L"the Metro desktop wallpaper is built (teal gradient + bokeh)", L"");
@@ -43305,6 +43422,48 @@ static int RunSelfTest() {
         (void)oUi;
     }
 
+    STAdd(L"4.84.0 Tesla Open Deck Desktop Style");
+    {
+        bool origTesla = g_teslaDesk, origMetro = g_metroDesk;
+        int origTheme = g_themeId, origMode = g_themeMode;
+        std::wstring origSaved = RegGetStr(L"ThemeSavedLayout");
+        int oBarH = g_barH; bool oBarTop = g_barTop, oCenter = g_barCenter;
+        int oSkin = g_barSkin, oUi = UIMode();
+
+        ThemeApply(0);
+        TeslaDeckSet(true, true);
+        bool onOk = g_teslaDesk && !g_metroDesk && RegGetDword(L"TeslaDeck", 0) == 1 && RegGetDword(L"MetroDesk", 1) == 0;
+        STCheck(onOk, L"4.84.0 TeslaDeckSet(true) enables dashboard, clears MetroDesk, and persists TeslaDeck=1", L"");
+
+        TeslaDeckSet(false, true);
+        bool offOk = !g_teslaDesk && RegGetDword(L"TeslaDeck", 1) == 0;
+        STCheck(offOk, L"4.84.0 TeslaDeckSet(false) disables dashboard and persists TeslaDeck=0", L"");
+
+        int idDark = ThemeIdByKey(L"tesla-deck");
+        int idLight = ThemeIdByKey(L"tesla-light");
+        bool keysOk = (idDark == 11 && idLight == 12 && ThemeIdByKey(L"tesla") == 11);
+        STCheck(keysOk, L"4.84.0 era theme lookup resolves tesla-deck (11) and tesla-light (12)",
+                L"dark=" + std::to_wstring(idDark) + L" light=" + std::to_wstring(idLight));
+
+        ThemeApply(idDark);
+        bool darkOk = (g_themeId == 11) && g_teslaDesk && (g_themeMode == 0) && g_barCenter && (g_barH == 48) && (RegGetDword(L"TeslaDeck", 0) == 1);
+        ThemeApply(idLight);
+        bool lightOk = (g_themeId == 12) && g_teslaDesk && (g_themeMode == 1) && g_barCenter && (g_barH == 48);
+        ThemeApply(0);
+        bool rtOk = (g_themeId == 0) && !g_teslaDesk;
+        STCheck(darkOk && lightOk && rtOk, L"4.84.0 Tesla Open Deck Dark/Light era themes apply and restore cleanly",
+                L"dark=" + std::to_wstring(darkOk ? 1 : 0) + L" light=" + std::to_wstring(lightOk ? 1 : 0) + L" rt=" + std::to_wstring(rtOk ? 1 : 0));
+
+        // Restore exact prior state
+        g_themeMode = origMode; RegSetDword(L"ThemeMode", (DWORD)origMode);
+        if (origTheme != 0) ThemeApply(origTheme);
+        TeslaDeckSet(origTesla, true);
+        g_metroDesk = origMetro; RegSetDword(L"MetroDesk", origMetro ? 1 : 0);
+        RegSetStr(L"ThemeSavedLayout", origSaved);
+        g_barH = oBarH; g_barTop = oBarTop; g_barCenter = oCenter; g_barSkin = oSkin;
+        SetUIMode(oUi); RefreshTheme();
+    }
+
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -43455,6 +43614,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_barAero = RegGetDword(L"BarAero", 0) != 0;
     g_swFlip3D = RegGetDword(L"AltTabFlip3D", 0) != 0;   // 4.53.0: Vista-style 3D flip Alt+Tab
     g_metroDesk = RegGetDword(L"MetroDesk", 0) != 0;   // 4.53.0: Win8-style metro tiles on desktop
+    g_teslaDesk = RegGetDword(L"TeslaDeck", 0) != 0;   // 4.84.0: Tesla Open Deck dashboard on desktop
+    if (g_teslaDesk) g_metroDesk = false;
     g_menuAero = RegGetDword(L"MenuAero", 0) != 0;
     g_aeroTint = (int)RegGetDword(L"AeroTint", 0); if (g_aeroTint < 0 || g_aeroTint >= 5) g_aeroTint = 0;
     g_barSkin = (int)RegGetDword(L"BarSkin", 0); if (g_barSkin < 0 || g_barSkin > SkinCount()) g_barSkin = 0;   // 4.39.0

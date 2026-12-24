@@ -137,7 +137,7 @@ struct SettingsGlobalsSnap {
     bool metro, win7, xp, vista, win11, win10;
     bool barTop, autoHide, barHidden, barThemeOn;
     bool autoRestart, hangRestart, safeShellExt, overlaysOff, updateCheck;
-    bool islandOn, swFlip3D, metroDesk, powerGuard, instantPowerOn, smoothScroll;
+    bool islandOn, swFlip3D, metroDesk, teslaDesk, powerGuard, instantPowerOn, smoothScroll;
     bool searchOnLaunch, ctrlVolAdjust, remoteServerOn, autoAllowLocation;
     bool dimOn, dimLoaded;
     bool dockFloating;
@@ -167,7 +167,7 @@ static SettingsGlobalsSnap SettingsSnapGlobals() {
     s.barTop = g_barTop; s.autoHide = g_autoHide; s.barHidden = g_barHidden; s.barThemeOn = g_barThemeOn;
     s.autoRestart = g_autoRestart; s.hangRestart = g_hangRestart;
     s.safeShellExt = g_safeShellExt; s.overlaysOff = g_overlaysOff; s.updateCheck = g_updateCheck;
-    s.islandOn = g_islandOn; s.swFlip3D = g_swFlip3D; s.metroDesk = g_metroDesk;
+    s.islandOn = g_islandOn; s.swFlip3D = g_swFlip3D; s.metroDesk = g_metroDesk; s.teslaDesk = g_teslaDesk;
     s.powerGuard = g_powerGuard; s.instantPowerOn = g_instantPowerOn; s.smoothScroll = g_smoothScroll;
     s.searchOnLaunch = g_searchOnLaunch; s.ctrlVolAdjust = g_ctrlVolAdjust;
     s.remoteServerOn = g_remoteServerOn; s.autoAllowLocation = g_autoAllowLocation;
@@ -205,7 +205,7 @@ static void SettingsRestoreGlobals(const SettingsGlobalsSnap& s) {
     g_barTop = s.barTop; g_autoHide = s.autoHide; g_barHidden = s.barHidden; g_barThemeOn = s.barThemeOn;
     g_autoRestart = s.autoRestart; g_hangRestart = s.hangRestart;
     g_safeShellExt = s.safeShellExt; g_overlaysOff = s.overlaysOff; g_updateCheck = s.updateCheck;
-    g_islandOn = s.islandOn; g_swFlip3D = s.swFlip3D; g_metroDesk = s.metroDesk;
+    g_islandOn = s.islandOn; g_swFlip3D = s.swFlip3D; g_metroDesk = s.metroDesk; g_teslaDesk = s.teslaDesk;
     g_powerGuard = s.powerGuard; g_instantPowerOn = s.instantPowerOn; g_smoothScroll = s.smoothScroll;
     g_searchOnLaunch = s.searchOnLaunch; g_ctrlVolAdjust = s.ctrlVolAdjust;
     g_remoteServerOn = s.remoteServerOn; g_autoAllowLocation = s.autoAllowLocation;
@@ -253,7 +253,7 @@ static const wchar_t* SettingsRowRegKey(int tab, int row) {
         case 16: return L"SearchOnLaunch"; case 17: return L"CtrlVolAdjust";
         case 18: return L"IslandPos"; case 19: return L"IslandStyle";
         case 20: return L"RemoteCompanion"; case 24: return L"AutoAllowLocation";
-        case 26: return L"DimWindows"; default: return nullptr;
+        case 26: return L"DimWindows"; case 27: return L"TeslaDeck"; default: return nullptr;
     }
     return nullptr;
 }
@@ -270,11 +270,10 @@ static long long SettingsRowExpectedDword(int tab, int row, int v) {
 
 static SettingsTestResult SettingsTestRun() {
     SettingsTestResult r;
-    // Inventory total: 39 Settings-window settings (13 General incl. 2 buttons
-    // excluded -> 11, 6 Taskbar, 27 Desktop incl. 5 buttons excluded -> 22)
+    // Inventory total: 42 Settings-window settings (General, Taskbar, Desktop)
     // + 45 hotkeys + registry-only settings table below. docs/settings-test.md
     // carries the full classified list; keep this number in sync with it.
-    r.inventoried = 41 + HK_N;   // 4.80.0: +era theme +theme sounds rows
+    r.inventoried = 42 + HK_N;   // 4.84.0: +Tesla Open Deck desktop style row
 
     RegKeySnap snapMain; snapMain.path = REGKEY;
     RegKeySnap snapRun; snapRun.path = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
