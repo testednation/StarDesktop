@@ -12,7 +12,7 @@
 ![StarDesktop UltraSearch & UltraFind](screenshots/stardesktop-4.77.0.png)
 
 <p align="center">
-  <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0"><img src="https://img.shields.io/badge/release-v4.83.0-blue?style=flat-square" alt="Release v4.83.0"></a>
+  <a href="https://github.com/testednation/StarDesktop/releases/tag/v4.85.0"><img src="https://img.shields.io/badge/release-v4.85.0-blue?style=flat-square" alt="Release v4.85.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20XP%20SP3%20%E2%80%93%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows XP SP3 to 11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -46,17 +46,9 @@
 
 ---
 
-## Download (`v4.83.0`)
+## Download (`v4.85.0`)
 
-Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0):
-
-| Package | Description | SHA-256 |
-| --- | --- | --- |
-| [`StarDesktop-Setup-4.83.0.exe`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Inno Setup installer (auto-selects 64-bit or 32-bit, auto-overwrites existing installs, optional default shell registration, clean uninstaller) | `927ddf567294ab2288ce5549e6a157b56001f5f41013358d72ce638905aa9511` |
-| [`StarDesktop-Portable-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Self-contained portable archive with both `StarDesktop.exe` (x64) and `StarDesktop32.exe` (x86) — zero external DLLs | `a861e6316d5f8a91f45ccdabab1bf06352480da87b42ec46eed6f96b317e5e82` |
-| [`StarDesktop-Portable-x86-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Standalone 32-bit portable archive (`StarDesktop32.exe`, PE32 i386, Windows Vista–11) | `886b726ad6df129cac6f0bfe144b3fbfd8dcf61931ff5a0fda4dc42a8a4a73c7` |
-| [`StarDesktop-XP-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | Windows XP SP3 32-bit portable edition (`StarDesktopXP.exe`, PE32 i386, subsystem `5.01`, zero static Vista+ DLL/API imports) | `ad3dd77bf16f1f66357637d2c87b574b75c492158c8db67c75762610e5be653b` |
-| [`StarDesktop-AirBridge-Extension-4.83.0.zip`](https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0) | MV3 Chrome extension for AirBridge (load-unpacked; not on the Web Store) | `926fabd6d8e82a31252b4614ef2302710477dfe35a41e3a467e9db501f8bf30c` |
+Grab the latest zero-dependency release binaries (`StarDesktop.exe` x64, `StarDesktop32.exe` x86, `StarDesktopXP.exe` XP SP3, portable ZIPs, and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/testednation/StarDesktop/releases/tag/v4.85.0) or [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases):
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -64,6 +56,10 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 
 ## Highlights
 
+- **Typing-Safe Keyboard Hook + Grab & Move + PowerToys Suite (`4.85.0`):**
+  - **Fixed keys activating flyouts & StarDesktop when typing:** Self-healing physical modifier tracking (`WinKeyTapState::SyncPhysical` + `HkModifierState` on every keypress, 100 ms tick, and `WM_WTSSESSION_CHANGE` lock/unlock) eliminates stuck `Win`/`Ctrl`/`Alt`/switcher/key-capture states; strict Left-Alt-only exclusion prevents AltGr international typing from firing `Ctrl+Alt+*` or `Alt+Space`; non-blocking `GetGUIThreadInfo` typing guards stop `Ctrl+Left/Right`, `Ctrl+Shift+T/R`, `F1/F2`, and Double-Esc from hijacking text boxes, icon renames, browsers, and editors.
+  - **Grab & Move + Grab & Resize (`Left Alt + Left-Drag` / `Right-Drag` anywhere, `:grabmove`):** Move any window from anywhere inside its body (auto-unmaximizes cleanly, snaps into FancyZones with `Shift`), or Right-Drag to resize from the nearest 3×3 edge/corner quadrant.
+  - **Zero-Dependency PowerToys Suite (`:powertoys` / `:pt`):** **Find My Mouse** (lone double Left-Ctrl spotlight), **Mouse Click Highlighter** (`:highlighter`), **Mouse Pointer Crosshairs** (`Win+Alt+P`), **Mouse Jump** (`Win+Shift+J`), **Screen Ruler** (`Win+Alt+M` — Bounds, Spacing pixel-edge scanner, Horizontal, Vertical), **Always On Top Colored Border Ring** (`Win+Ctrl+T`), **Crop and Lock** (`Win+Ctrl+Shift+T` live cropped mini-window), **Advanced Paste Palette** (`Win+Ctrl+Alt+V` plain / `Win+Shift+Alt+V` palette), **Quick Accent Picker** (`Win+Alt+A`), **Image Resizer** (`:imgresize`), and **Peek** (`Ctrl+Space` on desktop).
 - **Tesla Open Deck Desktop Dashboard Style (`4.84.0`):** Set a clean-room EV cockpit + customizable open-deck workspace directly as your desktop style (`Right-click Desktop → Desktop style → Tesla Open Deck Dashboard`, `Personalize → Era theme → Tesla Open Deck (Dark / Light)`, `Settings → Desktop → Tesla Open Deck dashboard`, or launcher `:tesla` / `:opendeck` / `:theme tesla-deck`). Features a left telemetry cockpit (clock/date, battery/AC EV gauge, Day/Night toggle, PRND-style virtual-desktop Space selector, live EV power bar, speedometer-style CPU/RAM readout beside a procedural top-down EV silhouette & Autopilot lane graphic, live CPU/RAM dual sparklines, clickable storage drive bars, and 6 quick controls), a right Open Deck workspace (Spotlight search pill, Overview / Apps / Controls tabs, Now Playing media card, Weather/Environment card, 8 tactile Open Deck action pads, paginated App Deck grid, and tactile Volume/Brightness controls), and a bottom floating Tesla Dock bar — 100% pure Win32 + GDI+ procedural vectors with zero external DLLs or font dependencies.
 - **Crash, Hang, Flicker Hardening & Windows XP SP3 Edition (`4.82.1`):** Fixed the startup `0xC0000005` crash loop (`g_taskCs` entered by `BarRender`/`SecRender` before deferred `RegisterTaskbarListCOM()` — replaced with static `SRWLOCK g_taskLock`), fixed 17 racy/uninitialized lazy `CRITICAL_SECTION`s via 3-state `EnsureCsOnce`, resolved an AirBridge AB-BA deadlock and WebSocket TLS UAF, fixed external-restore Genie iterator invalidation & integrity-level buffer sizing, fixed `SnipPaint` out-of-bounds vector access and GDI+ shutdown guards, removed 30-second UI-thread hang vectors (`IsHungAppWindow`, `ShowWindowAsync`, `SWP_ASYNCWINDOWPOS`, async `LocationAllowAll`), eliminated 20+ flicker/flash sources (chevron hover loop, floating widget present-skip, Quick Settings `WM_APP_BRIGHT` churn, Spotlight `WS_CLIPCHILDREN`, pre-paint before `UpdateLayeredWindow`/`AnimShow`, Launchpad & Space HUD animation flashes, Aero Peek vs Dim-inactive fight, Dock/SecBar/Loupe/Prompt/PinImg flicker), and added a dedicated **Windows XP SP3 32-bit edition** (`StarDesktopXP.exe`, PE32 subsystem `5.01`, dynamic XP shims in `xp-compat.h` with zero static Vista+ DLL/API imports) alongside the standalone x86 portable build.
 - **Hard Leftovers (`4.82`):** CAB Quantum archives decode in search + content index (verified byte-exact against cabextract fixtures); central index replication (`:indexserver repl`, off by default, replication-scoped tokens, snapshot/delta + tombstones); JBIG2 PDF images decode (arithmetic symbol/text + generic/MMR subset, feeds OCR; Huffman/refinement/halftone unsupported and counted); external restores reverse-Genie from the Dock; `--shot` simulated screenshots; SASLprep NFKC for AES-256 PDF passwords. Still not shipped, honestly: 7z PPMd (two clean-room attempts not byte-exact vs 7z fixtures), JPX (third-party WIC codec only), compressed RAR (proprietary), PDF R7/AES-GCM.
@@ -154,6 +150,8 @@ Grab the latest release from [GitLab Releases](https://gitlab.com/ibay770/starde
 | `:space [1-9\|new\|close\|rename\|icons\|widgets\|anim\|hud]` | Switch, add, close, rename, or customize macOS-style Virtual Desktops (Spaces) |
 | `:icons` / `:hideicons` | Toggle hiding or showing all desktop icons, fences, and stacks (also `Shift+R` on desktop / `Win+Shift+H`) |
 | `:backup`, `:restore`, `:export`, `:import` | Full `HKCU\Software\StarDesktop` backup/restore or portable layout export/import |
+| `:powertoys`, `:grabmove`, `:findmouse`, `:highlighter`, `:crosshair`, `:mousejump` | PowerToys hub, Alt+Drag Grab & Move/Resize, Find My Mouse, Click Highlighter, Crosshairs, Mouse Jump |
+| `:ruler`, `:croplock`, `:advpaste`, `:accent`, `:imgresize`, `:aotborder`, `:peek` | Screen Ruler, Crop & Lock live window, Advanced Paste, Quick Accent, Image Resizer, AOT border, Peek |
 | `:hotkey`, `:lang`, `:tutorial`, `:shellsettings` | Rebind shortcuts, switch language (EN/ZH), open 5-tab interactive walkthrough, open Settings |
 
 In the result list: **Enter** opens, **Ctrl+Enter** runs as administrator, **Shift+Enter** opens containing folder, **Alt+Enter** shows properties, **F3** toggles preview pane, **Ctrl+Space** opens Quick Look, **Ctrl+D** pins to desktop, **Ctrl+P** pins to taskbar.
@@ -165,7 +163,14 @@ In the result list: **Enter** opens, **Ctrl+Enter** runs as administrator, **Shi
 | Keys | Action |
 | --- | --- |
 | `Win` | Toggle Start menu (tap again to close) |
-| `Alt+Space`, `Win+S`, `Win+Q` | Spotlight-style launcher |
+| `Alt+Space`, `Win+S`, `Win+Q` | Spotlight-style launcher (Left Alt only; AltGr never triggers) |
+| `Left Alt + Left-Drag` / `Right-Drag` | **Grab & Move** any window from anywhere (+`Shift` snaps to FancyZones) / **Grab & Resize** from nearest edge/corner |
+| `Left Ctrl` twice (alone) | **Find My Mouse** spotlight |
+| `Win+Alt+P` / `Win+Shift+J` | **Mouse Pointer Crosshairs** / **Mouse Jump** multi-monitor warp map |
+| `Win+Alt+M` / `Win+Alt+A` | **Screen Ruler** (Bounds / Spacing / H / V) / **Quick Accent** Unicode picker |
+| `Win+Ctrl+T` / `Win+Ctrl+Shift+T` | **Always On Top** (with glowing colored border) / **Crop and Lock** live cropped window |
+| `Win+Ctrl+Alt+V` / `Win+Shift+Alt+V` | **Paste as Plain Text** / **Advanced Paste** transform palette |
+| `Ctrl+Space` (desktop) | **Peek** / Quick Look selected desktop file |
 | `Win+E` / `Win+Shift+E` | Custom file manager (or Explorer) / Windows Explorer |
 | `Win+V` / `Win+Shift+V` | Clipboard history / Reusable snippet library |
 | `Win+N` / `Win+A` | Notification center / Quick settings |

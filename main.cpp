@@ -223,6 +223,14 @@ static bool g_metroDesk = false;       // 4.53.0: Win8-style app tile grid on th
 static bool g_teslaDesk = false;       // 4.84.0: Tesla Open Deck style dashboard on the desktop
 static int  g_teslaTab  = 0;           // 4.84.0: 0 Overview, 1 Apps Deck, 2 Controls
 static int  g_teslaPage = 0;           // 4.84.0: App Deck pagination index
+static bool g_ptGrabMoveOn    = true;  // 4.85.0: Grab & Move / Resize windows (Alt+Drag / Win+Drag)
+static int  g_ptGrabMod       = 0;     // 4.85.0: 0=Left Alt, 1=Win, 2=Left Alt or Win
+static bool g_ptGrabResizeOn  = true;  // 4.85.0: Right-drag Grab & Resize
+static bool g_ptFindMyMouseOn = true;  // 4.85.0: Find My Mouse (double-tap Left Ctrl)
+static bool g_ptHighlightOn   = false; // 4.85.0: Mouse Click Highlighter
+static bool g_ptCrosshairOn   = false; // 4.85.0: Mouse Pointer Crosshairs (Win+Alt+P)
+static bool g_ptAotBorderOn   = true;  // 4.85.0: Always On Top colored border ring
+static bool g_ptOverlayActive = false; // 4.85.0: true while an interactive PowerToys overlay is open
 static bool g_metro    = false;        // Metro tablet mode: bigger targets everywhere
 static bool g_win7     = false;        // 4.19.0: Windows 7 / OpenShell-style two-column start menu (menu-only layout; the rest of the shell stays classic-sized)
 static bool g_xp       = false;        // 4.42.0: the Windows XP two-column start menu (Luna blues, green All Programs pill, no idle search field)
@@ -348,6 +356,9 @@ static ULONG g_notifyId;
 static int g_scrW, g_scrH;
 static ULONGLONG g_menuHiddenAt;
 static bool g_swHook = false, g_swSticky = false;     // window switcher state seen by the keyboard hook
+static ULONGLONG g_swHookTick = 0;                     // 4.85.0: when g_swHook was armed (for stuck-hook self-heal)
+static bool g_swActiveFlag = false;                    // 4.85.0: mirror of g_swOn visible to LLKeyProcImpl
+static HWND g_setActiveWnd = nullptr;                  // 4.85.0: mirror of g_setWnd visible to LLKeyProcImpl
 static void LaunchFileManager(const std::wstring& folder);
 static void TipShow(const std::wstring& title, const std::wstring& text, int anchorX, bool balloon, HICON icon, DWORD kind, const struct TrayIcon* owner);
 static void CopyText(HWND owner, const std::wstring& s);
@@ -481,6 +492,22 @@ static void TeslaDeckMouseLeave(HWND h);
 static bool TeslaDeckClick(HWND h, int x, int y);
 static bool TeslaDeckRightClick(HWND h, POINT clientPt, POINT screenPt);
 static void TeslaDeckHandleCmd(const std::wstring& arg);
+// 4.85.0: PowerToys Suite + Grab & Move forward declarations (defined in feat_v485_powertoys.h)
+static void PtLoadSettings();
+static bool PtHandleKeyHook(UINT vk, bool down, bool up, bool winDown, bool shift, bool ctrl, bool altDown, bool altGr, ULONGLONG now);
+static bool PtHandleMouseHook(WPARAM wp, const MSLLHOOKSTRUCT* m);
+static bool PtHandleBarMsg(UINT m, WPARAM w, LPARAM l);
+static bool PtHandleLauncherCmd(const std::wstring& n, const std::wstring& a);
+static void PtResetInputState();
+static void PtPeriodicTick();
+static void PtShutdown();
+static void PtAotSyncWindow(HWND target, bool pinned);
+static void PtAotRefreshAll();
+static void PtAotDestroyAll();
+static void PtCrosshairApply(bool on);
+static void PtGrabCancel();
+static void PtFindMouseStop();
+static void PtHighlightDestroy();
 
 // ------------------------------------------------------------------ crash log and diagnostics
 // Anything that faults inside a window procedure, hook or worker thread is written to %LOCALAPPDATA%\StarDesktop\crash.log:
@@ -10526,10 +10553,27 @@ static const LCmd g_lcmds[] = {
     { L"widgets", L"", L"Show or hide the docked widget panel (Win+Shift+P)", LC_ACT },
     { L"notch", L"", L"Toggle Top Dynamic Island / Bottom Taskbar Notch (Win+Shift+N)", LC_ACT },
     { L"remote", L"", L"Open the Local Wi-Fi Remote Companion deck (:8973)", LC_ACT },
+    { L"powertoys", L"", L"PowerToys Suite & Grab & Move hub (toggle or launch every utility)", LC_LIST },
+    { L"grabmove", L"[on|off|alt|win|both]", L"Grab & Move / Resize any window (hold Left Alt + Left-Drag move / Right-Drag resize)", LC_ACT },
+    { L"findmouse", L"[on|off]", L"Find My Mouse spotlight (double-tap Left Ctrl or run now)", LC_ACT },
+    { L"highlighter", L"[on|off]", L"Mouse Click Highlighter (fading gold/cyan click ripple rings)", LC_ACT },
+    { L"crosshair", L"[on|off]", L"Mouse Pointer Crosshairs overlay (Win+Alt+P)", LC_ACT },
+    { L"mousejump", L"", L"Mouse Jump multi-monitor cursor warp map (Win+Shift+J)", LC_ACT },
+    { L"ruler", L"", L"Screen Ruler pixel measurement HUD: Bounds, Spacing, Horiz, Vert (Win+Alt+M)", LC_ACT },
+    { L"croplock", L"", L"Crop and Lock: pin live cropped region of active window (Win+Ctrl+Shift+T)", LC_ACT },
+    { L"advpaste", L"", L"Advanced Paste palette: Plain, Single-Line, Markdown, JSON, Code, Title (Win+Shift+Alt+V)", LC_ACT },
+    { L"accent", L"[a|e|i|o|u|c|n|s|y]", L"Quick Accent & Unicode symbol picker (Win+Alt+A)", LC_ACT },
+    { L"imgresize", L"<path> [small|medium|large|phone|4k|WxH|N%]", L"Image Resizer: bicubic aspect-preserving GDI+ resizer", LC_ACT },
+    { L"aotborder", L"[on|off]", L"Toggle Always On Top colored border ring (Win+Ctrl+T)", LC_ACT },
+    { L"peek", L"[path]", L"Quick file preview (PowerToys Peek / Ctrl+Space on desktop)", LC_ACT },
     { L"cmd", L"<command>", L"Run a command in Command Prompt (same as >)", LC_CMD },
     { L"ps", L"<command>", L"Run a command in PowerShell (same as >>)", LC_CMD },
 };
 static std::wstring LcAlias(const std::wstring& w) {
+    if (w == L"pt") return L"powertoys";
+    if (w == L"measure") return L"ruler";
+    if (w == L"quickaccent") return L"accent";
+    if (w == L"imageresizer") return L"imgresize";
     if (w == L"startup") return L"autostart";
     if (w == L"tour" || w == L"guide") return L"tutorial";
     if (w == L"signout" || w == L"logoff") return L"logout";
@@ -10934,6 +10978,26 @@ static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
             PushRow(RK_ACT, L"Switch primary monitor input: DisplayPort-1", L"VCP 0x60 -> 0x0F", L"moninp", L"15");
             PushRow(RK_ACT, L"Switch primary monitor input: USB-C", L"VCP 0x60 -> 0x1B", L"moninp", L"27");
         }
+    }
+    else if (n == L"powertoys") {
+        const wchar_t* modStr = g_ptGrabMod == 0 ? L"Left Alt" : (g_ptGrabMod == 1 ? L"Win" : L"Left Alt / Win");
+        PushRow(RK_ACT, std::wstring(L"Grab & Move / Resize: ") + (g_ptGrabMoveOn ? L"ON" : L"OFF") + L" (" + modStr + L"+Drag)  —  Enter toggles",
+                L"Left-Drag moves any window anywhere (Shift drops into FancyZones), Right-Drag resizes", L"grabmove", g_ptGrabMoveOn ? L"off" : L"on");
+        PushRow(RK_ACT, std::wstring(L"Find My Mouse: ") + (g_ptFindMyMouseOn ? L"ON" : L"OFF") + L" (Double Left Ctrl)  —  Enter spotlights now",
+                L"Dim screen & spotlight cursor; :findmouse off disables", L"findmouse", L"");
+        PushRow(RK_ACT, std::wstring(L"Mouse Click Highlighter: ") + (g_ptHighlightOn ? L"ON" : L"OFF") + L"  —  Enter toggles",
+                L"Translucent fading gold (left) and cyan (right) click rings", L"highlighter", g_ptHighlightOn ? L"off" : L"on");
+        PushRow(RK_ACT, std::wstring(L"Mouse Pointer Crosshairs: ") + (g_ptCrosshairOn ? L"ON" : L"OFF") + L" (Win+Alt+P)  —  Enter toggles",
+                L"Full-screen click-through crosshairs with center gap", L"crosshair", g_ptCrosshairOn ? L"off" : L"on");
+        PushRow(RK_ACT, L"Mouse Jump (Win+Shift+J)", L"Live multi-monitor thumbnail map to warp cursor anywhere", L"mousejump", L"");
+        PushRow(RK_ACT, L"Screen Ruler (Win+Alt+M)", L"Measure pixels: Bounds, Spacing edge-scan, Horizontal & Vertical", L"ruler", L"");
+        PushRow(RK_ACT, std::wstring(L"Always On Top Border: ") + (g_ptAotBorderOn ? L"ON" : L"OFF") + L" (Win+Ctrl+T)  —  Enter toggles",
+                L"Glowing accent border tracking windows pinned Always On Top", L"aotborder", g_ptAotBorderOn ? L"off" : L"on");
+        PushRow(RK_ACT, L"Crop and Lock (Win+Ctrl+Shift+T)", L"Drag-select a region of the active window to pin as a live mini-window", L"croplock", L"");
+        PushRow(RK_ACT, L"Advanced Paste Palette (Win+Shift+Alt+V / Win+Ctrl+Alt+V)", L"Transform & paste clipboard: Plain, Single-Line, Markdown, JSON, Code, Title", L"advpaste", L"");
+        PushRow(RK_ACT, L"Quick Accent Picker (Win+Alt+A)", L"Floating accented-character & Unicode symbol bar (zero typing interference)", L"accent", L"e");
+        PushRow(RK_ACT, L"Screen Color Picker (:pick)  |  OCR Text Extractor (:ocr)", L"Pick #RRGGBB colors or OCR any screen region", L"pick", L"");
+        PushRow(RK_ACT, std::wstring(L"Keep-Awake / Caffeine (") + AwakeStatusText() + L")", L"Prevent display and PC sleep (:awake 30m|2h|off)", L"awake", L"");
     }
     else if (n == L"expand") {
         ExpandLoad();
@@ -12800,6 +12864,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         TeslaDeckHandleCmd(a);
         return;
     }
+    if (PtHandleLauncherCmd(n, a)) return; // 4.85.0 PowerToys Suite + Grab & Move
     if (n == L"settingstest") {
         SettingsTestResult sr = SettingsTestRun();
         TipShow(L"Settings test", SettingsTestSummary(sr), 0, false, nullptr, 0, nullptr);
@@ -13700,6 +13765,11 @@ enum {
     T_A_TOUR,
     T_G_ERA, T_G_ERA_H, T_G_THEME_SOUND, T_G_THEME_SOUND_H,   // 4.80.0 era themes
     T_D_TESLADECK, T_D_TESLADECK_H,                           // 4.84.0 Tesla Open Deck desktop style
+    T_D_GRABMOVE, T_D_GRABMOVE_H,                             // 4.85.0 Grab & Move / Resize (Alt+Drag)
+    T_D_FINDMOUSE, T_D_FINDMOUSE_H,                           // 4.85.0 Find My Mouse (double Left Ctrl)
+    T_D_HIGHLIGHT, T_D_HIGHLIGHT_H,                           // 4.85.0 Mouse Click Highlighter
+    T_D_CROSSHAIR, T_D_CROSSHAIR_H,                           // 4.85.0 Mouse Pointer Crosshairs
+    T_D_AOTBORDER, T_D_AOTBORDER_H,                           // 4.85.0 Always On Top colored border
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 45
 };
@@ -13876,6 +13946,16 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_G_THEME_SOUND_H */ { L"system sound when switching era themes", L"\u5207\u6362\u4e3b\u9898\u65f6\u64ad\u653e\u7cfb\u7edf\u97f3\u6548" },
     /* T_D_TESLADECK     */ { L"Tesla Open Deck dashboard", L"Tesla Open Deck \u684c\u9762\u4eea\u8868\u76d8" },
     /* T_D_TESLADECK_H   */ { L"EV cockpit telemetry, media & open-deck action tiles on desktop (:tesla)", L"\u684c\u9762\u663e\u793a Tesla \u98ce\u683c\u5ea7\u8231\u9065\u6d4b\u3001\u5a92\u4f53\u4e0e\u5feb\u6377\u9762\u677f (:tesla)" },
+    /* T_D_GRABMOVE      */ { L"Grab & Move / Resize (Alt+Drag)", L"\u6293\u53d6\u79fb\u52a8/\u8c03\u6574\u7a97\u53e3 (Alt+\u62d6\u52a8)" },
+    /* T_D_GRABMOVE_H    */ { L"hold Left Alt + Left-Drag to move or Right-Drag to resize any window (:grabmove)", L"\u6309\u4f4f\u5de6 Alt+\u5de6\u952e\u62d6\u52a8\u79fb\u52a8\u7a97\u53e3\uff0c\u53f3\u952e\u62d6\u52a8\u8c03\u6574\u5927\u5c0f (:grabmove)" },
+    /* T_D_FINDMOUSE     */ { L"Find My Mouse spotlight", L"\u67e5\u627e\u6211\u7684\u9f20\u6807\u805a\u5149\u706f" },
+    /* T_D_FINDMOUSE_H   */ { L"double-tap Left Ctrl alone to dim screen and highlight cursor (:findmouse)", L"\u5355\u72ec\u53cc\u51fb\u5de6 Ctrl \u952e\u805a\u7126\u9f20\u6807\u4f4d\u7f6e (:findmouse)" },
+    /* T_D_HIGHLIGHT     */ { L"Mouse Click Highlighter", L"\u9f20\u6807\u70b9\u51fb\u9ad8\u4eae\u5708" },
+    /* T_D_HIGHLIGHT_H   */ { L"show fading gold/cyan click rings around mouse clicks (:highlighter)", L"\u70b9\u51fb\u65f6\u663e\u793a\u91d1\u8272/\u9752\u8272\u6e10\u9690\u5149\u5708 (:highlighter)" },
+    /* T_D_CROSSHAIR     */ { L"Mouse Pointer Crosshairs", L"\u9f20\u6807\u5341\u5b57\u51c6\u661f" },
+    /* T_D_CROSSHAIR_H   */ { L"full-screen click-through crosshairs centered on cursor (Win+Alt+P / :crosshair)", L"\u5168\u5c4f\u7a7f\u900f\u5f0f\u9f20\u6807\u5341\u5b57\u51c6\u661f (Win+Alt+P / :crosshair)" },
+    /* T_D_AOTBORDER     */ { L"Always On Top colored border", L"\u7f6e\u9876\u7a97\u53e3\u5f69\u8272\u8fb9\u6846" },
+    /* T_D_AOTBORDER_H   */ { L"draw a glowing accent border around windows pinned with Win+Ctrl+T (:aotborder)", L"\u4e3a Win+Ctrl+T \u7f6e\u9876\u7a97\u53e3\u7ed8\u5236\u5f69\u8272\u8fb9\u6846 (:aotborder)" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -14200,12 +14280,13 @@ static void DoHotkey(UINT vk, bool shift, bool ctrl = false, bool alt = false) {
     }
 }
 
-// Clean Win-key tap state machine (self-heals stuck g_winDown after Win+L / UAC / elevated focus)
+// Clean Win-key tap state machine (self-heals stuck g_winDown after Win+L / UAC / elevated focus / missed key-up)
 enum WinTapAction { WIN_TAP_NONE = 0, WIN_TAP_OPEN = 1, WIN_TAP_CLOSE = 2 };
 struct WinKeyTapState {
     bool down = false;
     bool used = false;
     bool menuWasOpen = false;
+    ULONGLONG downTick = 0;
     WinTapAction OnWinKey(bool isDown, bool isUp, bool physAlreadyHeld, bool menuVisible) {
         if (isDown) {
             // If hook missed a previous Win key-up (Win+L, UAC, secure desktop), physAlreadyHeld is false: heal cleanly
@@ -14213,6 +14294,7 @@ struct WinKeyTapState {
                 down = true;
                 used = false;
                 menuWasOpen = menuVisible;
+                downTick = GetTickCount64();
             }
             return WIN_TAP_NONE;
         }
@@ -14222,20 +14304,141 @@ struct WinKeyTapState {
             down = false;
             used = false;
             menuWasOpen = false;
+            downTick = 0;
             if (!alone) return WIN_TAP_NONE;
             return wasOpen ? WIN_TAP_CLOSE : WIN_TAP_OPEN;
         }
         return WIN_TAP_NONE;
     }
+    // 4.85.0: self-heal stuck Win state on ANY non-Win keypress or periodic tick so typing never activates flyouts!
+    bool SyncPhysical(bool physHeld, ULONGLONG now, ULONGLONG graceMs = 50) {
+        if (down && !physHeld && (now < downTick || (now - downTick) >= graceMs)) {
+            Reset();
+            return true;
+        }
+        return false;
+    }
     void MarkUsed() { if (down) used = true; }
-    void Reset() { down = false; used = false; menuWasOpen = false; }
+    void Reset() { down = false; used = false; menuWasOpen = false; downTick = 0; }
 };
 static WinKeyTapState g_winTap;
 static bool g_winDown = false, g_winUsed = false, g_winMenuWasOpen = false; // synced mirrors for legacy readers
-// Modifier state tracked from the hook's own events: GetAsyncKeyState is unreliable inside WH_KEYBOARD_LL
-// (it can lag behind the event being processed), which made Ctrl+Alt+<key> shortcuts miss intermittently.
-static bool g_hkCtrlHeld = false;
-static bool HkCtrlAltHeld() { return g_hkCtrlHeld || (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0; }
+
+// 4.85.0: Self-healing Left/Right modifier tracker (prevents stuck Ctrl/Alt after UAC/Win+L/Ctrl+Alt+Del
+// AND properly excludes AltGr = VK_LCONTROL + VK_RMENU so international typing never fires StarDesktop shortcuts)
+struct HkModifierState {
+    bool lCtrl = false, rCtrl = false;
+    bool lAlt  = false, rAlt  = false;
+    bool lShift = false, rShift = false;
+    ULONGLONG tLCtrl = 0, tRCtrl = 0, tLAlt = 0, tRAlt = 0, tLShift = 0, tRShift = 0;
+
+    void OnKey(UINT vk, bool down, bool up, ULONGLONG now) {
+        auto set = [&](bool& f, ULONGLONG& t) {
+            if (down) { if (!f) t = now; f = true; }
+            else if (up) { f = false; t = 0; }
+        };
+        if (vk == VK_LCONTROL) set(lCtrl, tLCtrl);
+        else if (vk == VK_RCONTROL) set(rCtrl, tRCtrl);
+        else if (vk == VK_CONTROL) { if (up) { lCtrl = rCtrl = false; tLCtrl = tRCtrl = 0; } }
+        else if (vk == VK_LMENU) set(lAlt, tLAlt);
+        else if (vk == VK_RMENU) set(rAlt, tRAlt);
+        else if (vk == VK_MENU) { if (up) { lAlt = rAlt = false; tLAlt = tRAlt = 0; } }
+        else if (vk == VK_LSHIFT) set(lShift, tLShift);
+        else if (vk == VK_RSHIFT) set(rShift, tRShift);
+        else if (vk == VK_SHIFT) { if (up) { lShift = rShift = false; tLShift = tRShift = 0; } }
+    }
+    void SyncPhysical(bool pLC, bool pRC, bool pLA, bool pRA, bool pLS, bool pRS, ULONGLONG now, ULONGLONG graceMs = 50) {
+        auto heal = [&](bool& f, ULONGLONG& t, bool phys) {
+            if (f && !phys && (now < t || (now - t) >= graceMs)) { f = false; t = 0; }
+        };
+        heal(lCtrl, tLCtrl, pLC); heal(rCtrl, tRCtrl, pRC);
+        heal(lAlt,  tLAlt,  pLA); heal(rAlt,  tRAlt,  pRA);
+        heal(lShift, tLShift, pLS); heal(rShift, tRShift, pRS);
+    }
+    bool IsAltGr(bool pRA) const { return rAlt || pRA; }
+    bool LeftAltOnly(bool llAltDown, bool pLA, bool pRA) const {
+        if (rAlt || pRA) return false;
+        return lAlt || pLA || (llAltDown && !rAlt && !pRA);
+    }
+    bool CtrlHeld(bool pLC, bool pRC, bool pRA) const {
+        if (rAlt || pRA) return false; // Windows sends synthetic VK_LCONTROL for AltGr
+        return lCtrl || rCtrl || pLC || pRC;
+    }
+    bool ShiftHeld(bool pLS, bool pRS) const { return lShift || rShift || pLS || pRS; }
+    void Reset() {
+        lCtrl = rCtrl = lAlt = rAlt = lShift = rShift = false;
+        tLCtrl = tRCtrl = tLAlt = tRAlt = tLShift = tRShift = 0;
+    }
+};
+static HkModifierState g_hkMods;
+
+static void HkResetAllModifiers() {
+    g_winTap.Reset();
+    g_winDown = false; g_winUsed = false; g_winMenuWasOpen = false;
+    g_hkMods.Reset();
+    g_swHook = false; g_swSticky = false;
+    PtResetInputState();
+}
+
+static void HkPeriodicSync() {
+    ULONGLONG now = GetTickCount64();
+    bool physWin = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
+    if (g_winTap.SyncPhysical(physWin, now, 120)) {
+        g_winDown = false; g_winUsed = false; g_winMenuWasOpen = false;
+    }
+    g_hkMods.SyncPhysical(
+        (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0, (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0,
+        (GetAsyncKeyState(VK_LMENU)    & 0x8000) != 0, (GetAsyncKeyState(VK_RMENU)    & 0x8000) != 0,
+        (GetAsyncKeyState(VK_LSHIFT)   & 0x8000) != 0, (GetAsyncKeyState(VK_RSHIFT)   & 0x8000) != 0,
+        now, 120);
+}
+
+// 4.85.0: Fast, non-blocking typing-context detectors (pure GetGUIThreadInfo syscall — safe inside WH_KEYBOARD_LL!)
+static bool IsClassTextInput(const wchar_t* cls) {
+    if (!cls || !cls[0]) return false;
+    if (_wcsicmp(cls, L"Edit") == 0 || _wcsicmp(cls, L"RichEdit") == 0 ||
+        _wcsnicmp(cls, L"RichEdit", 8) == 0 || _wcsnicmp(cls, L"RICHEDIT", 8) == 0 ||
+        _wcsicmp(cls, L"Scintilla") == 0 || _wcsicmp(cls, L"ComboBox") == 0 ||
+        _wcsicmp(cls, L"TEdit") == 0 || _wcsicmp(cls, L"TMemo") == 0 ||
+        _wcsicmp(cls, L"ConsoleWindowClass") == 0 ||
+        _wcsicmp(cls, L"CASCADIA_HOSTING_WINDOW_CLASS") == 0)
+        return true;
+    return false;
+}
+
+static bool IsFocusEditControl() {
+    HWND fg = GetForegroundWindow();
+    if (!fg) return false;
+    DWORD tid = GetWindowThreadProcessId(fg, nullptr);
+    GUITHREADINFO gti = {}; gti.cbSize = sizeof(gti);
+    if (tid && GetGUIThreadInfo(tid, &gti)) {
+        if (gti.hwndCaret && IsWindow(gti.hwndCaret)) return true;
+        HWND foc = gti.hwndFocus ? gti.hwndFocus : fg;
+        wchar_t cls[64] = {};
+        if (foc && GetClassNameW(foc, cls, 64) > 0 && IsClassTextInput(cls)) return true;
+    }
+    return false;
+}
+
+static bool IsForegroundTypingContext() {
+    HWND fg = GetForegroundWindow();
+    if (!fg || fg == g_desktop || fg == g_taskbar) return false;
+    if (IsFocusEditControl()) return true;
+    wchar_t cls[64] = {};
+    if (GetClassNameW(fg, cls, 64) > 0) {
+        if (_wcsnicmp(cls, L"Chrome_WidgetWin", 16) == 0 ||
+            _wcsicmp(cls, L"MozillaWindowClass") == 0 ||
+            _wcsicmp(cls, L"Notepad") == 0 ||
+            _wcsicmp(cls, L"OpusApp") == 0 ||
+            _wcsicmp(cls, L"XLMAIN") == 0 ||
+            _wcsicmp(cls, L"PPTFrameClass") == 0 ||
+            _wcsicmp(cls, L"ConsoleWindowClass") == 0 ||
+            _wcsicmp(cls, L"CASCADIA_HOSTING_WINDOW_CLASS") == 0 ||
+            _wcsicmp(cls, L"ApplicationFrameWindow") == 0)
+            return true;
+    }
+    return false;
+}
 
 // ---- Diagnostics: what the keyboard hook has seen, and which of our shortcuts another program already owns -----------
 struct DiagEvt { SYSTEMTIME when; wchar_t keys[40]; wchar_t what[48]; };
@@ -14435,19 +14638,57 @@ static void InjectMask() {      // a harmless key press so Windows does not trea
 static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
     if (code == HC_ACTION) {
         const KBDLLHOOKSTRUCT* k = (const KBDLLHOOKSTRUCT*)lp;
-        InterlockedIncrement(&g_diagHookEvents); g_diagLastKeyTick = GetTickCount64();
+        ULONGLONG now = GetTickCount64();
+        InterlockedIncrement(&g_diagHookEvents); g_diagLastKeyTick = now;
         if (!(k->flags & LLKHF_INJECTED)) {
             bool down = wp == WM_KEYDOWN || wp == WM_SYSKEYDOWN;
             bool up   = wp == WM_KEYUP   || wp == WM_SYSKEYUP;
             bool altDown = (k->flags & LLKHF_ALTDOWN) != 0;
-            if (k->vkCode == VK_LCONTROL || k->vkCode == VK_RCONTROL || k->vkCode == VK_CONTROL) {
-                if (down) g_hkCtrlHeld = true; else if (up) g_hkCtrlHeld = false;
+
+            // 4.85.0: Query real physical modifier states and self-heal ANY stuck modifier on EVERY keypress
+            bool physLWin   = (GetAsyncKeyState(VK_LWIN)     & 0x8000) != 0;
+            bool physRWin   = (GetAsyncKeyState(VK_RWIN)     & 0x8000) != 0;
+            bool physWin    = physLWin || physRWin;
+            bool physLCtrl  = (GetAsyncKeyState(VK_LCONTROL) & 0x8000) != 0;
+            bool physRCtrl  = (GetAsyncKeyState(VK_RCONTROL) & 0x8000) != 0;
+            bool physLAlt   = (GetAsyncKeyState(VK_LMENU)    & 0x8000) != 0;
+            bool physRAlt   = (GetAsyncKeyState(VK_RMENU)    & 0x8000) != 0;
+            bool physLShift = (GetAsyncKeyState(VK_LSHIFT)   & 0x8000) != 0;
+            bool physRShift = (GetAsyncKeyState(VK_RSHIFT)   & 0x8000) != 0;
+
+            g_hkMods.OnKey(k->vkCode, down, up, now);
+            g_hkMods.SyncPhysical(physLCtrl, physRCtrl, physLAlt, physRAlt, physLShift, physRShift, now, 50);
+
+            // Critical fix: if Win key-up was missed (Win+L, UAC, elevated app, RDP), heal BEFORE checking g_winDown
+            // so normal typing NEVER fires Win+A/N/S/Q/V/Z/D/E/W/X flyouts or StarDesktop!
+            if (k->vkCode != VK_LWIN && k->vkCode != VK_RWIN) {
+                if (g_winTap.SyncPhysical(physWin, now, 50)) {
+                    g_winDown = false; g_winUsed = false; g_winMenuWasOpen = false;
+                }
             }
+            // Self-heal stuck window-switcher hook so typed letters can never be swallowed when switcher is gone
+            if (g_swHook) {
+                if (!g_swSticky && !altDown && !(physLAlt || physRAlt) && (now - g_swHookTick > 80)) {
+                    g_swHook = false;
+                    if (g_taskbar) PostMessageW(g_taskbar, WM_APP_ALTEND, 1, 0);
+                } else if (g_swSticky && !g_swActiveFlag && (now - g_swHookTick > 300)) {
+                    g_swHook = false; g_swSticky = false;
+                }
+            }
+            // Self-heal stuck Settings key-capture if Settings window closed or lost focus
+            if (g_hkCapture >= 0 && (!g_setActiveWnd || !IsWindowVisible(g_setActiveWnd) || GetForegroundWindow() != g_setActiveWnd)) {
+                g_hkCapture = -1;
+            }
+
+            bool isAltGr     = g_hkMods.IsAltGr(physRAlt);
+            bool leftAltOnly = g_hkMods.LeftAltOnly(altDown, physLAlt, physRAlt);
+            bool ctrlHeld    = g_hkMods.CtrlHeld(physLCtrl, physRCtrl, physRAlt);
+            bool shiftHeld   = g_hkMods.ShiftHeld(physLShift, physRShift);
 
             if (down || up) {
                 bool plainEsc = k->vkCode == VK_ESCAPE && down &&
-                                g_hkCapture < 0 && !g_swHook && !g_winDown && !altDown &&
-                                GetAsyncKeyState(VK_CONTROL) >= 0 && GetAsyncKeyState(VK_SHIFT) >= 0;
+                                g_hkCapture < 0 && !g_swHook && !g_winDown && !altDown && !g_ptOverlayActive &&
+                                !ctrlHeld && !shiftHeld && !IsFocusEditControl();
                 if (HandleEscClose(k->vkCode, up, plainEsc, k->time)) return 1;
             }
 
@@ -14468,8 +14709,8 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 if (k->vkCode == VK_ESCAPE) { g_hkCapture = -1; }
                 else if (!mod) {
                     int mods = 0;
-                    if (GetAsyncKeyState(VK_SHIFT) & 0x8000) mods |= HK_SHIFT;
-                    if (GetAsyncKeyState(VK_CONTROL) & 0x8000) mods |= HK_CTRL;
+                    if (shiftHeld) mods |= HK_SHIFT;
+                    if (ctrlHeld) mods |= HK_CTRL;
                     HKSet(g_hkCapture, k->vkCode, mods);
                     boundRow = g_hkCapture;
                     g_hkCapture = -1;
@@ -14479,92 +14720,59 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
             }
 
             // ---- 4.55.0: Ctrl+Shift+T / Ctrl+Shift+R - instant power off / instant restart.
-            // InstantPowerOn=0 leaves the keys alone so other apps can use them. Otherwise the guard
-            // arms on the first press and only the second press is allowed through to the kernel.
-            if (down && !altDown && !g_winDown && g_taskbar && g_instantPowerOn &&
-                (GetAsyncKeyState(VK_CONTROL) & 0x8000) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) &&
-                (k->vkCode == 'T' || k->vkCode == 'R')) {
+            // 4.85.0: Skip while typing/browsing in an app (Ctrl+Shift+T = Reopen Tab, Ctrl+Shift+R = Hard Reload).
+            if (down && !altDown && !isAltGr && !g_winDown && g_taskbar && g_instantPowerOn &&
+                ctrlHeld && shiftHeld && (k->vkCode == 'T' || k->vkCode == 'R') &&
+                !IsForegroundTypingContext()) {
                 int reboot = k->vkCode == 'R' ? 1 : 0;
                 if (PowerGuardPress(reboot, GetTickCount()))
                     PostMessageW(g_taskbar, reboot ? WM_APP_INSTRST : WM_APP_INSTOFF, 0, 0);
                 else if (g_islandOn) IslandShowHud(6, reboot);
                 return 1;
             }
-            // ---- Ctrl+Alt+Shift+R: emergency restore Windows Explorer & quit StarDesktop (4.63.0)
-            if (down && k->vkCode == 'R' && altDown && !g_winDown && HkCtrlAltHeld() && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && g_taskbar) {
+            // ---- Ctrl+Alt+Shift+R: emergency restore Windows Explorer & quit StarDesktop (Left Alt only, never AltGr)
+            if (down && k->vkCode == 'R' && leftAltOnly && !g_winDown && ctrlHeld && shiftHeld && g_taskbar) {
                 DiagNote(L"Ctrl+Alt+Shift+R", L"restore Explorer & quit");
                 PostMessageW(g_taskbar, WM_APP_RESTORE_EXPLORER, 0, 0);
                 InjectMask();
                 return 1;
             }
-            // ---- Ctrl+Alt+R: restart the shell
-            if (down && k->vkCode == 'R' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {      // left Alt: AltGr+R still types
-                DiagNote(L"Ctrl+Alt+R", L"restart the shell");
-                PostMessageW(g_taskbar, WM_APP_RESTART, 0, 0);
-                InjectMask();                  // cancel the Alt menu-bar activation
-                return 1;
+            // ---- Ctrl+Alt+R/I/N/T/W/S: strictly Left Alt + Ctrl + !Shift so AltGr typing & Ctrl+Alt+Shift app shortcuts never misfire!
+            if (down && leftAltOnly && !g_winDown && ctrlHeld && !shiftHeld && g_taskbar) {
+                if (k->vkCode == 'R') { DiagNote(L"Ctrl+Alt+R", L"restart the shell"); PostMessageW(g_taskbar, WM_APP_RESTART, 0, 0); InjectMask(); return 1; }
+                if (k->vkCode == 'I') { DiagNote(L"Ctrl+Alt+I", L"clear icon caches"); PostMessageW(g_taskbar, WM_APP_ICONCACHE, 0, 0); InjectMask(); return 1; }
+                if (k->vkCode == 'N') { DiagNote(L"Ctrl+Alt+N", L"new text document"); PostMessageW(g_taskbar, WM_APP_NEWTEXT, 0, 0); InjectMask(); return 1; }
+                if (k->vkCode == 'T') { DiagNote(L"Ctrl+Alt+T", L"terminal here"); PostMessageW(g_taskbar, WM_APP_TERM, 0, 0); InjectMask(); return 1; }
+                if (k->vkCode == 'W') { DiagNote(L"Ctrl+Alt+W", L"add desktop widget"); PostMessageW(g_taskbar, WM_APP_WIDGETPICK, 0, 0); InjectMask(); return 1; }
+                if (k->vkCode == 'S') { DiagNote(L"Ctrl+Alt+S", L"StarDesktop settings"); PostMessageW(g_taskbar, WM_APP_SETTINGS, 0, 0); InjectMask(); return 1; }
             }
-            // ---- Ctrl+Alt+I: clear the icon and thumbnail caches, then refresh (4.35.0)
-            if (down && k->vkCode == 'I' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
-                DiagNote(L"Ctrl+Alt+I", L"clear icon caches");
-                PostMessageW(g_taskbar, WM_APP_ICONCACHE, 0, 0);
-                InjectMask();
-                return 1;
-            }
-            // ---- Ctrl+Alt+N: a new text document on the desktop (4.35.0)
-            if (down && k->vkCode == 'N' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
-                DiagNote(L"Ctrl+Alt+N", L"new text document");
-                PostMessageW(g_taskbar, WM_APP_NEWTEXT, 0, 0);
-                InjectMask();
-                return 1;
-            }
-            // ---- Ctrl+Alt+T: a terminal, opened in the folder of the window you are looking at (4.36.0)
-            if (down && k->vkCode == 'T' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
-                DiagNote(L"Ctrl+Alt+T", L"terminal here");
-                PostMessageW(g_taskbar, WM_APP_TERM, 0, 0);
-                InjectMask();
-                return 1;
-            }
-            // ---- Ctrl+Alt+W: open the visual Add Desktop Widget picker (4.59.0)
-            if (down && k->vkCode == 'W' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
-                DiagNote(L"Ctrl+Alt+W", L"add desktop widget");
-                PostMessageW(g_taskbar, WM_APP_WIDGETPICK, 0, 0);
-                InjectMask();
-                return 1;
-            }
-            // ---- Ctrl+Alt+S: open StarDesktop Settings window (4.59.0)
-            if (down && k->vkCode == 'S' && altDown && !g_winDown && HkCtrlAltHeld() && g_taskbar) {
-                DiagNote(L"Ctrl+Alt+S", L"StarDesktop settings");
-                PostMessageW(g_taskbar, WM_APP_SETTINGS, 0, 0);
-                InjectMask();
-                return 1;
-            }
-            // ---- Ctrl+Left / Ctrl+Right: default volume adjust (Right = Up, Left = Down)
-            // Posted asynchronously so COM audio calls never run inside WH_KEYBOARD_LL (prevents hook timeout)
-            if (down && !altDown && !g_winDown && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) && (GetAsyncKeyState(VK_CONTROL) & 0x8000) && g_ctrlVolAdjust && g_taskbar) {
+            // ---- Ctrl+Left / Ctrl+Right: volume adjust ONLY when not typing in an app or text box
+            // (never steals word-by-word cursor navigation in editors, browsers, terminals, or input boxes!)
+            if (down && !altDown && !isAltGr && !g_winDown && !shiftHeld && ctrlHeld && g_ctrlVolAdjust && g_taskbar) {
                 if (k->vkCode == VK_RIGHT || k->vkCode == VK_LEFT) {
-                    PostMessageW(g_taskbar, WM_APP_VOL, k->vkCode == VK_RIGHT ? 1 : 0, 0);
-                    return 1;
+                    HWND fg = GetForegroundWindow();
+                    if ((!fg || fg == g_desktop || fg == g_taskbar) && !IsFocusEditControl()) {
+                        PostMessageW(g_taskbar, WM_APP_VOL, k->vkCode == VK_RIGHT ? 1 : 0, 0);
+                        return 1;
+                    }
                 }
             }
-            // ---- F2 / F1 / Win+F1: comprehensive tutorial, walkthrough & live settings (async to keep LL hook fast)
-            if (down && (k->vkCode == VK_F2 || k->vkCode == VK_F1) && !altDown && !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000) && g_taskbar) {
+            // ---- F2 / F1 / Win+F1: tutorial & walkthrough (never hijacks rename/edit boxes while typing!)
+            if (down && (k->vkCode == VK_F2 || k->vkCode == VK_F1) && !altDown && !ctrlHeld && !shiftHeld && g_taskbar) {
                 HWND fg = GetForegroundWindow();
-                DWORD pid = 0;
-                if (fg) GetWindowThreadProcessId(fg, &pid);
-                if (g_winDown || pid == GetCurrentProcessId() || fg == g_desktop || fg == g_taskbar || !fg) {
+                bool editFocus = IsFocusEditControl();
+                if (!editFocus && (g_winDown || fg == g_desktop || fg == g_taskbar || !fg)) {
                     if (g_winDown) { g_winTap.MarkUsed(); g_winUsed = true; }
                     PostMessageW(g_taskbar, WM_APP_TOUR, 0, 0);
                     return 1;
                 }
             }
             // ---- Alt+Tab / Win+Tab window switcher
-            if (down && k->vkCode == VK_TAB && (altDown || g_winDown || g_swHook) && !(GetAsyncKeyState(VK_CONTROL) & 0x8000)) {
-                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                bool sticky = !altDown && (g_winDown || g_swSticky);
-                if (!g_swHook) { g_swHook = true; g_swSticky = sticky; if (altDown) InjectMask(); }
+            if (down && k->vkCode == VK_TAB && (leftAltOnly || g_winDown || g_swHook) && !ctrlHeld) {
+                bool sticky = !leftAltOnly && (g_winDown || g_swSticky);
+                if (!g_swHook) { g_swHook = true; g_swSticky = sticky; g_swHookTick = now; if (leftAltOnly) InjectMask(); }
                 if (g_winDown) { g_winTap.MarkUsed(); g_winUsed = true; }
-                PostMessageW(g_taskbar, WM_APP_ALTTAB, shift ? 1 : 0, sticky ? 1 : 0);
+                PostMessageW(g_taskbar, WM_APP_ALTTAB, shiftHeld ? 1 : 0, sticky ? 1 : 0);
                 return 1;
             }
             if (g_swHook) {
@@ -14587,44 +14795,46 @@ static LRESULT CALLBACK LLKeyProcImpl(int code, WPARAM wp, LPARAM lp) {
                 } else if (up && k->vkCode == VK_TAB) return 1;
             }
 
+            // ---- 4.85.0: PowerToys Suite (Find My Mouse lone double Left-Ctrl + Win+Alt+P/M/A, Win+Shift+J, Win+Ctrl+Shift+T, Advanced Paste)
+            bool realWinHeld = g_winDown && (physWin || (now - g_winTap.downTick < 50));
+            if (PtHandleKeyHook(k->vkCode, down, up, realWinHeld, shiftHeld, ctrlHeld, leftAltOnly, isAltGr, now)) {
+                if (realWinHeld) { g_winTap.MarkUsed(); g_winUsed = true; }
+                return 1;
+            }
+
             if (k->vkCode == VK_LWIN || k->vkCode == VK_RWIN) {
-                bool physHeld = ((GetAsyncKeyState(VK_LWIN) | GetAsyncKeyState(VK_RWIN)) & 0x8000) != 0;
                 bool menuVis = g_menuWnd && IsWindowVisible(g_menuWnd);
-                WinTapAction act = g_winTap.OnWinKey(down, up, physHeld, menuVis);
+                WinTapAction act = g_winTap.OnWinKey(down, up, physWin, menuVis);
                 g_winDown = g_winTap.down; g_winUsed = g_winTap.used; g_winMenuWasOpen = g_winTap.menuWasOpen;
                 if (act != WIN_TAP_NONE && g_taskbar) {
                     DiagNote(L"Win (tap)", act == WIN_TAP_CLOSE ? L"close Start menu" : L"open Start menu");
                     PostMessageW(g_taskbar, WM_APP_START, act == WIN_TAP_CLOSE ? 1 : 0, 0);
                     InjectMask();          // cancel Explorer's own Start menu if Explorer is also running
                 }
-            } else if (down && k->vkCode == VK_SPACE && altDown && !g_winDown &&
-                       !(GetAsyncKeyState(VK_CONTROL) & 0x8000) && !(GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            } else if (down && k->vkCode == VK_SPACE && leftAltOnly && !g_winDown && !ctrlHeld && !shiftHeld) {
                 PostMessageW(g_taskbar, WM_APP_LAUNCHER, 0, 0);
                 InjectMask();                  // cancel the Alt menu-bar activation
                 return 1;
-            } else if (g_winDown && down) {
+            } else if (realWinHeld && down) {
                 g_winTap.MarkUsed();
                 g_winUsed = true;
                 if (k->vkCode == VK_OEM_2 && g_taskbar) { // 4.51.0: Win+? Shortcut Guide (async)
                     PostMessageW(g_taskbar, WM_APP_SCGUIDE, 0, 0);
                     return 1;
                 }
-                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                bool alt = altDown;
-                bool vdKey = ctrl && ((g_vdCount > 1 && (k->vkCode == VK_LEFT || k->vkCode == VK_RIGHT || (k->vkCode >= '1' && k->vkCode <= '9') || k->vkCode == VK_F4)) || (!shift && k->vkCode == 'D'));
-                bool numKey = !ctrl && k->vkCode >= '1' && k->vkCode <= '9';
-                bool zoneKey = alt && !ctrl && !shift && k->vkCode >= '1' && k->vkCode <= '9';   // 4.28.0
-                if (HKMatch(k->vkCode, shift, ctrl) >= 0 || vdKey || numKey || zoneKey) {
-                    { int hr = HKMatch(k->vkCode, shift, ctrl); DiagNote(hr >= 0 ? HKBindingText(hr).c_str() : L"Win+key", hr >= 0 ? Tr(T_HK_BASE + hr) : L"virtual desktop / taskbar / zone"); }
+                bool alt = leftAltOnly;
+                bool vdKey = !alt && ctrlHeld && ((g_vdCount > 1 && (k->vkCode == VK_LEFT || k->vkCode == VK_RIGHT || (k->vkCode >= '1' && k->vkCode <= '9') || k->vkCode == VK_F4)) || (!shiftHeld && k->vkCode == 'D'));
+                bool numKey = !alt && !ctrlHeld && k->vkCode >= '1' && k->vkCode <= '9';
+                bool zoneKey = alt && !ctrlHeld && !shiftHeld && k->vkCode >= '1' && k->vkCode <= '9';   // 4.28.0
+                int hr = !alt ? HKMatch(k->vkCode, shiftHeld, ctrlHeld) : -1;
+                if (hr >= 0 || vdKey || numKey || zoneKey) {
+                    DiagNote(hr >= 0 ? HKBindingText(hr).c_str() : L"Win+key", hr >= 0 ? Tr(T_HK_BASE + hr) : L"virtual desktop / taskbar / zone");
                     PostMessageW(g_taskbar, WM_APP_HOTKEY, (WPARAM)k->vkCode,
-                                 (shift ? 1 : 0) | (ctrl ? 2 : 0) | (alt ? 4 : 0));
+                                 (shiftHeld ? 1 : 0) | (ctrlHeld ? 2 : 0) | (alt ? 4 : 0));
                     return 1;
                 }
             } else if (down && g_expandOn && !(k->flags & LLKHF_INJECTED)) {
-                bool shift = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
-                bool ctrl = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                ExpandFeedHookKey(k->vkCode, shift, ctrl, altDown);
+                ExpandFeedHookKey(k->vkCode, shiftHeld, ctrlHeld, altDown);
             }
         }
     }
@@ -15674,6 +15884,7 @@ static void ToggleAOT() {
     if (!w) return;
     bool top = (GetWindowLongPtrW(w, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
     SetWindowPos(w, top ? HWND_NOTOPMOST : HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    PtAotSyncWindow(w, !top); // 4.85.0: PowerToys Always On Top glowing colored border ring
     NotifAdd(L"StarDesktop", Tr(T_FX_AOT), Tr(top ? T_FX_AOT_OFF : T_FX_AOT_ON), nullptr, 0, nullptr);
 }
 static void WinFxRestoreAll() {                              // leaving the shell: no window keeps our leftovers
@@ -22388,6 +22599,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         OpenIcon(h, IconAt((short)LOWORD(l), (short)HIWORD(l)));
         return 0; }
     case WM_KEYDOWN: {
+        if (g_renameEdit && IsWindow(g_renameEdit)) return 0; // 4.85.0: never hijack keys while renaming a desktop icon
         bool ctrl  = GetKeyState(VK_CONTROL) < 0;
         bool shift = GetKeyState(VK_SHIFT) < 0;
         bool alt   = GetKeyState(VK_MENU) < 0;
@@ -22401,7 +22613,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         }
         else if (!g_deskHideIcons && w == VK_DELETE) InvokeSelectionVerb(h, "delete");          // the shell's own delete: Recycle Bin, confirmation, progress, delete handlers
         else if (!g_deskHideIcons && w == VK_RETURN) OpenIcon(h, g_sel);
-        else if (!g_deskHideIcons && w == VK_SPACE && !ctrl) QuickLookDesktop();                // Quick Look at the selected icon
+        else if (!g_deskHideIcons && w == VK_SPACE && !alt && !shift) QuickLookDesktop();        // Space or Ctrl+Space (PowerToys Peek): Quick Look at the selected icon
         else if (!g_deskHideIcons && ctrl && w == 'A') { for (auto& d : g_icons) d.sel = !d.hid; InvalidateRect(h, nullptr, FALSE); }      // icons inside a closed stack are not selected
         else if (!g_deskHideIcons && ctrl && w == 'C') InvokeSelectionVerb(h, "copy");
         else if (!g_deskHideIcons && ctrl && w == 'X') InvokeSelectionVerb(h, "cut");
@@ -23570,10 +23782,10 @@ static void SwShow() {
 }
 
 static void SwEnd(bool commit) {
-    if (!g_swOn) return;
+    if (!g_swOn) { g_swActiveFlag = false; g_swHook = false; return; }
     if (g_taskbar) { KillTimer(g_taskbar, 3); KillTimer(g_taskbar, 4); }
     HWND target = (commit && g_swSel >= 0 && g_swSel < (int)g_sw.size()) ? g_sw[g_swSel].hwnd : nullptr;
-    g_swOn = false; g_swShown = false; g_swHook = false; g_swSticky = false; g_swHot = -1;
+    g_swOn = false; g_swActiveFlag = false; g_swShown = false; g_swHook = false; g_swSticky = false; g_swHot = -1;
     if (g_swWnd && IsWindowVisible(g_swWnd)) ShowWindow(g_swWnd, SW_HIDE);
     SwFree();
     if (target && IsWindow(target)) {
@@ -23586,8 +23798,8 @@ static void SwEnd(bool commit) {
 static void SwStep(int dir, bool sticky) {
     if (!g_swOn) {
         SwBuild();
-        if (g_sw.empty()) { g_swHook = false; return; }
-        g_swOn = true; g_swShown = false; g_swSticky = sticky; g_swHot = -1;
+        if (g_sw.empty()) { g_swHook = false; g_swActiveFlag = false; return; }
+        g_swOn = true; g_swActiveFlag = true; g_swShown = false; g_swSticky = sticky; g_swHot = -1;
         HideMenu(); HideThumb();
         int n = (int)g_sw.size();
         g_swSel = n > 1 ? (dir > 0 ? 1 : n - 1) : 0;
@@ -26085,7 +26297,7 @@ static std::vector<StHit> g_stRes;                            // the search resu
 static const int ST_TAB_IDS[5] = { T_TAB_GENERAL, T_TAB_TASKBAR, T_TAB_DESKTOP, T_TAB_KEYS, T_TAB_ABOUT };
 // row types: 0 toggle, 1 button, 3 choice (cycle), 4 stepper (cycle); label / hint are string-table ids (-1 = none)
 struct SetRow { int label; int hint; int type; int nOpts; };
-static const SetRow ST_ROWS[3][30] = {
+static const SetRow ST_ROWS[3][36] = {
     {   // General
         { T_G_THEME,      T_G_THEME_H,      3, 3 },
         { T_G_ACCENT,     T_G_ACCENT_H,     0, 0 },
@@ -26113,7 +26325,7 @@ static const SetRow ST_ROWS[3][30] = {
         { T_T_VD,         T_T_VD_H,         4, 9 },
         { -1,             -1,               0, 0 },   // 4.36.0: the end of the list (the rows after it were drawn as phantoms)
     },
-    {   // Desktop (robustness, OpenPixel & ExtraDock options)
+    {   // Desktop (robustness, OpenPixel, ExtraDock & PowerToys options)
         { T_D_CRASH,      T_D_CRASH_H,      0, 0 },
         { T_D_HANG,       -1,               0, 0 },
         { T_D_SAFE,       T_D_SAFE_H,       0, 0 },
@@ -26142,17 +26354,22 @@ static const SetRow ST_ROWS[3][30] = {
         { T_D_NETREPAIR,    T_D_NETREPAIR_H,    1, 0 }, // 4.64.0: Internet repair button
         { T_D_DIMWIN,       T_D_DIMWIN_H,       0, 0 }, // 4.75.0: dim inactive windows (off by default since 4.79.0)
         { T_D_TESLADECK,    T_D_TESLADECK_H,    0, 0 }, // 4.84.0: Tesla Open Deck desktop dashboard style
+        { T_D_GRABMOVE,     T_D_GRABMOVE_H,     0, 0 }, // 4.85.0: Grab & Move / Resize (Alt+Drag)
+        { T_D_FINDMOUSE,    T_D_FINDMOUSE_H,    0, 0 }, // 4.85.0: Find My Mouse (double Left Ctrl)
+        { T_D_HIGHLIGHT,    T_D_HIGHLIGHT_H,    0, 0 }, // 4.85.0: Mouse Click Highlighter
+        { T_D_CROSSHAIR,    T_D_CROSSHAIR_H,    0, 0 }, // 4.85.0: Mouse Pointer Crosshairs
+        { T_D_AOTBORDER,    T_D_AOTBORDER_H,    0, 0 }, // 4.85.0: Always On Top colored border
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
-static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 30; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
+static int ST_RowCount(int tab) { int n = 0; for (int i = 0; i < 36; ++i) if (ST_ROWS[tab][i].label >= 0) ++n; else break; return n; }
 static int ST_NRows(int tab) { if (tab <= 2) return ST_RowCount(tab); if (tab == 3) return HK_N + 1; return 4; }   // Keys: one row per shortcut, then "Reset all"
 static int ST_MaxScroll(int tab) {                    // every tab scrolls now, the list is longer than a short panel
     if (!g_setQuery.empty()) return imax(0, (int)g_stRes.size() * ST_ROWH - (StH() - ST_TOP));
     int n = ST_NRows(tab);
     return imax(0, n * ST_ROWH - (StH() - ST_TOP));
 }
-static void HideSettings() { SmoothScrollReset(); if (g_setWnd && IsWindowVisible(g_setWnd)) { ShowWindow(g_setWnd, SW_HIDE); g_setHiddenAt = GetTickCount64(); } }
+static void HideSettings() { g_hkCapture = -1; SmoothScrollReset(); if (g_setWnd && IsWindowVisible(g_setWnd)) { ShowWindow(g_setWnd, SW_HIDE); g_setHiddenAt = GetTickCount64(); } }
 static RECT ST_Content() { RECT r = { ST_TABW, 0, StW(), StH() }; return r; }
 static const wchar_t* ST_OptText(int tab, int row, int v);
 static int ThemeCount(); static const wchar_t* ThemeName(int i); static void ThemeApply(int id, bool persist);   // 4.80.0
@@ -26276,6 +26493,11 @@ static int ST_Value(int tab, int row) {
         if (row == 24) return g_autoAllowLocation ? 1 : 0;
         if (row == 26) { DimWinLoadSettings(); return g_dimWinOn ? 1 : 0; }   // 4.75.0
         if (row == 27) return g_teslaDesk ? 1 : 0;                            // 4.84.0: Tesla Open Deck
+        if (row == 28) return g_ptGrabMoveOn ? 1 : 0;                         // 4.85.0: Grab & Move / Resize
+        if (row == 29) return g_ptFindMyMouseOn ? 1 : 0;                      // 4.85.0: Find My Mouse
+        if (row == 30) return g_ptHighlightOn ? 1 : 0;                        // 4.85.0: Mouse Click Highlighter
+        if (row == 31) return g_ptCrosshairOn ? 1 : 0;                        // 4.85.0: Mouse Pointer Crosshairs
+        if (row == 32) return g_ptAotBorderOn ? 1 : 0;                        // 4.85.0: Always On Top colored border
     }
     return 0;
 }
@@ -26316,6 +26538,11 @@ static void ST_ApplyToggle(int tab, int row) {
         case 24: LocationToggleAuto(true); break;
         case 26: DimWinLoadSettings(); DimWinSetOn(!g_dimWinOn); break;   // 4.75.0
         case 27: TeslaDeckSet(!g_teslaDesk, true); break;                 // 4.84.0: Tesla Open Deck
+        case 28: g_ptGrabMoveOn = !g_ptGrabMoveOn; RegSetDword(L"GrabMoveOn", g_ptGrabMoveOn ? 1 : 0); if (!g_ptGrabMoveOn) PtGrabCancel(); break;
+        case 29: g_ptFindMyMouseOn = !g_ptFindMyMouseOn; RegSetDword(L"PtFindMyMouse", g_ptFindMyMouseOn ? 1 : 0); if (!g_ptFindMyMouseOn) PtFindMouseStop(); break;
+        case 30: g_ptHighlightOn = !g_ptHighlightOn; RegSetDword(L"PtMouseHighlight", g_ptHighlightOn ? 1 : 0); if (!g_ptHighlightOn) PtHighlightDestroy(); break;
+        case 31: PtCrosshairApply(!g_ptCrosshairOn); break;
+        case 32: g_ptAotBorderOn = !g_ptAotBorderOn; RegSetDword(L"PtAotBorder", g_ptAotBorderOn ? 1 : 0); if (!g_ptAotBorderOn) PtAotDestroyAll(); else PtAotRefreshAll(); break;
         }
     }
 }
@@ -26435,6 +26662,7 @@ static void ShowSettings(int tab, bool keepOpen) {
         SetWindowPos(g_setWnd, nullptr, work.left + (work.right - work.left - width) / 2,
                      work.top + (work.bottom - work.top - height) / 2, width, height, SWP_NOZORDER | SWP_NOACTIVATE);
     }
+    g_setActiveWnd = g_setWnd;
     ShowWindow(g_setWnd, IsIconic(g_setWnd) ? SW_RESTORE : SW_SHOW);
     ForceForeground(g_setWnd);
     InvalidateRect(g_setWnd, nullptr, FALSE);
@@ -33009,6 +33237,7 @@ static std::wstring ClipReadText() {
     CloseClipboard();
     return out;
 }
+#include "feat_v485_powertoys.h"   // 4.85.0: Grab & Move / Resize + PowerToys Suite
 // 4.36.0: {clipboard:2} is one line of the clipboard, {clipboard:2-4} a range of them - the "take the
 // address out of that block" case. Lines are 1-based and joined back with a newline.
 static std::wstring ClipLines(const std::wstring& src, int from, int to) {
@@ -36169,6 +36398,7 @@ static bool OpenTerminal() {
 
 static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     if (g_wmShellHook && m == g_wmShellHook) return ShellHookMsg(w, l);
+    if (PtHandleBarMsg(m, w, l)) return 0; // 4.85.0: Grab & Move + PowerToys async handlers
     switch (m) {
     case WM_APP_AIRFLYOUT: AirBridgeFlyoutShow(); return 0;
     case WM_CREATE:
@@ -36192,6 +36422,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == 2) {
             ThumbTick(); ChevStripTick(); BarAutoHideTick(); BarTipTick(h); HotCornerTick();
+            HkPeriodicSync(); PtPeriodicTick(); // 4.85.0: self-heal stuck modifiers & track AOT borders
             static int s_lastFlashLit = -1;
             bool needFlashRepaint = false;
             int litNow = FlashIsLit() ? 1 : 0;
@@ -36324,7 +36555,8 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
         std::wstring* tmpl = (std::wstring*)l;
         if (tmpl) { ExpandExecuteAsync((size_t)w, *tmpl); delete tmpl; }
         return 0; }
-    case 0x02B1:                                                               // WM_WTSSESSION_CHANGE (4.66.0: auto-mute on lock)
+    case 0x02B1:                                                               // WM_WTSSESSION_CHANGE (4.66.0: auto-mute on lock; 4.85.0: reset hook modifiers)
+        HkResetAllModifiers();
         AutoMuteOnSessionChange(w);
         return 0;
     case WM_APP_SECREBUILD: SecRebuild(); return 0;
@@ -37930,6 +38162,10 @@ static RECT  g_znDropFrom = {};
 static POINT g_znDropPt = { 0, 0 };
 static bool  g_znDropArmed = false;
 static LRESULT CALLBACK LLMouseProcImpl(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION) {
+        // 4.85.0: Grab & Move / Resize (Left Alt+Drag / Win+Drag) + Mouse Click Highlighter
+        if (PtHandleMouseHook(wp, (const MSLLHOOKSTRUCT*)lp)) return 1;
+    }
     if (code == HC_ACTION && (wp == WM_LBUTTONDOWN || wp == WM_LBUTTONUP)) {
         const MSLLHOOKSTRUCT* m = (const MSLLHOOKSTRUCT*)lp;
         if (wp == WM_LBUTTONDOWN) {
@@ -37960,6 +38196,7 @@ static LRESULT CALLBACK LLMouseProcImpl(int code, WPARAM wp, LPARAM lp) {
             const MSLLHOOKSTRUCT* m = (const MSLLHOOKSTRUCT*)lp;
             HWND root = GetAncestor(WindowFromPoint(m->pt), GA_ROOT);
             if (!WinFxOurs(root)) {
+                g_winTap.MarkUsed(); g_winUsed = true;            // 4.85.0: releasing Win after Win+Wheel must not open Start menu
                 WinFxStep(GET_WHEEL_DELTA_WPARAM(m->mouseData) > 0 ? 20 : -20);
                 return 1;                                        // swallowed: the window must not also scroll
             }
@@ -43464,6 +43701,101 @@ static int RunSelfTest() {
         SetUIMode(oUi); RefreshTheme();
     }
 
+    STAdd(L"4.85.0 Typing-Safe Keyboard Hook & PowerToys Suite (Grab & Move + Utilities)");
+    {
+        // 1. Stuck Win key self-heals on any non-Win keystroke so typing never triggers flyouts/StarDesktop
+        WinKeyTapState wt;
+        wt.OnWinKey(true, false, false, false);
+        wt.downTick = 1000;
+        bool staysHeldDuringGrace = !wt.SyncPhysical(false, 1020, 50) && wt.down;
+        bool healsAfterGrace      = wt.SyncPhysical(false, 1060, 50) && !wt.down && !wt.used;
+        STCheck(staysHeldDuringGrace && healsAfterGrace,
+                L"4.85.0 WinKeyTapState::SyncPhysical self-heals stuck Win key before normal typing can trigger flyouts", L"");
+
+        // 2. HkModifierState: self-heals stuck Ctrl/Alt AND excludes AltGr (VK_LCONTROL + VK_RMENU)
+        HkModifierState ms;
+        ms.OnKey(VK_LCONTROL, true, false, 1000);
+        ms.OnKey(VK_RMENU, true, false, 1000); // AltGr down
+        bool altGrDetected = ms.IsAltGr(true) && !ms.LeftAltOnly(true, false, true) && !ms.CtrlHeld(true, false, true);
+        ms.Reset();
+        ms.OnKey(VK_LCONTROL, true, false, 1000);
+        ms.OnKey(VK_LMENU, true, false, 1000); // genuine Left Ctrl + Left Alt
+        bool realCtrlAlt = !ms.IsAltGr(false) && ms.LeftAltOnly(true, true, false) && ms.CtrlHeld(true, false, false);
+        ms.SyncPhysical(false, false, false, false, false, false, 1080, 50); // simulate missed key-up (UAC / Ctrl+Alt+Del)
+        bool modHealed = !ms.lCtrl && !ms.lAlt && !ms.CtrlHeld(false, false, false) && !ms.LeftAltOnly(false, false, false);
+        STCheck(altGrDetected && realCtrlAlt && modHealed,
+                L"4.85.0 HkModifierState excludes AltGr typing, honors Left Ctrl+Alt, and self-heals stuck modifiers", L"");
+
+        // 3. Grab & Move + Grab & Resize pure geometry (all quadrants, unmaximize, min-size clamp)
+        RECT wr = { 100, 100, 700, 500 }; // 600x400
+        bool edgesOk =
+            PtGrabResizeEdges(wr, { 120, 120 }) == (PT_EDGE_L | PT_EDGE_T) &&
+            PtGrabResizeEdges(wr, { 680, 480 }) == (PT_EDGE_R | PT_EDGE_B) &&
+            PtGrabResizeEdges(wr, { 400, 110 }) == PT_EDGE_T &&
+            PtGrabResizeEdges(wr, { 400, 300 }) == (PT_EDGE_R | PT_EDGE_B); // center -> bottom-right
+        bool didUnmax = false;
+        RECT mv = PtGrabComputeMove(wr, { 200, 200 }, { 260, 230 }, false, wr, didUnmax);
+        bool moveOk = !didUnmax && mv.left == 160 && mv.top == 130 && mv.right == 760 && mv.bottom == 530;
+        RECT maxR = { 0, 0, 1920, 1040 }, normR = { 200, 100, 1000, 700 };
+        RECT unm = PtGrabComputeMove(maxR, { 960, 20 }, { 1000, 60 }, true, normR, didUnmax);
+        bool unmaxOk = didUnmax && (unm.right - unm.left == 800) && (unm.bottom - unm.top == 600);
+        RECT rsz = PtGrabComputeResize(wr, { 700, 500 }, { 150, 120 }, PT_EDGE_R | PT_EDGE_B, 180, 100);
+        bool rszOk = (rsz.right - rsz.left == 180) && (rsz.bottom - rsz.top == 100);
+        STCheck(edgesOk && moveOk && unmaxOk && rszOk,
+                L"4.85.0 Grab & Move / Resize geometry: 9-zone edges, move delta, smooth unmaximize, min-size clamp", L"");
+
+        // 4. Find My Mouse lone double-tap Left Ctrl state machine (never triggers on Ctrl+C or AltGr)
+        PtDoubleCtrlTap ct;
+        bool ctrlCIgnored =
+            !ct.OnKey(VK_LCONTROL, true, false, false, 1000) &&
+            !ct.OnKey('C', true, false, false, 1020) &&
+            !ct.OnKey(VK_LCONTROL, false, true, false, 1050) &&
+            !ct.OnKey(VK_LCONTROL, true, false, false, 1100) &&
+            !ct.OnKey(VK_LCONTROL, false, true, false, 1140);
+        ct.Reset();
+        bool dblFires =
+            !ct.OnKey(VK_LCONTROL, true, false, false, 2000) &&
+            !ct.OnKey(VK_LCONTROL, false, true, false, 2040) &&
+            !ct.OnKey(VK_LCONTROL, true, false, false, 2180) &&
+            ct.OnKey(VK_LCONTROL, false, true, false, 2220);
+        ct.Reset();
+        bool altGrIgnored =
+            !ct.OnKey(VK_LCONTROL, true, false, true, 3000) &&
+            !ct.OnKey(VK_LCONTROL, false, true, true, 3040) &&
+            !ct.OnKey(VK_LCONTROL, true, false, true, 3100) &&
+            !ct.OnKey(VK_LCONTROL, false, true, true, 3140);
+        STCheck(ctrlCIgnored && dblFires && altGrIgnored,
+                L"4.85.0 Find My Mouse double-Left-Ctrl fires on lone double-tap and ignores Ctrl+C / AltGr", L"");
+
+        // 5. Screen Ruler edge scanner on synthetic 40x30 BGRA frame with a 20x10 inner box
+        std::vector<DWORD> buf(40 * 30, 0xFF101010u);
+        for (int y = 10; y < 20; ++y)
+            for (int x = 10; x < 30; ++x)
+                buf[(size_t)y * 40 + x] = 0xFFFFFFFFu;
+        PtRulerSpans sp = PtRulerScanEdges(buf.data(), 40, 30, 15, 14, 18);
+        bool rulerOk = (sp.left == 5 && sp.right == 14 && (sp.left + sp.right + 1) == 20 &&
+                        sp.top == 4 && sp.bottom == 5 && (sp.top + sp.bottom + 1) == 10);
+        STCheck(rulerOk, L"4.85.0 Screen Ruler edge-to-edge pixel scanner measures exact horizontal & vertical spans", L"");
+
+        // 6. Advanced Paste transforms, Quick Accent candidates, and Image Resizer spec parser
+        bool pasteOk =
+            PtAdvPasteTransform(L"  hello\r\n\tworld  ", 1) == L"hello world" &&
+            PtAdvPasteTransform(L"a\nb", 2) == L"> a\r\n> b" &&
+            PtAdvPasteTransform(L"{\"a\":1}", 3).find(L"\"a\": 1") != std::wstring::npos &&
+            PtAdvPasteTransform(L"hello world", 5) == L"Hello World";
+        bool accOk = PtAccentCandidates(L'e', false).find(L'\u00E9') != std::wstring::npos &&
+                     PtAccentCandidates(L'e', true).find(L'\u00C9') != std::wstring::npos;
+        PtResizeSpec rs1 = PtImageParseSpec(L"large");
+        PtResizeSpec rs2 = PtImageParseSpec(L"1280x720");
+        PtResizeSpec rs3 = PtImageParseSpec(L"50%");
+        PtResizeSpec rs4 = PtImageParseSpec(L"bogus");
+        bool imgOk = rs1.valid && rs1.maxW == 1920 && rs1.maxH == 1080 &&
+                     rs2.valid && rs2.maxW == 1280 && rs2.maxH == 720 &&
+                     rs3.valid && rs3.pct == 50 && !rs4.valid;
+        STCheck(pasteOk && accOk && imgOk,
+                L"4.85.0 Advanced Paste transforms, Quick Accent lookup, and Image Resizer spec parser work", L"");
+    }
+
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -43616,6 +43948,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_metroDesk = RegGetDword(L"MetroDesk", 0) != 0;   // 4.53.0: Win8-style metro tiles on desktop
     g_teslaDesk = RegGetDword(L"TeslaDeck", 0) != 0;   // 4.84.0: Tesla Open Deck dashboard on desktop
     if (g_teslaDesk) g_metroDesk = false;
+    PtLoadSettings();                                  // 4.85.0: Grab & Move + PowerToys Suite settings
     g_menuAero = RegGetDword(L"MenuAero", 0) != 0;
     g_aeroTint = (int)RegGetDword(L"AeroTint", 0); if (g_aeroTint < 0 || g_aeroTint >= 5) g_aeroTint = 0;
     g_barSkin = (int)RegGetDword(L"BarSkin", 0); if (g_barSkin < 0 || g_barSkin > SkinCount()) g_barSkin = 0;   // 4.39.0
@@ -43825,7 +44158,8 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_msHook = SetWindowsHookExW(WH_MOUSE_LL, LLMouseProc, GetModuleHandleW(nullptr), 0);      // 4.20.0: Win+wheel opacity
     g_snapHook = SetWinEventHook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND, nullptr, SnapWinEvent, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
 
-    if (g_autoMuteLock) AutoMuteRegisterWts(g_taskbar);
+    AutoMuteRegisterWts(g_taskbar);          // 4.85.0: always receive WM_WTSSESSION_CHANGE so lock/unlock resets stuck modifiers
+    if (g_ptCrosshairOn) PtCrosshairApply(true);
     SetTimer(g_taskbar, 20, 15, nullptr);   // 4.74.0: deferred heavy startup (EnumDesktop, EvStart, BuildStartIndex, COM, Remote, UpdateCheck)
 
     if (g_searchOnLaunch && (!g_tourWnd || !IsWindowVisible(g_tourWnd))) {
@@ -43836,6 +44170,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     while (GetMessageW(&msg, nullptr, 0, 0)) { SoReset(); TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     NoteShutDown();                                        // 4.20.0: the text of every open note goes to the registry
+    PtShutdown();                                          // 4.85.0: clean up PowerToys overlays before GdiplusShutdown
     VdSlideStop();                                         // 4.72.0: clean up Space slide overlay if active
     DimWinStop(true);                                       // 4.75.0: no window stays dimmed after exit/restart
     if (!g_restart) WinFxRestoreAll();                     // 4.20.0: no window keeps a layer bit we added

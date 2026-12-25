@@ -1,5 +1,31 @@
 # StarDesktop changelog
 
+## 4.85.0
+- **Fixed keys activating flyouts & StarDesktop while typing:**
+  - **Self-healing Win/Ctrl/Alt/Shift modifier tracking (`WinKeyTapState::SyncPhysical` + `HkModifierState`):** On every keystroke, 100 ms taskbar tick, and `WM_WTSSESSION_CHANGE` (now registered unconditionally on Windows lock/unlock/RDP switch), StarDesktop verifies physical modifier states (`GetAsyncKeyState`) and immediately clears stuck `g_winDown` or `g_hkCtrlHeld` flags left behind by `Win+L`, UAC prompts, elevated apps, Task Manager, or `Ctrl+Alt+Del`. Typing normal letters (`a`, `n`, `s`, `q`, `v`, `z`, `d`, `e`, `w`, `x`, `1`–`9`) or `Alt+<key>` can no longer spuriously fire Quick Settings, Notifications, Launcher, Clipboard, Snap Layouts, Settings, or Show Desktop.
+  - **Proper Left-Alt vs AltGr exclusion:** Replaced `LLKHF_ALTDOWN` checks with strict Left-Alt-only (`VK_LMENU && !VK_RMENU`) checks on `Alt+Space` and all `Ctrl+Alt+*` shortcuts (plus `!shift` on `Ctrl+Alt+R/I/N/T/W/S` and `!alt` on `HKMatch`), so typing accented characters or symbols with AltGr (Canadian Multilingual / Canadian French / European layouts) never opens StarDesktop Settings, Widgets, Terminal, New Text Document, or Launcher.
+  - **Typing-context & focus-edit protection (`IsFocusEditControl`, `IsForegroundTypingContext` via non-blocking `GetGUIThreadInfo`):**
+    - `Ctrl+Left` / `Ctrl+Right` volume adjust no longer steals word-by-word cursor navigation while typing in browsers, editors, terminals, or any text box.
+    - `Ctrl+Shift+T` / `Ctrl+Shift+R` instant power hotkeys no longer hijack browser Reopen Closed Tab / Hard Reload or editor shortcuts while typing.
+    - `F1` / `F2` tutorial no longer hijacks desktop icon rename (`g_renameEdit`) or edit controls; Desktop `WM_KEYDOWN` ignores shortcut keys while renaming.
+    - Double-Esc force-close is suppressed inside text edit controls and PowerToys overlays.
+    - Self-heals stuck Alt+Tab switcher (`g_swHook`) and Settings key-recorder (`g_hkCapture`, also cleared on `HideSettings()`), and marks `Win` as used on `Win+Wheel` and `Win+Drag` so releasing `Win` never pops open the Start menu.
+- **Grab & Move + Native PowerToys Suite (`feat_v485_powertoys.h`):**
+  - **Grab & Move + Grab & Resize (`Left Alt + Left-Drag` move / `Right-Drag` resize, `:grabmove [on|off|alt|win|both]`):** Grab and drag any application window from anywhere inside its body without aiming for the title bar. Dragging a maximized window smoothly unmaximizes it under the cursor; holding `Shift` on drop snaps directly into custom FancyZones; Right-Drag resizes smoothly from the nearest 3×3 edge/corner quadrant with minimum-size clamping. Runs asynchronously on the UI thread (`WM_APP_PT_GRAB` + atomic coalescing) so `WH_MOUSE_LL` never stalls.
+  - **Mouse Utilities (zero-focus-steal `WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` overlays):**
+    - **Find My Mouse** (lone double-tap Left Ctrl / `:findmouse`): Smooth animated spotlight scrim highlighting cursor location; strictly ignores `Ctrl+<key>` combos and AltGr.
+    - **Mouse Click Highlighter** (`:highlighter`): Translucent fading gold (left), cyan (right), and violet (middle) click ripple rings.
+    - **Mouse Pointer Crosshairs** (`Win+Alt+P` / `:crosshair`): Full-screen click-through accent crosshairs with center gap cutout.
+    - **Mouse Jump** (`Win+Shift+J` / `:mousejump`): Live multi-monitor composite preview map to warp the cursor anywhere (or press `1`–`9` to jump to monitor center).
+  - **Screen Ruler** (`Win+Alt+M` / `:ruler` / `:measure`): 4-mode pixel measurement HUD — **Bounds** (box drag with diagonal), **Spacing** (pixel-by-pixel color-edge scanner in all 4 directions with wheel-adjustable tolerance), **Horizontal**, and **Vertical** — click copies exact measurements to clipboard.
+  - **Always On Top Colored Border Ring** (`Win+Ctrl+T` / `:aotborder`): Glowing accent border overlay that automatically tracks every window pinned Always On Top.
+  - **Crop and Lock** (`Win+Ctrl+Shift+T` / `:croplock`): Drag-select any region of the active window to pin a live, resizable, always-on-top DWM-cropped mini-window (with XP/non-DWM GDI fallback and mouse-wheel opacity).
+  - **Advanced Paste Palette** (`Win+Ctrl+Alt+V` instant plain paste, `Win+Shift+Alt+V` / `:advpaste`): Floating transform palette (Plain Text, Single-Line Trim, Markdown Quote, Pretty JSON, Fenced Code Block, Title Case).
+  - **Quick Accent Picker** (`Win+Alt+A` / `:accent`): Zero-typing-interference floating accented-character & Unicode symbol bar.
+  - **Image Resizer** (`:imgresize <path> [small|medium|large|phone|4k|WxH|N%]`): Pure GDI+ bicubic aspect-preserving image resizer.
+  - **Peek** (`Ctrl+Space` on Desktop / `:peek <path>`): Quick file preview shortcut.
+  - **PowerToys Hub & Settings:** Launcher `:powertoys` / `:pt` hub + 5 new Settings → Desktop toggles (`GrabMoveOn`, `PtFindMyMouse`, `PtMouseHighlight`, `PtCrosshair`, `PtAotBorder`) wired into `feat_v479_settings.h` and `RunSelfTest`.
+
 ## 4.84.0
 - **Tesla Open Deck Desktop Dashboard Style (`feat_v484_tesla_deck.h`):**
   - Added a clean-room **Tesla Open Deck** EV cockpit + customizable open-deck desktop style written in pure Win32 + GDI+ (zero external DLLs/assets, full Per-Monitor DPI scaling, Dark Obsidian and Light Pearl modes).

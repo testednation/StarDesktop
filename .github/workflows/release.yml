@@ -94,7 +94,7 @@ jobs:
             "dist/StarDesktop-XP-${VER}.zip" \
             dist/SHA256SUMS.txt \
             --title "StarDesktop ${TAG}" \
-            --notes "StarDesktop ${TAG} — adds the **Tesla Open Deck** desktop dashboard style (Dark + Light EV cockpit, procedural GDI+ vector icons, live telemetry, media & open-deck action pads, paginated App Deck, floating Tesla dock, Desktop Style menus, Era Themes 11–12, Settings toggle, and \`:tesla\`/\`:opendeck\` commands). Zero-dependency x64, x86, and Windows XP SP3 binaries." \
+            --notes "StarDesktop ${TAG} — fixes keys activating flyouts & StarDesktop while typing (self-healing Win/Ctrl/Alt/Shift modifiers, AltGr exclusion, typing-context guards for Ctrl+Arrows / Ctrl+Shift+T/R / F1-F2 / Double-Esc, WTS lock/unlock reset), and adds **Grab & Move / Resize (Left Alt+Drag)** plus a zero-dependency **PowerToys Suite** (Find My Mouse, Mouse Highlighter, Mouse Crosshairs, Mouse Jump, Screen Ruler, Always On Top Colored Border, Crop & Lock, Advanced Paste, Quick Accent, Image Resizer, Peek, and \`:powertoys\` hub). Zero-dependency x64, x86, and Windows XP SP3 binaries." \
             || gh release upload "$TAG" --clobber \
               dist/StarDesktop.exe \
               dist/StarDesktop32.exe \

@@ -138,6 +138,7 @@ struct SettingsGlobalsSnap {
     bool barTop, autoHide, barHidden, barThemeOn;
     bool autoRestart, hangRestart, safeShellExt, overlaysOff, updateCheck;
     bool islandOn, swFlip3D, metroDesk, teslaDesk, powerGuard, instantPowerOn, smoothScroll;
+    bool ptGrabMoveOn, ptFindMyMouseOn, ptHighlightOn, ptCrosshairOn, ptAotBorderOn;
     bool searchOnLaunch, ctrlVolAdjust, remoteServerOn, autoAllowLocation;
     bool dimOn, dimLoaded;
     bool dockFloating;
@@ -168,6 +169,8 @@ static SettingsGlobalsSnap SettingsSnapGlobals() {
     s.autoRestart = g_autoRestart; s.hangRestart = g_hangRestart;
     s.safeShellExt = g_safeShellExt; s.overlaysOff = g_overlaysOff; s.updateCheck = g_updateCheck;
     s.islandOn = g_islandOn; s.swFlip3D = g_swFlip3D; s.metroDesk = g_metroDesk; s.teslaDesk = g_teslaDesk;
+    s.ptGrabMoveOn = g_ptGrabMoveOn; s.ptFindMyMouseOn = g_ptFindMyMouseOn;
+    s.ptHighlightOn = g_ptHighlightOn; s.ptCrosshairOn = g_ptCrosshairOn; s.ptAotBorderOn = g_ptAotBorderOn;
     s.powerGuard = g_powerGuard; s.instantPowerOn = g_instantPowerOn; s.smoothScroll = g_smoothScroll;
     s.searchOnLaunch = g_searchOnLaunch; s.ctrlVolAdjust = g_ctrlVolAdjust;
     s.remoteServerOn = g_remoteServerOn; s.autoAllowLocation = g_autoAllowLocation;
@@ -191,6 +194,7 @@ static void SettingsRestoreGlobals(const SettingsGlobalsSnap& s) {
     // Stop anything the test may have started before putting state back.
     if (!s.remoteServerOn && g_remoteServerOn) { g_remoteServerOn = false; RemoteServerStop(); }
     if (!s.dimOn && g_dimWinOn) DimWinStop(true);
+    if (!s.ptCrosshairOn && g_ptCrosshairOn) PtCrosshairApply(false);
     g_themeMode = s.themeMode; g_fmMode = s.fmMode; g_lang = s.lang;
     g_menuUserW = s.menuUserW; g_menuUserH = s.menuUserH; g_recentCount = s.recentCount;
     g_widgetsOn = s.widgetsOn;
@@ -206,6 +210,8 @@ static void SettingsRestoreGlobals(const SettingsGlobalsSnap& s) {
     g_autoRestart = s.autoRestart; g_hangRestart = s.hangRestart;
     g_safeShellExt = s.safeShellExt; g_overlaysOff = s.overlaysOff; g_updateCheck = s.updateCheck;
     g_islandOn = s.islandOn; g_swFlip3D = s.swFlip3D; g_metroDesk = s.metroDesk; g_teslaDesk = s.teslaDesk;
+    g_ptGrabMoveOn = s.ptGrabMoveOn; g_ptFindMyMouseOn = s.ptFindMyMouseOn;
+    g_ptHighlightOn = s.ptHighlightOn; g_ptCrosshairOn = s.ptCrosshairOn; g_ptAotBorderOn = s.ptAotBorderOn;
     g_powerGuard = s.powerGuard; g_instantPowerOn = s.instantPowerOn; g_smoothScroll = s.smoothScroll;
     g_searchOnLaunch = s.searchOnLaunch; g_ctrlVolAdjust = s.ctrlVolAdjust;
     g_remoteServerOn = s.remoteServerOn; g_autoAllowLocation = s.autoAllowLocation;
@@ -253,7 +259,10 @@ static const wchar_t* SettingsRowRegKey(int tab, int row) {
         case 16: return L"SearchOnLaunch"; case 17: return L"CtrlVolAdjust";
         case 18: return L"IslandPos"; case 19: return L"IslandStyle";
         case 20: return L"RemoteCompanion"; case 24: return L"AutoAllowLocation";
-        case 26: return L"DimWindows"; case 27: return L"TeslaDeck"; default: return nullptr;
+        case 26: return L"DimWindows"; case 27: return L"TeslaDeck";
+        case 28: return L"GrabMoveOn"; case 29: return L"PtFindMyMouse";
+        case 30: return L"PtMouseHighlight"; case 31: return L"PtCrosshair";
+        case 32: return L"PtAotBorder"; default: return nullptr;
     }
     return nullptr;
 }
@@ -270,10 +279,10 @@ static long long SettingsRowExpectedDword(int tab, int row, int v) {
 
 static SettingsTestResult SettingsTestRun() {
     SettingsTestResult r;
-    // Inventory total: 42 Settings-window settings (General, Taskbar, Desktop)
+    // Inventory total: 47 Settings-window settings (General, Taskbar, Desktop + 5 PowerToys toggles)
     // + 45 hotkeys + registry-only settings table below. docs/settings-test.md
     // carries the full classified list; keep this number in sync with it.
-    r.inventoried = 42 + HK_N;   // 4.84.0: +Tesla Open Deck desktop style row
+    r.inventoried = 47 + HK_N;   // 4.85.0: +5 PowerToys toggles (Grab & Move, Find My Mouse, Highlighter, Crosshairs, AOT Border)
 
     RegKeySnap snapMain; snapMain.path = REGKEY;
     RegKeySnap snapRun; snapRun.path = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
