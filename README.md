@@ -9,6 +9,8 @@
   Real shell desktop icons, customizable taskbars, 7 Start menu styles, native NTFS MFT instant search, Launchpad, Mission Control, Dynamic Island, floating glass widgets, and built-in system utilities — all in a single executable.
 </p>
 
+![StarDesktop UltraSearch & UltraFind](screenshots/stardesktop-4.77.0.png)
+
 <p align="center">
   <a href="https://gitlab.com/ibay770/stardesktop/-/releases/v4.83.0"><img src="https://img.shields.io/badge/release-v4.83.0-blue?style=flat-square" alt="Release v4.83.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20XP%20SP3%20%E2%80%93%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows XP SP3 to 11">
@@ -237,3 +239,5 @@ Downloads:
 - [StarDesktop-Setup-4.83.0.exe](https://gitlab.com/-/project/89930332/uploads/204ecaa92316e222610e922177bf2626/StarDesktop-Setup-4.83.0.exe)
 
 <!-- latest-release:end -->
+
+**Mirrors:** [GitHub](https://github.com/testednation/StarDesktop) · [GitLab](https://gitlab.com/ibay770/stardesktop) · [GitFlic](https://gitflic.ru/project/ibay770/stardesktop)
