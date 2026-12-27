@@ -37243,6 +37243,7 @@ static void ResultContextMenu(HWND h, int idx) {
     SafeRelease(cm);
 }
 
+static BackBuf g_menuBb;
 static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_CREATE: {
@@ -37349,7 +37350,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         break; }
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps); RECT r; GetClientRect(h, &r);
-        static BackBuf s_menuBb; HDC mem = s_menuBb.Ensure(dc, r.right, r.bottom);   // 4.78.1 reuse
+        HDC mem = g_menuBb.Ensure(dc, r.right, r.bottom);   // 4.78.1 reuse
         if (!mem) { EndPaint(h, &ps); return 0; }
         bool showRes = ShowingResults();
         int fit = BodyRows();                                            // 4.20.0: the rows that physically fit above the footer
@@ -37713,7 +37714,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, XP_LINE);
             }
             { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUXP_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUXP_SHOT=<file.png>: a picture for eyeballing
-                Bitmap* shot = Bitmap::FromHBITMAP(s_menuBb.bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
+                Bitmap* shot = Bitmap::FromHBITMAP(g_menuBb.bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
             BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
             /* BackBuf reused */
             EndPaint(h, &ps); return 0;
@@ -37933,7 +37934,8 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     }
                 }
                 RECT ur = Win11UserRect();
-                DrawUserGlyph(mem, ur, W11_MUT, W11_HOT, W11_EDGE);
+                RECT av = { ur.left + 4, ur.top + 2, ur.left + 32, ur.top + 30 };
+                DrawUserGlyph(mem, av, W11_MUT, W11_HOT, W11_EDGE);
             }
             { // pass 3: crisp text + vector icons (zero tofu!)
                 Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
@@ -38063,7 +38065,7 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, V_MUT);
             }
             { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUVISTA_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUVISTA_SHOT=<file.png>
-                Bitmap* shot = Bitmap::FromHBITMAP(s_menuBb.bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
+                Bitmap* shot = Bitmap::FromHBITMAP(g_menuBb.bmp, nullptr); if (shot) { SavePng(shot, shotp); delete shot; } } }
             BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
             /* BackBuf reused */
             EndPaint(h, &ps); return 0;
@@ -39619,6 +39621,185 @@ static void RunSelfTestRender() {
         if (ok) ++pass; else ++fail;
         g_themeMode = svMode; g_teslaTab = svTab; g_teslaPage = svPage;
         g_teslaDesk = svTesla; g_teslaHits = svHits; g_teslaHot = svHot;
+    }
+    // 4.86.0: Showcase desktop screenshots (ST_V486_SHOT_DIR=<dir> captures real Wine-rendered 1280x720 PNGs)
+    {
+        wchar_t shotDir[MAX_PATH] = {};
+        if (GetEnvironmentVariableW(L"ST_V486_SHOT_DIR", shotDir, MAX_PATH) && shotDir[0]) {
+            int svTid = g_themeId, svSk = g_barSkin, svBh = g_barH, svSch = g_barScheme, svTm = g_themeMode;
+            int svLs = g_themeLabelStyle, svSs = g_themeStartStyle, svBs = g_themeBtnStyle, svVd = g_vdCount;
+            bool svCtr = g_barCenter, svAero = g_barAero, svTop = g_barTop, svMAero = g_menuAero;
+            bool sv11 = g_win11, svXp = g_xp, sv7 = g_win7, svMet = g_metro, sv10 = g_win10, svVis = g_vista;
+            bool svAll = g_win7AllProg, svLaunch = g_launch, svMOn = g_muelleOn, svMHov = g_muelleHovering;
+            int svMTh = g_muelleTheme, svMMas = g_muelleMascotId, svMPost = g_muellePostCur, svCpu = g_cpuPct, svMem = g_memPct;
+            int svVol = g_volPct, svNet = g_netKind, svBat = g_batPct, svScrW = g_scrW, svScrH = g_scrH;
+            bool svHasBat = g_hasBattery, svBatChg = g_batChg, svMedPlay = g_mediaPlaying;
+            std::wstring svFont = g_themeFont, svMt = g_mediaTitle, svMa = g_mediaArtist;
+            WxState svWx = g_wx;
+            COLORREF svBc = g_barCustom, svAc = C_ACCENT;
+            std::vector<Btn> svBtns = g_btns; std::vector<Pin> svPins = g_pins;
+            std::vector<Entry> svApps = g_apps; std::vector<Entry> svJumps = g_jumps;
+
+            // Populate realistic apps, pinned taskbar icons, places, weather & media for crisp showcase shots
+            g_scrW = 1280; g_scrH = 720; g_vdCount = 1; g_launch = false; g_query.clear(); g_win7AllProg = false;
+            g_cpuPct = 28; g_memPct = 46; g_volPct = 72; g_netKind = 1; g_hasBattery = true; g_batPct = 86; g_batChg = false;
+            g_wx.city = L"Vancouver"; g_wx.desc = L"Partly Cloudy"; g_wx.temp = 18;
+            g_mediaTitle = L"Midnight City"; g_mediaArtist = L"M83"; g_mediaPlaying = true;
+
+            const wchar_t* demoExes[12] = {
+                L"C:\\Windows\\explorer.exe", L"C:\\Windows\\System32\\notepad.exe", L"C:\\Windows\\System32\\cmd.exe",
+                L"C:\\Windows\\System32\\calc.exe", L"C:\\Windows\\System32\\mspaint.exe", L"C:\\Windows\\System32\\write.exe",
+                L"C:\\Windows\\regedit.exe", L"C:\\Windows\\System32\\taskmgr.exe", L"C:\\Windows\\System32\\control.exe",
+                L"C:\\Windows\\System32\\winver.exe", L"C:\\Windows\\System32\\dxdiag.exe", L"C:\\Windows\\System32\\charmap.exe"
+            };
+            const wchar_t* demoLabels[12] = {
+                L"File Explorer", L"Notepad", L"Terminal", L"Calculator", L"Paint", L"WordPad",
+                L"Registry", L"Task Manager", L"Control Panel", L"About Windows", L"System Info", L"Character Map"
+            };
+            g_apps.clear();
+            for (int i = 0; i < 12; ++i) {
+                Entry a = {}; a.label = demoLabels[i]; a.path = demoExes[i];
+                a.icon = IconForPath(demoExes[i], true);
+                if (!a.icon) a.icon = KindIcon(RK_APP);
+                g_apps.push_back(a);
+            }
+            if (g_jumps.size() < 6) {
+                g_jumps.clear();
+                const wchar_t* jl[6] = { L"Documents", L"Downloads", L"Pictures", L"Music", L"Desktop", L"This PC" };
+                for (int i = 0; i < 6; ++i) { Entry j = {}; j.label = jl[i]; j.target = L"C:\\Windows"; j.icon = KindIcon(RK_FOLDER); g_jumps.push_back(j); }
+            }
+            BuildIdleRows();
+            g_pins.clear(); g_btns.clear();
+            for (int i = 0; i < 5; ++i) {
+                Pin pn; pn.launch = demoExes[i]; pn.exe = Lower(demoExes[i]); g_pins.push_back(pn);
+                Btn b = {}; b.pin = i; b.title = demoLabels[i]; b.icon = g_apps[i].icon;
+                if (i == 0 || i == 2) b.hwnd = hbar; // show live running indicator dots
+                g_btns.push_back(b);
+            }
+            { Btn r0 = {}; r0.pin = -1; r0.hwnd = hbar; r0.title = L"StarDesktop - Workspace"; r0.icon = g_apps[1].icon; g_btns.push_back(r0); }
+
+            auto saveEraShot = [&](int eraId, const wchar_t* fname, bool centerMenu, int hotCode) {
+                const EraTheme& th = g_eraThemes[eraId];
+                g_themeId = eraId; g_themeFont = th.font; g_themeLabelStyle = th.labelStyle;
+                g_themeStartStyle = th.startStyle; g_themeBtnStyle = th.btnStyle;
+                g_barSkin = th.skin; g_barCenter = th.center != 0; g_barTop = th.barTop != 0;
+                g_barH = th.barH; g_barAero = th.barAero; g_menuAero = th.menuAero;
+                g_barCustom = th.barCustom; g_barScheme = 9; g_themeMode = th.themeMode; C_ACCENT = th.accent;
+                g_metro = (th.uiMode == 1); g_win7 = (th.uiMode == 2); g_xp = (th.uiMode == 3);
+                g_vista = (th.uiMode == 4); g_win11 = (th.uiMode == 5); g_win10 = (th.uiMode == 6);
+                g_hotMenu = hotCode; g_menuUserW = 0; g_menuUserH = 0;
+                MoveWindow(hbar, 0, 0, 1280, th.barH, FALSE);
+                STRenderBar(hbar);
+                int mw = MenuBaseW(), mh = MenuHeight();
+                MoveWindow(hwin, 0, 0, mw, mh, FALSE);
+                STRenderMenu(hwin);
+
+                Bitmap canvas(1280, 720, PixelFormat32bppARGB);
+                {
+                    Graphics cg(&canvas);
+                    cg.SetSmoothingMode(SmoothingModeAntiAlias);
+                    LinearGradientBrush wbr(Point(0, 0), Point(1280, 720), ToColor(th.wallA), ToColor(th.wallB));
+                    cg.FillRectangle(&wbr, 0, 0, 1280, 720);
+                    // Subtle ambient desktop wallpaper glow arcs
+                    SolidBrush gl1(Color(32, 255, 255, 255));
+                    cg.FillEllipse(&gl1, 680, -120, 760, 620);
+                    SolidBrush gl2(Color(24, GetRValue(th.accent), GetGValue(th.accent), GetBValue(th.accent)));
+                    cg.FillEllipse(&gl2, -160, 260, 680, 520);
+
+                    // Composite Start Menu with crisp shadow
+                    int mx = centerMenu ? (1280 - mw) / 2 : 0;
+                    int my = centerMenu ? (720 - th.barH - mh - 10) : (720 - th.barH - mh);
+                    if (my < 8) my = 8;
+                    FillRectRoundR(cg, RGB(0, 0, 0), mx + 6, my + 8, mw, mh, centerMenu ? 12 : 6, 85);
+                    if (g_menuBb.bmp) {
+                        Bitmap* mb = Bitmap::FromHBITMAP(g_menuBb.bmp, nullptr);
+                        if (mb) {
+                            if (centerMenu) {
+                                GraphicsPath clip; RoundRectPath(clip, (REAL)mx, (REAL)my, (REAL)mw, (REAL)mh, 10.f);
+                                cg.SetClip(&clip);
+                                cg.DrawImage(mb, (INT)mx, (INT)my, (INT)mw, (INT)mh);
+                                cg.ResetClip();
+                            } else {
+                                cg.DrawImage(mb, (INT)mx, (INT)my, (INT)mw, (INT)mh);
+                            }
+                            delete mb;
+                        }
+                    }
+                    // Composite real Taskbar
+                    if (g_barBits && g_barDibW > 0 && g_barDibH > 0) {
+                        Bitmap barBmp(g_barDibW, g_barDibH, g_barDibW * 4, PixelFormat32bppPARGB, (BYTE*)g_barBits);
+                        cg.DrawImage(&barBmp, (INT)0, (INT)(720 - g_barDibH), (INT)g_barDibW, (INT)g_barDibH);
+                    }
+                }
+                SavePng(&canvas, std::wstring(shotDir) + L"\\" + fname);
+            };
+
+            saveEraShot(10, L"v486-win11-start.png", true,  8002); // Windows 11 Mica Fluent Start Menu + centered taskbar
+            saveEraShot(3,  L"v486-xp-luna.png",     false, 8001); // Windows XP Luna Blue Start Menu + green "start" pill taskbar
+            saveEraShot(7,  L"v486-win7-aero.png",   false, 8001); // Windows 7 Aero Glass Start Menu + sapphire Aero orb taskbar
+            saveEraShot(13, L"v486-win8-metro.png",  false, 6001); // Windows 8 Metro Start Menu + Live Tiles
+
+            // 5. Muelle Liquid-Glass Dock + 8 Live Cards + Pixel-Art Mascot + AI Usage Popover + Tokyo Postcard!
+            {
+                g_themeId = 14; g_themeMode = 0; C_ACCENT = RGB(0x8B, 0x5C, 0xF6);
+                g_muelleTheme = 1; g_muelleEdge = 0; g_muelleHideBar = true; g_muelleMascotOn = true;
+                g_muelleMascotId = 3; // Capybara with yuzu!
+                g_muelleCardsMask = 0xFF; g_muellePostCur = 0; g_muellePostBits = 0x1FULL; g_muelleHasMail = true;
+                g_muelleAi[0].running = true; g_muelleAi[0].status = L"Active"; g_muelleAi[0].pct5h = 46; g_muelleAi[0].pct7d = 62;
+                g_muelleAi[3].running = true; g_muelleAi[3].status = L"Active"; g_muelleAi[3].pct5h = 58; g_muelleAi[3].pct7d = 74;
+                g_muelleAiActiveCount = 2; g_muelleAiLastScan = GetTickCount64();
+                MuelleApply(true, false);
+                g_muelleHovering = true; g_muelleMouseX = (float)(g_muelleW / 2); g_muelleMouseY = (float)(g_muelleH - 36);
+                MuelleRender();
+
+                Bitmap canvas(1280, 720, PixelFormat32bppARGB);
+                {
+                    Graphics cg(&canvas);
+                    cg.SetSmoothingMode(SmoothingModeAntiAlias);
+                    // Lush Muelle dusk-indigo gradient wallpaper
+                    LinearGradientBrush wbr(Point(0, 0), Point(1280, 720), ToColor(RGB(0x0D, 0x13, 0x26)), ToColor(RGB(0x28, 0x1E, 0x48)));
+                    cg.FillRectangle(&wbr, 0, 0, 1280, 720);
+                    SolidBrush b1(Color(48, 0x60, 0xA5, 0xFA)); cg.FillEllipse(&b1, 140, -100, 620, 480);
+                    SolidBrush b2(Color(44, 0xA8, 0x55, 0xF7)); cg.FillEllipse(&b2, 680, 120, 580, 460);
+
+                    // Left floating AI Usage Monitor popover (320x294)
+                    {
+                        Bitmap aiBmp(320, 294, PixelFormat32bppARGB);
+                        { Graphics ag(&aiBmp); MuellePaintAiPopBody(ag, 320, 294); }
+                        FillRectRoundR(cg, RGB(0, 0, 0), 104, 106, 320, 294, 12, 90);
+                        cg.DrawImage(&aiBmp, (INT)98, (INT)98, (INT)320, (INT)294);
+                    }
+                    // Right floating Collectible Travel Postcard (560x310)
+                    {
+                        Bitmap pcBmp(560, 310, PixelFormat32bppARGB);
+                        { Graphics pg(&pcBmp); MuellePaintPostcardBody(pg, 560, 310); }
+                        FillRectRoundR(cg, RGB(0, 0, 0), 618, 98, 560, 310, 8, 95);
+                        cg.DrawImage(&pcBmp, (INT)610, (INT)90, (INT)560, (INT)310);
+                    }
+                    // Bottom floating Muelle Liquid-Glass Dock + 8 Live Cards + Pixel-Art Mascot!
+                    if (g_muelleBits && g_muelleW > 0 && g_muelleH > 0) {
+                        Bitmap dBmp(g_muelleW, g_muelleH, g_muelleW * 4, PixelFormat32bppPARGB, (BYTE*)g_muelleBits);
+                        cg.DrawImage(&dBmp, (INT)((1280 - g_muelleW) / 2), (INT)(720 - g_muelleH - 12), (INT)g_muelleW, (INT)g_muelleH);
+                    }
+                }
+                SavePng(&canvas, std::wstring(shotDir) + L"\\v486-muelle-dock.png");
+                MuelleApply(false, false);
+            }
+
+            // Restore everything cleanly
+            g_themeId = svTid; g_barSkin = svSk; g_barH = svBh; g_barScheme = svSch; g_themeMode = svTm;
+            g_themeLabelStyle = svLs; g_themeStartStyle = svSs; g_themeBtnStyle = svBs; g_vdCount = svVd;
+            g_barCenter = svCtr; g_barAero = svAero; g_barTop = svTop; g_menuAero = svMAero;
+            g_win11 = sv11; g_xp = svXp; g_win7 = sv7; g_metro = svMet; g_win10 = sv10; g_vista = svVis;
+            g_win7AllProg = svAll; g_launch = svLaunch; g_muelleOn = svMOn; g_muelleHovering = svMHov;
+            g_muelleTheme = svMTh; g_muelleMascotId = svMMas; g_muellePostCur = svMPost;
+            g_cpuPct = svCpu; g_memPct = svMem; g_volPct = svVol; g_netKind = svNet; g_batPct = svBat;
+            g_hasBattery = svHasBat; g_batChg = svBatChg; g_mediaPlaying = svMedPlay;
+            g_scrW = svScrW; g_scrH = svScrH; g_themeFont = svFont; g_mediaTitle = svMt; g_mediaArtist = svMa;
+            g_wx = svWx; g_barCustom = svBc; C_ACCENT = svAc;
+            g_btns = svBtns; g_pins = svPins; g_apps = svApps; g_jumps = svJumps;
+            BuildIdleRows();
+        }
     }
     // 4.16.0: the Metro desktop wallpaper is built by the desktop paint above; assert it has the right shape
     g_metro = true; BuildWallCache(1920, 1080);    STCheck(g_wallCache && g_wallCache->GetWidth() == 1920 && g_wallCache->GetHeight() == 1080,

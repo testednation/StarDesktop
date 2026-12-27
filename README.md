@@ -44,6 +44,14 @@
 
 <p align="center"><em>StarDesktop 4.84.0 Tesla Open Deck desktop dashboard style — Night (Dark) and Day (Light) EV cockpit modes with live telemetry, media, open-deck action pads, app deck, and floating Tesla dock (pure Win32 + GDI+ procedural vectors, captured under Wine).</em></p>
 
+![Windows 11 Mica Fluent Start Menu](screenshots/v486-win11-start.png)
+![Windows XP Luna Blue](screenshots/v486-xp-luna.png)
+![Windows 7 Aero Glass](screenshots/v486-win7-aero.png)
+![Windows 8 Metro](screenshots/v486-win8-metro.png)
+![Muelle Liquid-Glass Dock](screenshots/v486-muelle-dock.png)
+
+<p align="center"><em>StarDesktop 4.86.0: Zero-tofu vector glyphs across Windows 11 Mica Fluent, Windows XP Luna, Windows 7 Aero Glass, Windows 8 Metro, and the Muelle Liquid-Glass Dock with 8 Live Cards, AI Usage Monitor, pixel-art Mascot Companion, and 50 Collectible Travel Postcards (captured under Wine 9.0).</em></p>
+
 ---
 
 ## Download (`v4.86.0`)

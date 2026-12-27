@@ -157,11 +157,11 @@ static const MuellePostcard g_muellePostcards[50] = {
 };
 
 static const wchar_t* g_muelleDefaultPhrases[] = {
-    L"Build something wonderful today",
-    L"Small calm steps compound fast",
-    L"Breathe in, ship clean code",
+    L"Build something great",
+    L"Small steps compound fast",
+    L"Breathe in, ship clean",
     L"Stay curious & kind",
-    L"Focus mode: one thing at a time",
+    L"Focus: one thing at a time",
     L"Your desk, your calm flow",
 };
 static const wchar_t* g_muelleMascotNames[6] = {
@@ -516,15 +516,33 @@ static void MuelleRender() {
     int mascotAreaH = g_muelleMascotOn ? Sc(36) : Sc(12);
     int cardStripH = (horiz && g_muelleCardsMask != 0) ? Sc(46) : 0;
 
-    // Calculate pill width (horizontal) or height (vertical)
+    // Precompute Gaussian magnification scales so pill expands smoothly without overlapping neighbor icons
     int pillContent = padX * 2;
-    for (const auto& sl : g_muelleSlots) pillContent += (sl.kind == 2 ? Sc(12) : (baseIcon + gap));
-    if (pillContent > Sc(120)) pillContent -= gap;
+    {
+        int est = padX * 2;
+        for (const auto& sl : g_muelleSlots) est += (sl.kind == 2 ? Sc(12) : (baseIcon + gap));
+        if (est > Sc(120)) est -= gap;
+        int estW = horiz ? imax(est + Sc(44), Sc(920)) : Sc(96);
+        int estStart = horiz ? ((estW - est) / 2 + padX) : ((imin(g_scrH - Sc(40), est + Sc(40)) - est) / 2 + padX);
+        int cur = estStart;
+        for (auto& sl : g_muelleSlots) {
+            if (sl.kind == 2) { sl.scale = 1.f; cur += Sc(12); pillContent += Sc(12); }
+            else {
+                float mid = (float)(cur + baseIcon / 2);
+                float dist = horiz ? (g_muelleMouseX - mid) : (g_muelleMouseY - mid);
+                sl.scale = g_muelleHovering ? MuelleMagFactor(dist, 64.f, 0.38f) : 1.f;
+                int sz = (int)(baseIcon * sl.scale);
+                pillContent += sz + gap;
+                cur += baseIcon + gap;
+            }
+        }
+        if (pillContent > Sc(120)) pillContent -= gap;
+    }
 
     // Enabled Live Dock Cards
     g_muelleCards.clear();
     int cardsTotalW = 0;
-    static const int kCardW[8] = { 126, 122, 118, 86, 108, 92, 134, 152 };
+    static const int kCardW[8] = { 126, 124, 120, 86, 108, 94, 136, 166 };
     if (horiz && g_muelleCardsMask != 0) {
         for (int c = 0; c < 8; ++c) {
             if (!(g_muelleCardsMask & (1u << c))) continue;
@@ -576,7 +594,7 @@ static void MuelleRender() {
     if (g_muelleEdge == 1) { wx = Sc(10); wy = (g_scrH - H) / 2; }
     else if (g_muelleEdge == 2) { wx = g_scrW - W - Sc(10); wy = (g_scrH - H) / 2; }
 
-    // Layout Pill & Slots
+    // Layout Pill & Slots (zero overlap during hover magnification!)
     if (horiz) {
         int px0 = (W - pillContent) / 2;
         int py0 = mascotAreaH + cardStripH;
@@ -587,13 +605,10 @@ static void MuelleRender() {
                 sl.rc = { cx, py0 + Sc(12), cx + Sc(10), py0 + pillH - Sc(12) };
                 cx += Sc(12);
             } else {
-                float midX = (float)(cx + baseIcon / 2);
-                sl.scale = g_muelleHovering ? MuelleMagFactor(g_muelleMouseX - midX) : 1.f;
                 int sz = (int)(baseIcon * sl.scale);
-                int lift = (int)((sl.scale - 1.f) * Sc(22));
-                sl.rc = { cx + (baseIcon - sz) / 2, py0 + (pillH - sz) / 2 - lift,
-                          cx + (baseIcon + sz) / 2, py0 + (pillH + sz) / 2 - lift };
-                cx += baseIcon + gap;
+                int lift = (int)((sl.scale - 1.f) * Sc(16));
+                sl.rc = { cx, py0 + (pillH - sz) / 2 - lift, cx + sz, py0 + (pillH + sz) / 2 - lift };
+                cx += sz + gap;
             }
         }
         // Layout 8 Live Dock Cards strip cleanly right above the dock pill
@@ -620,12 +635,9 @@ static void MuelleRender() {
                 sl.rc = { px0 + Sc(12), cy, px0 + Sc(52), cy + Sc(10) };
                 cy += Sc(12);
             } else {
-                float midY = (float)(cy + baseIcon / 2);
-                sl.scale = g_muelleHovering ? MuelleMagFactor(g_muelleMouseY - midY) : 1.f;
                 int sz = (int)(baseIcon * sl.scale);
-                sl.rc = { px0 + (Sc(64) - sz) / 2, cy + (baseIcon - sz) / 2,
-                          px0 + (Sc(64) + sz) / 2, cy + (baseIcon + sz) / 2 };
-                cy += baseIcon + gap;
+                sl.rc = { px0 + (Sc(64) - sz) / 2, cy, px0 + (Sc(64) + sz) / 2, cy + sz };
+                cy += sz + gap;
             }
         }
         g_muelleMascotRc = { px0 + Sc(10), imax(2, py0 - Sc(34)), px0 + Sc(54), imax(36, py0) };
@@ -819,44 +831,48 @@ static void MuelleRender() {
 }
 
 // ---- AI Usage Detail Popover Window (Claude Code / Codex / Gemini CLI / Antigravity / OpenCode) ----
+static void MuellePaintAiPopBody(Gdiplus::Graphics& g, int W, int H) {
+    bool light = MuelleIsLight();
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    COLORREF bg  = light ? RGB(0xF8,0xFA,0xFC) : RGB(0x16,0x1A,0x24);
+    COLORREF txt = light ? RGB(0x14,0x18,0x22) : RGB(0xF2,0xF5,0xFA);
+    COLORREF mut = light ? RGB(0x5A,0x64,0x76) : RGB(0x98,0xA4,0xBA);
+    COLORREF brd = light ? RGB(0xD4,0xDC,0xE8) : RGB(0x30,0x38,0x4C);
+    FillRectRoundR(g, bg, 0, 0, W, H, 10, 245);
+    DrawVectorGlyph(g, 0x26A1, RGB(0xA8,0x55,0xF7), Gdiplus::RectF(14.f, 12.f, 20.f, 20.f), 11.f);
+    DrawTextC(g, L"Muelle AI Usage", txt, Gdiplus::RectF(38.f, 10.f, (Gdiplus::REAL)(W - 80), 22.f), 11.f, true);
+    DrawTextC(g, L"5h / 7d local session monitor", mut, Gdiplus::RectF(16.f, 32.f, (Gdiplus::REAL)(W - 32), 16.f), 8.f);
+    FillRectC(g, brd, 14, 52, W - 28, 1);
+
+    for (int i = 0; i < 5; ++i) {
+        int y = 62 + i * 44;
+        const auto& p = g_muelleAi[i];
+        FillRectRoundR(g, light ? RGB(0xEE,0xF2,0xF8) : RGB(0x1F,0x25,0x34), 14, y, W - 28, 38, 8, 255);
+        FillRectRoundR(g, p.accent, 22, y + 10, 8, 18, 4, 255);
+        DrawTextC(g, p.name, txt, Gdiplus::RectF(38.f, (Gdiplus::REAL)(y + 3), 130.f, 17.f), 9.2f, true);
+        DrawTextC(g, p.status, p.running ? RGB(0x10,0xB9,0x81) : mut, Gdiplus::RectF((Gdiplus::REAL)(W - 92), (Gdiplus::REAL)(y + 3), 70.f, 17.f), 8.f, p.running, Gdiplus::StringAlignmentFar);
+        int bw = W - 64;
+        FillRectRoundR(g, brd, 38, y + 23, bw / 2 - 6, 5, 2, 220);
+        FillRectRoundR(g, p.accent, 38, y + 23, imax(4, (bw / 2 - 6) * p.pct5h / 100), 5, 2, 255);
+        FillRectRoundR(g, brd, 38 + bw / 2 + 4, y + 23, bw / 2 - 6, 5, 2, 220);
+        FillRectRoundR(g, Mix(p.accent, RGB(255,255,255), 35), 38 + bw / 2 + 4, y + 23, imax(4, (bw / 2 - 6) * p.pct7d / 100), 5, 2, 235);
+    }
+    StrokeRectRoundR(g, brd, 0, 0, W, H, 10, 1.f, 255);
+}
+
 static LRESULT CALLBACK MuelleAiPopProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_PAINT: {
         PAINTSTRUCT ps; HDC dc = BeginPaint(h, &ps);
         RECT r; GetClientRect(h, &r);
         int W = r.right, H = r.bottom;
-        bool light = MuelleIsLight();
         HDC mem = CreateCompatibleDC(dc);
         HBITMAP bm = CreateCompatibleBitmap(dc, W, H);
         HGDIOBJ ob = SelectObject(mem, bm);
         {
             Gdiplus::Graphics g(mem);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-            COLORREF bg  = light ? RGB(0xF8,0xFA,0xFC) : RGB(0x16,0x1A,0x24);
-            COLORREF txt = light ? RGB(0x14,0x18,0x22) : RGB(0xF2,0xF5,0xFA);
-            COLORREF mut = light ? RGB(0x5A,0x64,0x76) : RGB(0x98,0xA4,0xBA);
-            COLORREF brd = light ? RGB(0xD4,0xDC,0xE8) : RGB(0x30,0x38,0x4C);
-            FillRectC(g, bg, 0, 0, W, H);
-            DrawVectorGlyph(g, 0x26A1, RGB(0xA8,0x55,0xF7), Gdiplus::RectF(14.f, 12.f, 20.f, 20.f), 11.f);
-            DrawTextC(g, L"Muelle AI Usage", txt, Gdiplus::RectF(38.f, 10.f, (Gdiplus::REAL)(W - 80), 22.f), 11.f, true);
-            DrawTextC(g, L"5h / 7d local session monitor", mut, Gdiplus::RectF(16.f, 32.f, (Gdiplus::REAL)(W - 32), 16.f), 8.f);
-            FillRectC(g, brd, 14, 52, W - 28, 1);
-
-            for (int i = 0; i < 5; ++i) {
-                int y = 62 + i * 44;
-                const auto& p = g_muelleAi[i];
-                FillRectRoundR(g, light ? RGB(0xEE,0xF2,0xF8) : RGB(0x1F,0x25,0x34), 14, y, W - 28, 38, 8, 255);
-                FillRectRoundR(g, p.accent, 22, y + 10, 8, 18, 4, 255);
-                DrawTextC(g, p.name, txt, Gdiplus::RectF(38.f, (Gdiplus::REAL)(y + 3), 130.f, 17.f), 9.2f, true);
-                DrawTextC(g, p.status, p.running ? RGB(0x10,0xB9,0x81) : mut, Gdiplus::RectF((Gdiplus::REAL)(W - 92), (Gdiplus::REAL)(y + 3), 70.f, 17.f), 8.f, p.running, Gdiplus::StringAlignmentFar);
-                int bw = W - 64;
-                FillRectRoundR(g, brd, 38, y + 23, bw / 2 - 6, 5, 2, 220);
-                FillRectRoundR(g, p.accent, 38, y + 23, imax(4, (bw / 2 - 6) * p.pct5h / 100), 5, 2, 255);
-                FillRectRoundR(g, brd, 38 + bw / 2 + 4, y + 23, bw / 2 - 6, 5, 2, 220);
-                FillRectRoundR(g, Mix(p.accent, RGB(255,255,255), 35), 38 + bw / 2 + 4, y + 23, imax(4, (bw / 2 - 6) * p.pct7d / 100), 5, 2, 235);
-            }
-            StrokeRectRoundR(g, brd, 0, 0, W, H, 10, 1.f, 255);
+            MuellePaintAiPopBody(g, W, H);
         }
         BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
         SelectObject(mem, ob); DeleteObject(bm); DeleteDC(mem);
@@ -896,6 +912,81 @@ static void MuelleShowAiPopover() {
 }
 
 // ---- 50 Collectible Travel Postcards Viewer ("You've got mail!") ----
+static void MuellePaintPostcardBody(Gdiplus::Graphics& g, int W, int H) {
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
+    const auto& pc = g_muellePostcards[g_muellePostCur % 50];
+    bool unlocked = (g_muellePostBits & (1ULL << (g_muellePostCur % 50))) != 0;
+
+    // Warm vintage postcard cream card stock
+    FillRectC(g, RGB(0xFA, 0xF5, 0xEA), 0, 0, W, H);
+    // Red/Blue airmail border stripes across top & bottom
+    for (int x = 0; x < W; x += 24) {
+        FillRectC(g, ((x / 24) & 1) ? RGB(0x2A,0x64,0xB8) : RGB(0xD6,0x44,0x3E), x, 0, 14, 5);
+        FillRectC(g, ((x / 24) & 1) ? RGB(0xD6,0x44,0x3E) : RGB(0x2A,0x64,0xB8), x, H - 5, 14, 5);
+    }
+
+    // Left half: Procedural Scenic Travel Illustration!
+    int artX = 18, artY = 22, artW = 248, artH = H - 78;
+    Gdiplus::LinearGradientBrush sky(Gdiplus::Point(artX, artY), Gdiplus::Point(artX, artY + artH), ToColor(pc.skyTop), ToColor(pc.skyBot));
+    g.FillRectangle(&sky, artX, artY, artW, artH);
+    {
+        Gdiplus::SolidBrush sun(ToColor(pc.accent, 235));
+        int sx = artX + 52 + (g_muellePostCur * 19) % 130;
+        int sy = artY + 34 + (g_muellePostCur * 11) % 45;
+        g.FillEllipse(&sun, sx, sy, 36, 36);
+    }
+    {
+        Gdiplus::PointF m1[5] = {
+            { (Gdiplus::REAL)artX, (Gdiplus::REAL)(artY + artH) },
+            { (Gdiplus::REAL)artX, (Gdiplus::REAL)(artY + artH - 65) },
+            { (Gdiplus::REAL)(artX + 78), (Gdiplus::REAL)(artY + artH - 125) },
+            { (Gdiplus::REAL)(artX + 166), (Gdiplus::REAL)(artY + artH - 80) },
+            { (Gdiplus::REAL)(artX + artW), (Gdiplus::REAL)(artY + artH) }
+        };
+        Gdiplus::SolidBrush mb1(ToColor(Mix(pc.land, pc.skyTop, 45)));
+        g.FillPolygon(&mb1, m1, 5);
+        Gdiplus::PointF m2[4] = {
+            { (Gdiplus::REAL)artX, (Gdiplus::REAL)(artY + artH) },
+            { (Gdiplus::REAL)(artX + 95), (Gdiplus::REAL)(artY + artH - 72) },
+            { (Gdiplus::REAL)(artX + artW), (Gdiplus::REAL)(artY + artH - 96) },
+            { (Gdiplus::REAL)(artX + artW), (Gdiplus::REAL)(artY + artH) }
+        };
+        Gdiplus::SolidBrush mb2(ToColor(pc.land));
+        g.FillPolygon(&mb2, m2, 4);
+    }
+    FillRectC(g, RGB(0, 0, 0), artX, artY + artH - 44, artW, 44, 115);
+    DrawTextC(g, std::wstring(pc.city) + L", " + pc.country, RGB(255, 255, 255), Gdiplus::RectF((Gdiplus::REAL)(artX + 10), (Gdiplus::REAL)(artY + artH - 40), (Gdiplus::REAL)(artW - 20), 22.f), 11.5f, true);
+    DrawTextC(g, L"Postcard #" + std::to_wstring(g_muellePostCur + 1) + L" of 50", RGB(225, 232, 245), Gdiplus::RectF((Gdiplus::REAL)(artX + 10), (Gdiplus::REAL)(artY + artH - 19), (Gdiplus::REAL)(artW - 20), 16.f), 8.f);
+
+    // Right half: Postage Stamp, Handwritten Message & P.S.
+    int rx = 282, rw = W - rx - 18;
+    FillRectC(g, pc.skyTop, W - 76, 22, 56, 46);
+    StrokeRectRoundR(g, RGB(0xFA,0xF5,0xEA), W - 74, 24, 52, 42, 2, 1.5f, 220);
+    DrawTextC(g, pc.stamp, RGB(255,255,255), Gdiplus::RectF((Gdiplus::REAL)(W - 76), 24.f, 56.f, 42.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
+
+    DrawTextC(g, L"You've got mail!", RGB(0x8A,0x3E,0x2C), Gdiplus::RectF((Gdiplus::REAL)rx, 24.f, 150.f, 22.f), 11.f, true);
+    DrawTextC(g, std::wstring(g_muelleMascotNames[g_muelleMascotId]) + L" sent this from " + pc.city + L":", RGB(0x5A,0x52,0x48), Gdiplus::RectF((Gdiplus::REAL)rx, 48.f, (Gdiplus::REAL)(rw - 60), 18.f), 8.5f);
+    FillRectC(g, RGB(0xD8,0xCE,0xBC), rx, 76, rw, 1);
+    DrawTextC(g, unlocked ? pc.msg : L"Keep hanging out with your dock companion to unlock this postcard!", RGB(0x24,0x20,0x1C), Gdiplus::RectF((Gdiplus::REAL)rx, 88.f, (Gdiplus::REAL)rw, 78.f), 10.f, false, Gdiplus::StringAlignmentNear, true);
+    DrawTextC(g, std::wstring(L"P.S. ") + (unlocked ? pc.ps : L"Click Collect New below!"), RGB(0x6C,0x58,0x46), Gdiplus::RectF((Gdiplus::REAL)rx, 174.f, (Gdiplus::REAL)rw, 38.f), 8.8f, false, Gdiplus::StringAlignmentNear, true);
+
+    // Bottom navigation & collection bar
+    int by = H - 44;
+    DrawTextC(g, std::to_wstring(MuellePostcardsCount()) + L" / 50 collected", RGB(0x52,0x4A,0x40), Gdiplus::RectF(18.f, (Gdiplus::REAL)by, 140.f, 28.f), 9.f, true);
+    FillRectRoundR(g, RGB(0xE8,0xDF,0xCE), 174, by, 72, 28, 6, 255);
+    DrawTextC(g, L"\uE76B  Prev", RGB(0x24,0x20,0x1C), Gdiplus::RectF(174.f, (Gdiplus::REAL)by, 72.f, 28.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
+    FillRectRoundR(g, RGB(0xE8,0xDF,0xCE), 254, by, 72, 28, 6, 255);
+    DrawTextC(g, L"Next  \uE76C", RGB(0x24,0x20,0x1C), Gdiplus::RectF(254.f, (Gdiplus::REAL)by, 72.f, 28.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
+    FillRectRoundR(g, RGB(0x2A,0x64,0xB8), 336, by, 134, 28, 6, 255);
+    DrawTextC(g, L"Collect New", RGB(255,255,255), Gdiplus::RectF(336.f, (Gdiplus::REAL)by, 134.f, 28.f), 8.8f, true, Gdiplus::StringAlignmentCenter);
+    FillRectRoundR(g, RGB(0xD8,0xCE,0xBC), W - 78, by, 60, 28, 6, 255);
+    DrawTextC(g, L"Close", RGB(0x24,0x20,0x1C), Gdiplus::RectF((Gdiplus::REAL)(W - 78), (Gdiplus::REAL)by, 60.f, 28.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
+
+    Gdiplus::Pen frame(ToColor(RGB(0xB8,0xAA,0x92)), 1.f);
+    g.DrawRectangle(&frame, 0, 0, W - 1, H - 1);
+}
+
 static LRESULT CALLBACK MuellePostcardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
     switch (m) {
     case WM_PAINT: {
@@ -907,82 +998,7 @@ static LRESULT CALLBACK MuellePostcardProc(HWND h, UINT m, WPARAM w, LPARAM l) {
         HGDIOBJ ob = SelectObject(mem, bm);
         {
             Gdiplus::Graphics g(mem);
-            g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
-            g.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
-            const auto& pc = g_muellePostcards[g_muellePostCur % 50];
-            bool unlocked = (g_muellePostBits & (1ULL << (g_muellePostCur % 50))) != 0;
-
-            // Warm vintage postcard cream card stock
-            FillRectC(g, RGB(0xFA, 0xF5, 0xEA), 0, 0, W, H);
-            // Red/Blue airmail border stripes across top & bottom
-            for (int x = 0; x < W; x += 24) {
-                FillRectC(g, ((x / 24) & 1) ? RGB(0x2A,0x64,0xB8) : RGB(0xD6,0x44,0x3E), x, 0, 14, 5);
-                FillRectC(g, ((x / 24) & 1) ? RGB(0xD6,0x44,0x3E) : RGB(0x2A,0x64,0xB8), x, H - 5, 14, 5);
-            }
-
-            // Left half: Procedural Scenic Travel Illustration!
-            int artX = 18, artY = 22, artW = 248, artH = H - 78;
-            Gdiplus::LinearGradientBrush sky(Gdiplus::Point(artX, artY), Gdiplus::Point(artX, artY + artH), ToColor(pc.skyTop), ToColor(pc.skyBot));
-            g.FillRectangle(&sky, artX, artY, artW, artH);
-            // Glowing sun / moon orb
-            {
-                Gdiplus::SolidBrush sun(ToColor(pc.accent, 235));
-                int sx = artX + 52 + (g_muellePostCur * 19) % 130;
-                int sy = artY + 34 + (g_muellePostCur * 11) % 45;
-                g.FillEllipse(&sun, sx, sy, 36, 36);
-            }
-            // Layered stylized mountains / coastline hills
-            {
-                Gdiplus::PointF m1[5] = {
-                    { (Gdiplus::REAL)artX, (Gdiplus::REAL)(artY + artH) },
-                    { (Gdiplus::REAL)artX, (Gdiplus::REAL)(artY + artH - 65) },
-                    { (Gdiplus::REAL)(artX + 78), (Gdiplus::REAL)(artY + artH - 125) },
-                    { (Gdiplus::REAL)(artX + 166), (Gdiplus::REAL)(artY + artH - 80) },
-                    { (Gdiplus::REAL)(artX + artW), (Gdiplus::REAL)(artY + artH) }
-                };
-                Gdiplus::SolidBrush mb1(ToColor(Mix(pc.land, pc.skyTop, 45)));
-                g.FillPolygon(&mb1, m1, 5);
-                Gdiplus::PointF m2[4] = {
-                    { (Gdiplus::REAL)artX, (Gdiplus::REAL)(artY + artH) },
-                    { (Gdiplus::REAL)(artX + 95), (Gdiplus::REAL)(artY + artH - 72) },
-                    { (Gdiplus::REAL)(artX + artW), (Gdiplus::REAL)(artY + artH - 96) },
-                    { (Gdiplus::REAL)(artX + artW), (Gdiplus::REAL)(artY + artH) }
-                };
-                Gdiplus::SolidBrush mb2(ToColor(pc.land));
-                g.FillPolygon(&mb2, m2, 4);
-            }
-            // Vintage "GREETINGS FROM" banner on illustration
-            FillRectC(g, RGB(0, 0, 0), artX, artY + artH - 44, artW, 44, 115);
-            DrawTextC(g, std::wstring(pc.city) + L", " + pc.country, RGB(255, 255, 255), Gdiplus::RectF((Gdiplus::REAL)(artX + 10), (Gdiplus::REAL)(artY + artH - 40), (Gdiplus::REAL)(artW - 20), 22.f), 11.5f, true);
-            DrawTextC(g, L"Postcard #" + std::to_wstring(g_muellePostCur + 1) + L" of 50", RGB(225, 232, 245), Gdiplus::RectF((Gdiplus::REAL)(artX + 10), (Gdiplus::REAL)(artY + artH - 19), (Gdiplus::REAL)(artW - 20), 16.f), 8.f);
-
-            // Right half: Postage Stamp, Handwritten Message & P.S.
-            int rx = 282, rw = W - rx - 18;
-            // Postage stamp top-right
-            FillRectC(g, pc.skyTop, W - 76, 22, 56, 46);
-            StrokeRectRoundR(g, RGB(0xFA,0xF5,0xEA), W - 74, 24, 52, 42, 2, 1.5f, 220);
-            DrawTextC(g, pc.stamp, RGB(255,255,255), Gdiplus::RectF((Gdiplus::REAL)(W - 76), 24.f, 56.f, 42.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
-
-            DrawTextC(g, L"You've got mail!", RGB(0x8A,0x3E,0x2C), Gdiplus::RectF((Gdiplus::REAL)rx, 24.f, 150.f, 22.f), 11.f, true);
-            DrawTextC(g, std::wstring(g_muelleMascotNames[g_muelleMascotId]) + L" sent this from " + pc.city + L":", RGB(0x5A,0x52,0x48), Gdiplus::RectF((Gdiplus::REAL)rx, 48.f, (Gdiplus::REAL)(rw - 60), 18.f), 8.5f);
-            FillRectC(g, RGB(0xD8,0xCE,0xBC), rx, 76, rw, 1);
-            DrawTextC(g, unlocked ? pc.msg : L"Keep hanging out with your dock companion to unlock this postcard!", RGB(0x24,0x20,0x1C), Gdiplus::RectF((Gdiplus::REAL)rx, 88.f, (Gdiplus::REAL)rw, 78.f), 10.f, false, Gdiplus::StringAlignmentNear, true);
-            DrawTextC(g, std::wstring(L"P.S. ") + (unlocked ? pc.ps : L"Click Collect New below!"), RGB(0x6C,0x58,0x46), Gdiplus::RectF((Gdiplus::REAL)rx, 174.f, (Gdiplus::REAL)rw, 38.f), 8.8f, false, Gdiplus::StringAlignmentNear, true);
-
-            // Bottom navigation & collection bar
-            int by = H - 44;
-            DrawTextC(g, std::to_wstring(MuellePostcardsCount()) + L" / 50 collected", RGB(0x52,0x4A,0x40), Gdiplus::RectF(18.f, (Gdiplus::REAL)by, 140.f, 28.f), 9.f, true);
-            FillRectRoundR(g, RGB(0xE8,0xDF,0xCE), 174, by, 72, 28, 6, 255);
-            DrawTextC(g, L"\uE76B  Prev", RGB(0x24,0x20,0x1C), Gdiplus::RectF(174.f, (Gdiplus::REAL)by, 72.f, 28.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
-            FillRectRoundR(g, RGB(0xE8,0xDF,0xCE), 254, by, 72, 28, 6, 255);
-            DrawTextC(g, L"Next  \uE76C", RGB(0x24,0x20,0x1C), Gdiplus::RectF(254.f, (Gdiplus::REAL)by, 72.f, 28.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
-            FillRectRoundR(g, RGB(0x2A,0x64,0xB8), 336, by, 134, 28, 6, 255);
-            DrawTextC(g, L"Collect New", RGB(255,255,255), Gdiplus::RectF(336.f, (Gdiplus::REAL)by, 134.f, 28.f), 8.8f, true, Gdiplus::StringAlignmentCenter);
-            FillRectRoundR(g, RGB(0xD8,0xCE,0xBC), W - 78, by, 60, 28, 6, 255);
-            DrawTextC(g, L"Close", RGB(0x24,0x20,0x1C), Gdiplus::RectF((Gdiplus::REAL)(W - 78), (Gdiplus::REAL)by, 60.f, 28.f), 8.5f, true, Gdiplus::StringAlignmentCenter);
-
-            Gdiplus::Pen frame(ToColor(RGB(0xB8,0xAA,0x92)), 1.f);
-            g.DrawRectangle(&frame, 0, 0, W - 1, H - 1);
+            MuellePaintPostcardBody(g, W, H);
         }
         BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
         SelectObject(mem, ob); DeleteObject(bm); DeleteDC(mem);

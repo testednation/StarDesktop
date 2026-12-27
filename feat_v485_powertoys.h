@@ -1668,7 +1668,7 @@ static std::wstring PtAccentCandidates(wchar_t base, bool upper = false) {
     for (const auto& g : kPtAccents) {
         if (g.key == low) {
             std::wstring s = g.chars;
-            if (upper) for (wchar_t& c : s) c = (wchar_t)towupper(c);
+            if (upper && !s.empty()) CharUpperBuffW(&s[0], (DWORD)s.size());
             return s;
         }
     }
