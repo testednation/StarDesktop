@@ -94,7 +94,7 @@ jobs:
             "dist/StarDesktop-XP-${VER}.zip" \
             dist/SHA256SUMS.txt \
             --title "StarDesktop ${TAG}" \
-            --notes "StarDesktop ${TAG} — fixes keys activating flyouts & StarDesktop while typing (self-healing Win/Ctrl/Alt/Shift modifiers, AltGr exclusion, typing-context guards for Ctrl+Arrows / Ctrl+Shift+T/R / F1-F2 / Double-Esc, WTS lock/unlock reset), and adds **Grab & Move / Resize (Left Alt+Drag)** plus a zero-dependency **PowerToys Suite** (Find My Mouse, Mouse Highlighter, Mouse Crosshairs, Mouse Jump, Screen Ruler, Always On Top Colored Border, Crop & Lock, Advanced Paste, Quick Accent, Image Resizer, Peek, and \`:powertoys\` hub). Zero-dependency x64, x86, and Windows XP SP3 binaries." \
+            --notes "StarDesktop ${TAG} — eliminates missing-glyph tofu squares across every UI surface via a pure GDI+ zero-tofu vector glyph engine, fixes & polishes authentic **Windows XP (Luna Blue/Olive/Silver)**, **Windows 7 (Aero Glass)**, **Windows 8 (Metro Live Tiles)**, and **Windows 11 (Mica Fluent rounded Start Menu & working All apps view)** desktops/taskbars, and adds the full **Muelle Liquid-Glass Dock** (Gaussian hover magnification, 8 Live Dock Cards including local AI Usage monitor for Claude Code/Codex/Gemini CLI/Antigravity/OpenCode, 6 reactive procedural pixel-art Dock Mascot Companions, and 50 Collectible Travel Postcards). Zero-dependency x64, x86, and Windows XP SP3 binaries." \
             || gh release upload "$TAG" --clobber \
               dist/StarDesktop.exe \
               dist/StarDesktop32.exe \

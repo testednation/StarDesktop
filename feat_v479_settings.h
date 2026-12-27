@@ -139,6 +139,7 @@ struct SettingsGlobalsSnap {
     bool autoRestart, hangRestart, safeShellExt, overlaysOff, updateCheck;
     bool islandOn, swFlip3D, metroDesk, teslaDesk, powerGuard, instantPowerOn, smoothScroll;
     bool ptGrabMoveOn, ptFindMyMouseOn, ptHighlightOn, ptCrosshairOn, ptAotBorderOn;
+    bool muelleOn, muelleMascotOn; int muelleTheme;
     bool searchOnLaunch, ctrlVolAdjust, remoteServerOn, autoAllowLocation;
     bool dimOn, dimLoaded;
     bool dockFloating;
@@ -171,6 +172,7 @@ static SettingsGlobalsSnap SettingsSnapGlobals() {
     s.islandOn = g_islandOn; s.swFlip3D = g_swFlip3D; s.metroDesk = g_metroDesk; s.teslaDesk = g_teslaDesk;
     s.ptGrabMoveOn = g_ptGrabMoveOn; s.ptFindMyMouseOn = g_ptFindMyMouseOn;
     s.ptHighlightOn = g_ptHighlightOn; s.ptCrosshairOn = g_ptCrosshairOn; s.ptAotBorderOn = g_ptAotBorderOn;
+    s.muelleOn = g_muelleOn; s.muelleMascotOn = g_muelleMascotOn; s.muelleTheme = g_muelleTheme;
     s.powerGuard = g_powerGuard; s.instantPowerOn = g_instantPowerOn; s.smoothScroll = g_smoothScroll;
     s.searchOnLaunch = g_searchOnLaunch; s.ctrlVolAdjust = g_ctrlVolAdjust;
     s.remoteServerOn = g_remoteServerOn; s.autoAllowLocation = g_autoAllowLocation;
@@ -195,6 +197,7 @@ static void SettingsRestoreGlobals(const SettingsGlobalsSnap& s) {
     if (!s.remoteServerOn && g_remoteServerOn) { g_remoteServerOn = false; RemoteServerStop(); }
     if (!s.dimOn && g_dimWinOn) DimWinStop(true);
     if (!s.ptCrosshairOn && g_ptCrosshairOn) PtCrosshairApply(false);
+    if (!s.muelleOn && g_muelleOn) MuelleApply(false, false);
     g_themeMode = s.themeMode; g_fmMode = s.fmMode; g_lang = s.lang;
     g_menuUserW = s.menuUserW; g_menuUserH = s.menuUserH; g_recentCount = s.recentCount;
     g_widgetsOn = s.widgetsOn;
@@ -212,6 +215,7 @@ static void SettingsRestoreGlobals(const SettingsGlobalsSnap& s) {
     g_islandOn = s.islandOn; g_swFlip3D = s.swFlip3D; g_metroDesk = s.metroDesk; g_teslaDesk = s.teslaDesk;
     g_ptGrabMoveOn = s.ptGrabMoveOn; g_ptFindMyMouseOn = s.ptFindMyMouseOn;
     g_ptHighlightOn = s.ptHighlightOn; g_ptCrosshairOn = s.ptCrosshairOn; g_ptAotBorderOn = s.ptAotBorderOn;
+    g_muelleOn = s.muelleOn; g_muelleMascotOn = s.muelleMascotOn; g_muelleTheme = s.muelleTheme;
     g_powerGuard = s.powerGuard; g_instantPowerOn = s.instantPowerOn; g_smoothScroll = s.smoothScroll;
     g_searchOnLaunch = s.searchOnLaunch; g_ctrlVolAdjust = s.ctrlVolAdjust;
     g_remoteServerOn = s.remoteServerOn; g_autoAllowLocation = s.autoAllowLocation;
@@ -232,6 +236,7 @@ static void SettingsRestoreGlobals(const SettingsGlobalsSnap& s) {
     if (s.vdCount >= 2) VdReconcile();   // window visibility back in line with the restored desktop map
     if (s.dimOn) DimWinStart();                 // was on before: leave it running as found
     if (s.remoteServerOn) RemoteServerStart();
+    if (s.muelleOn) MuelleApply(true, false);
     RefreshTheme(); ApplyBarSettings();
     if (g_desktop) InvalidateRect(g_desktop, nullptr, FALSE);
     if (g_islandWnd && !s.islandOn) ShowWindow(g_islandWnd, SW_HIDE);
@@ -262,7 +267,8 @@ static const wchar_t* SettingsRowRegKey(int tab, int row) {
         case 26: return L"DimWindows"; case 27: return L"TeslaDeck";
         case 28: return L"GrabMoveOn"; case 29: return L"PtFindMyMouse";
         case 30: return L"PtMouseHighlight"; case 31: return L"PtCrosshair";
-        case 32: return L"PtAotBorder"; default: return nullptr;
+        case 32: return L"PtAotBorder"; case 33: return L"MuelleDockOn";
+        case 34: return L"MuelleMascotOn"; default: return nullptr;
     }
     return nullptr;
 }
@@ -279,10 +285,10 @@ static long long SettingsRowExpectedDword(int tab, int row, int v) {
 
 static SettingsTestResult SettingsTestRun() {
     SettingsTestResult r;
-    // Inventory total: 47 Settings-window settings (General, Taskbar, Desktop + 5 PowerToys toggles)
+    // Inventory total: 49 Settings-window settings (General, Taskbar, Desktop + PowerToys + Muelle)
     // + 45 hotkeys + registry-only settings table below. docs/settings-test.md
     // carries the full classified list; keep this number in sync with it.
-    r.inventoried = 47 + HK_N;   // 4.85.0: +5 PowerToys toggles (Grab & Move, Find My Mouse, Highlighter, Crosshairs, AOT Border)
+    r.inventoried = 49 + HK_N;   // 4.86.0: +2 Muelle Liquid-Glass Dock & Mascot Companion toggles
 
     RegKeySnap snapMain; snapMain.path = REGKEY;
     RegKeySnap snapRun; snapRun.path = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";

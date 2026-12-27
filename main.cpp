@@ -231,6 +231,9 @@ static bool g_ptHighlightOn   = false; // 4.85.0: Mouse Click Highlighter
 static bool g_ptCrosshairOn   = false; // 4.85.0: Mouse Pointer Crosshairs (Win+Alt+P)
 static bool g_ptAotBorderOn   = true;  // 4.85.0: Always On Top colored border ring
 static bool g_ptOverlayActive = false; // 4.85.0: true while an interactive PowerToys overlay is open
+static bool g_muelleOn        = false; // 4.86.0: Muelle Liquid-Glass floating dock
+static int  g_muelleTheme     = 0;     // 4.86.0: 0=Auto, 1=Dark glass, 2=Light glass
+static bool g_muelleMascotOn  = true;  // 4.86.0: interactive pixel-art dock mascot companion
 static bool g_metro    = false;        // Metro tablet mode: bigger targets everywhere
 static bool g_win7     = false;        // 4.19.0: Windows 7 / OpenShell-style two-column start menu (menu-only layout; the rest of the shell stays classic-sized)
 static bool g_xp       = false;        // 4.42.0: the Windows XP two-column start menu (Luna blues, green All Programs pill, no idle search field)
@@ -461,16 +464,50 @@ static void FillRectC(Graphics& g, COLORREF c, int x, int y, int w, int h, BYTE 
 
 // 4.80.0: era-theme presentation state (set by feat_v480_themes.h ThemeApply).
 // Declared early because DrawTextC's default font follows the theme.
-static int g_themeId = 0;                    // ThemeId: 0 StarDesktop, 1 win95 ... 10 win11
+static int g_dpiY = 96;
+static int g_themeId = 0;                    // ThemeId: 0 StarDesktop, 1 win95 ... 15 muelle-light
 static std::wstring g_themeFont = L"Segoe UI";
 static int g_themeLabelStyle = 0;            // desktop labels: 0 transparent, 1 classic opaque, 2 macOS pill
 static int g_themeStartStyle = 0;            // 0 glyph, 1 classic Start button, 2 orb, 3 macOS menu bar
 static int g_themeBtnStyle = 0;              // task buttons: 0 flat, 1 bevel, 2 glass, 3 macOS
+#include "feat_v486_ui_polish.h"
+
+static bool UiTextNeedsModernFont(const std::wstring& s) {
+    for (wchar_t ch : s) {
+        if ((unsigned short)ch >= 0x2000) return true;
+    }
+    return false;
+}
+
 static void DrawTextC(Graphics& g, const std::wstring& s, COLORREF c, RectF r, float size = 11.f,
                       bool bold = false, StringAlignment al = StringAlignmentNear, bool wrap = false,
                       const wchar_t* family = nullptr) {
-    if (!family) family = g_themeFont.empty() ? L"Segoe UI" : g_themeFont.c_str();
-    FontFamily ff(family), fb(L"Segoe UI");
+    if (s.empty()) return;
+    // 4.86.0: Intercept MDL2 PUA glyphs, UI symbols, and emojis -> crisp GDI+ vectors (zero tofu squares!)
+    UiGlyphSplit sp = UiSplitIconText(s);
+    float px = size * (float)(g_dpiY > 0 ? g_dpiY : 96) / 72.f;
+    if (sp.pureIcon) {
+        float box = px * 1.35f;
+        if (box > r.Height) box = r.Height;
+        if (box > r.Width)  box = r.Width;
+        RectF ir = r;
+        if (al == StringAlignmentNear && r.Width > box * 1.4f)      ir = RectF(r.X, r.Y, box, r.Height);
+        else if (al == StringAlignmentFar && r.Width > box * 1.4f)  ir = RectF(r.X + r.Width - box, r.Y, box, r.Height);
+        DrawVectorGlyph(g, sp.leadIcon, c, ir, size);
+        return;
+    }
+
+    const std::wstring& drawStr = (sp.leadIcon || sp.trailIcon) ? sp.cleanText : s;
+    bool isIconFont = family && (_wcsicmp(family, L"Segoe MDL2 Assets") == 0 ||
+                                 _wcsicmp(family, L"Segoe Fluent Icons") == 0);
+    const wchar_t* useFamily = (!family || isIconFont)
+        ? (g_themeFont.empty() ? L"Segoe UI" : g_themeFont.c_str())
+        : family;
+    if ((_wcsicmp(useFamily, L"MS Sans Serif") == 0 || _wcsicmp(useFamily, L"Tahoma") == 0) &&
+        UiTextNeedsModernFont(drawStr)) {
+        useFamily = L"Segoe UI";
+    }
+    FontFamily ff(useFamily), fb(L"Segoe UI");
     const FontFamily* useFf = &ff;
     if (ff.GetLastStatus() != Ok)   // 4.80.0: era font missing -> graceful substitute, never invisible text
         useFf = fb.GetLastStatus() == Ok ? &fb : FontFamily::GenericSansSerif();
@@ -481,7 +518,64 @@ static void DrawTextC(Graphics& g, const std::wstring& s, COLORREF c, RectF r, f
     sf.SetTrimming(StringTrimmingEllipsisCharacter);
     if (!wrap) sf.SetFormatFlags(StringFormatFlagsNoWrap);
     SolidBrush b(ToColor(c));
-    g.DrawString(s.c_str(), -1, &f, r, &sf, &b);
+
+    if (!sp.leadIcon && !sp.trailIcon) {
+        g.DrawString(drawStr.c_str(), -1, &f, r, &sf, &b);
+        return;
+    }
+
+    // Composite icon + text layout (e.g. "All apps \uE76C", "\uE7C5  Live", "\u229E  Windows 11")
+    float iconW = px * 1.25f;
+    if (iconW < 11.f) iconW = 11.f;
+    if (iconW > r.Height) iconW = r.Height;
+    if (iconW > r.Width * 0.38f) iconW = r.Width * 0.38f;
+    float gap = px * 0.32f;
+    if (gap < 3.f) gap = 3.f;
+
+    if (al == StringAlignmentCenter && !wrap) {
+        RectF meas;
+        StringFormat sfMeas(StringFormat::GenericTypographic());
+        sfMeas.SetFormatFlags(StringFormatFlagsNoWrap);
+        g.MeasureString(drawStr.c_str(), -1, &f, PointF(0.f, 0.f), &sfMeas, &meas);
+        float tw = meas.Width + 2.f;
+        float extraW = (sp.leadIcon ? iconW + gap : 0.f) + (sp.trailIcon ? iconW + gap : 0.f);
+        float maxTw = r.Width - extraW;
+        if (maxTw < 4.f) maxTw = 4.f;
+        if (tw > maxTw) tw = maxTw;
+        float totalW = tw + extraW;
+        float curX = r.X + (r.Width - totalW) * 0.5f;
+        if (sp.leadIcon) {
+            DrawVectorGlyph(g, sp.leadIcon, c, RectF(curX, r.Y, iconW, r.Height), size * 0.92f);
+            curX += iconW + gap;
+        }
+        if (!drawStr.empty()) {
+            StringFormat sfL;
+            sfL.SetAlignment(StringAlignmentNear);
+            sfL.SetLineAlignment(StringAlignmentCenter);
+            sfL.SetTrimming(StringTrimmingEllipsisCharacter);
+            sfL.SetFormatFlags(StringFormatFlagsNoWrap);
+            g.DrawString(drawStr.c_str(), -1, &f, RectF(curX, r.Y, tw + 4.f, r.Height), &sfL, &b);
+            curX += tw + gap;
+        }
+        if (sp.trailIcon) {
+            DrawVectorGlyph(g, sp.trailIcon, c, RectF(curX, r.Y, iconW, r.Height), size * 0.85f);
+        }
+        return;
+    }
+
+    RectF tr = r;
+    if (sp.leadIcon) {
+        DrawVectorGlyph(g, sp.leadIcon, c, RectF(tr.X, tr.Y, iconW, tr.Height), size * 0.92f);
+        tr.X += iconW + gap;
+        tr.Width = tr.Width > (iconW + gap) ? tr.Width - (iconW + gap) : 0.f;
+    }
+    if (sp.trailIcon) {
+        DrawVectorGlyph(g, sp.trailIcon, c, RectF(tr.X + tr.Width - iconW, tr.Y, iconW, tr.Height), size * 0.85f);
+        tr.Width = tr.Width > (iconW + gap) ? tr.Width - (iconW + gap) : 0.f;
+    }
+    if (!drawStr.empty() && tr.Width > 2.f) {
+        g.DrawString(drawStr.c_str(), -1, &f, tr, &sf, &b);
+    }
 }
 // 4.84.0: Tesla Open Deck desktop dashboard forward declarations (defined in feat_v484_tesla_deck.h)
 static void TeslaDeckSet(bool on, bool persist = true);
@@ -508,6 +602,14 @@ static void PtCrosshairApply(bool on);
 static void PtGrabCancel();
 static void PtFindMouseStop();
 static void PtHighlightDestroy();
+// 4.86.0: Muelle Liquid-Glass Dock & Companion forward declarations (defined in feat_v486_muelle.h)
+static bool MuelleIsLight();
+static void MuelleApply(bool on, bool persist = true);
+static void MuelleRender();
+static void MuelleLoadSettings();
+static void MuelleTick();
+static void MuelleShutdown();
+static bool MuelleHandleLauncherCmd(const std::wstring& cmd, const std::wstring& arg);
 
 // ------------------------------------------------------------------ crash log and diagnostics
 // Anything that faults inside a window procedure, hook or worker thread is written to %LOCALAPPDATA%\StarDesktop\crash.log:
@@ -2478,7 +2580,7 @@ static void LayoutBtns(int barW) {
         } else center = false;
     }
     if (!center) {
-        int startW = g_themeStartStyle == 1 ? 76 : (g_themeStartStyle == 3 ? 500 : START_W);   // 4.80.0 classic Start / mac menu bar
+        int startW = g_themeStartStyle == 1 ? 76 : (g_themeStartStyle == 3 ? 500 : (g_themeStartStyle == 4 ? 86 : START_W));   // 4.80.0/4.86.0 classic Start / mac menu bar / XP Luna pill
         g_startRect = { 0, 0, startW, TASKBAR_H };
         g_vdOrigin = startW + 6;
         x = startW + 8 + VdStripW();
@@ -2731,7 +2833,6 @@ static void ToggleDesktop() { if (!g_hidden.empty()) RestoreAll(); else Minimize
 // Win+Arrows, the Win+Z layouts and dragging a window to a screen edge / corner all end in SnapToRect: the visible frame of
 // the window (Windows 10/11 windows have invisible resize borders, DWM tells how wide) is placed flush against the zone, the
 // old size is remembered so a snapped window gets it back when it is dragged away or Win+Down is pressed.
-static int g_dpiY = 96;
 static int Sc(int v) { return MulDiv(v, g_dpiY, 96); }
 enum SnapKind { SK_NONE = 0, SK_LEFT, SK_RIGHT, SK_TL, SK_TR, SK_BL, SK_BR, SK_MAX, SK_CUSTOM };
 struct SnapState { SnapKind kind; RECT restore; RECT placed; };
@@ -10999,6 +11100,15 @@ static void ListRows(const std::wstring& n, const std::wstring& arg = L"") {
         PushRow(RK_ACT, L"Screen Color Picker (:pick)  |  OCR Text Extractor (:ocr)", L"Pick #RRGGBB colors or OCR any screen region", L"pick", L"");
         PushRow(RK_ACT, std::wstring(L"Keep-Awake / Caffeine (") + AwakeStatusText() + L")", L"Prevent display and PC sleep (:awake 30m|2h|off)", L"awake", L"");
     }
+    else if (n == L"muelle") {
+        PushRow(RK_ACT, std::wstring(L"Muelle Liquid-Glass Dock: ") + (g_muelleOn ? L"ON" : L"OFF") + L"  —  Enter toggles",
+                L"macOS-style Liquid-Glass dock with magnification, 8 live cards, mascot & 50 postcards", L"muelle", g_muelleOn ? L"off" : L"on");
+        PushRow(RK_ACT, L"Muelle Glass Theme: Dark / Light / Auto", L"Switch Liquid-Glass surface (:muelle dark | :muelle light | :muelle auto)", L"muelle", MuelleIsLight() ? L"dark" : L"light");
+        PushRow(RK_ACT, L"Muelle AI Usage Monitor", L"Live 5h/7d monitor for Claude Code, Codex, Gemini CLI, Antigravity & OpenCode", L"muelle", L"ai");
+        PushRow(RK_ACT, L"Muelle Travel Postcards (50 collectible destinations)", L"Open illustrated travel postcards from your dock companion", L"muelle", L"postcards");
+        PushRow(RK_ACT, L"Switch Dock Mascot Companion (Crab / Cat / Fox / Capybara / Santa / Mochi)", L"Cycles interactive pixel-art companion (:muelle mascot <name>)", L"muelle", L"mascot next");
+        PushRow(RK_ACT, L"Toggle Hide Classic Taskbar", L"Reversibly hide/restore the classic taskbar while Muelle Dock is active", L"muelle", L"hidebar");
+    }
     else if (n == L"expand") {
         ExpandLoad();
         std::wstring a = Trim(arg);
@@ -11808,6 +11918,11 @@ static RECT Win11PowerRect() {
     RECT r = { WIN11_W - 56, 520 - WIN11_FOOT + 12, WIN11_W - 20, 520 - 12 };
     return r;
 }
+static int Win11VisAllApps() { return (520 - WIN11_FOOT - 92) / 34; }
+static RECT Win11AllAppsRect(int v) {
+    RECT r = { 28, 90 + v * 34, WIN11_W - 34, 90 + (v + 1) * 34 - 2 };
+    return r;
+}
 // 4.48.0: Windows 10 Start Menu geometry helpers
 static RECT Win10RailRect(int idx) {
     int y = 560 - 48 * (5 - idx);
@@ -12029,16 +12144,24 @@ static int MenuHit(int x, int y) {
         for (int i = 0; i < (int)g_jumps.size(); ++i) { RECT r = XpJumpRect(i); if (r.top < ColTop() - 1 || r.bottom > ColTop() + XpBodyH() + 1) continue; if (PtInRect(&r, p)) return 7500 + i; }
         { RECT r = XpUserRect(); if (PtInRect(&r, p)) return 8200; }
         for (int i = 0; i < 2; ++i) { RECT r = XpPowerRect(i); if (PtInRect(&r, p)) return i == 0 ? 2001 : 2003; }   // Log Off / Turn Off
-    } else if (g_win11 && !g_launch && !ShowingResults()) { // 4.45.0: the Windows 11 centered panel
-        for (int i = 0; i < imin(18, (int)g_apps.size()); ++i) {
-            RECT r = Win11PinRect(i); if (PtInRect(&r, p)) return 8000 + i;
-        }
-        for (int i = 0; i < imin(6, (int)g_jumps.size()); ++i) {
-            RECT r = Win11RecRect(i); if (PtInRect(&r, p)) return 7500 + i;
+    } else if (g_win11 && !g_launch && !ShowingResults()) { // 4.45.0/4.86.0: the Windows 11 centered panel
+        RECT ar = { MenuBaseW() - 118, 56, MenuBaseW() - 28, 82 }; if (PtInRect(&ar, p)) return 8100;
+        if (g_win7AllProg) {
+            int vis = Win11VisAllApps();
+            for (int v = 0; v < vis; ++v) {
+                int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                if (g_idleRows[vr].kind == IR_APP) { RECT r = Win11AllAppsRect(v); if (PtInRect(&r, p)) return 5000 + vr; }
+            }
+        } else {
+            for (int i = 0; i < imin(18, (int)g_apps.size()); ++i) {
+                RECT r = Win11PinRect(i); if (PtInRect(&r, p)) return 8000 + i;
+            }
+            for (int i = 0; i < imin(6, (int)g_jumps.size()); ++i) {
+                RECT r = Win11RecRect(i); if (PtInRect(&r, p)) return 7500 + i;
+            }
         }
         RECT ur = Win11UserRect(); if (PtInRect(&ur, p)) return 8200;
         RECT pr = Win11PowerRect(); if (PtInRect(&pr, p)) return 2000;
-        RECT ar = { MenuBaseW() - 110, 60, MenuBaseW() - 28, 80 }; if (PtInRect(&ar, p)) return 8100;
         for (int i = 0; i < 3; ++i) { RECT r = FootIconRect(i); if (PtInRect(&r, p)) return 7000 + i; }
         return 0;
     } else if (g_win10 && !g_launch && !ShowingResults()) { // 4.48.0: Windows 10 Start Menu
@@ -12308,11 +12431,18 @@ static void PlaceMenu(bool show) {
     if (!g_menuWnd || !g_edit) return;
     int w = MenuWidth(), h = MenuHeight(), x, y;
     if (g_launch) { x = (g_scrW - w) / 2; y = g_scrH / 5; }
+    else if (g_win11) {
+        int gap = 10;
+        x = g_barCenter ? (g_scrW - w) / 2 : 12;
+        if (x < 8) x = 8;
+        y = g_barTop ? TASKBAR_H + gap : g_scrH - TASKBAR_H - h - gap;
+    }
     else { x = 0; y = g_barTop ? TASKBAR_H : g_scrH - TASKBAR_H - h; }
     g_menuBaseX = x; g_menuBaseY = y;
     RECT er = EditRect();
     bool wantEditVis = !(g_xp && !g_launch && !ShowingResults());
     static int s_lastX = INT_MIN, s_lastY = INT_MIN, s_lastW = -1, s_lastH = -1;
+    static int s_lastRgnKind = -1, s_lastRgnW = -1, s_lastRgnH = -1;
     static RECT s_lastEr = { -1, -1, -1, -1 };
     int my = y + MenuAnimOffset();
     if (show || er.left != s_lastEr.left || er.top != s_lastEr.top || er.right != s_lastEr.right || er.bottom != s_lastEr.bottom) {
@@ -12323,6 +12453,26 @@ static void PlaceMenu(bool show) {
     // works - the field appears the moment the menu switches to its results view.
     if ((IsWindowVisible(g_edit) != FALSE) != wantEditVis)
         ShowWindow(g_edit, wantEditVis ? SW_SHOW : SW_HIDE);
+    // 4.86.0: authentic window corner shaping (Win11 10px rounded card, XP/Win7 rounded top, square for Win10/Metro/Classic)
+    int rgnKind = (!g_launch && g_win11) ? 1 : ((!g_launch && (g_xp || g_win7)) ? 2 : 0);
+    if (show || rgnKind != s_lastRgnKind || w != s_lastRgnW || h != s_lastRgnH) {
+        DWORD dwmCorner = (rgnKind == 1) ? 2u : 1u; // DWMWCP_ROUND : DWMWCP_DONOTROUND
+        DwmSetWindowAttribute(g_menuWnd, 33, &dwmCorner, sizeof(dwmCorner));
+        if (rgnKind == 1) {
+            HRGN rr = CreateRoundRectRgn(0, 0, w + 1, h + 1, 20, 20);
+            SetWindowRgn(g_menuWnd, rr, TRUE);
+        } else if (rgnKind == 2) {
+            int rad = g_xp ? 16 : 14;
+            HRGN topR = CreateRoundRectRgn(0, 0, w + 1, h + 1, rad, rad);
+            HRGN botR = CreateRectRgn(0, rad, w + 1, h + 1);
+            CombineRgn(topR, topR, botR, RGN_OR);
+            DeleteObject(botR);
+            SetWindowRgn(g_menuWnd, topR, TRUE);
+        } else {
+            SetWindowRgn(g_menuWnd, nullptr, TRUE);
+        }
+        s_lastRgnKind = rgnKind; s_lastRgnW = w; s_lastRgnH = h;
+    }
     if (show || !IsWindowVisible(g_menuWnd) || x != s_lastX || my != s_lastY || w != s_lastW || h != s_lastH) {
         SetWindowPos(g_menuWnd, HWND_TOPMOST, x, my, w, h, SWP_NOACTIVATE | (show ? SWP_SHOWWINDOW : 0));
         s_lastX = x; s_lastY = my; s_lastW = w; s_lastH = h;
@@ -12865,6 +13015,7 @@ static void RunLauncherAction(const std::wstring& n, const std::wstring& a) {
         return;
     }
     if (PtHandleLauncherCmd(n, a)) return; // 4.85.0 PowerToys Suite + Grab & Move
+    if (MuelleHandleLauncherCmd(n, a)) return; // 4.86.0 Muelle Liquid-Glass Dock & Companion
     if (n == L"settingstest") {
         SettingsTestResult sr = SettingsTestRun();
         TipShow(L"Settings test", SettingsTestSummary(sr), 0, false, nullptr, 0, nullptr);
@@ -13770,6 +13921,8 @@ enum {
     T_D_HIGHLIGHT, T_D_HIGHLIGHT_H,                           // 4.85.0 Mouse Click Highlighter
     T_D_CROSSHAIR, T_D_CROSSHAIR_H,                           // 4.85.0 Mouse Pointer Crosshairs
     T_D_AOTBORDER, T_D_AOTBORDER_H,                           // 4.85.0 Always On Top colored border
+    T_D_MUELLE, T_D_MUELLE_H,                                 // 4.86.0 Muelle Liquid-Glass Dock
+    T_D_MUELLE_MASCOT, T_D_MUELLE_MASCOT_H,                   // 4.86.0 Muelle pixel-art Mascot Companion
     T_HK_BASE,                      // one row per HK_TABLE entry, in the same order
     T_N = T_HK_BASE + 45
 };
@@ -13956,6 +14109,10 @@ static const TrStr TR_TABLE[T_N] = {
     /* T_D_CROSSHAIR_H   */ { L"full-screen click-through crosshairs centered on cursor (Win+Alt+P / :crosshair)", L"\u5168\u5c4f\u7a7f\u900f\u5f0f\u9f20\u6807\u5341\u5b57\u51c6\u661f (Win+Alt+P / :crosshair)" },
     /* T_D_AOTBORDER     */ { L"Always On Top colored border", L"\u7f6e\u9876\u7a97\u53e3\u5f69\u8272\u8fb9\u6846" },
     /* T_D_AOTBORDER_H   */ { L"draw a glowing accent border around windows pinned with Win+Ctrl+T (:aotborder)", L"\u4e3a Win+Ctrl+T \u7f6e\u9876\u7a97\u53e3\u7ed8\u5236\u5f69\u8272\u8fb9\u6846 (:aotborder)" },
+    /* T_D_MUELLE        */ { L"Muelle Liquid-Glass Dock", L"Muelle \u6db2\u6001\u73bb\u7483\u7a0b\u5e8f\u575e" },
+    /* T_D_MUELLE_H      */ { L"translucent glass dock with magnification, 8 live cards, AI usage & postcards (:muelle)", L"\u900f\u660e\u73bb\u7483\u7a0b\u5e8f\u575e\uff0c\u542b\u653e\u5927\u52a8\u6548\u30018 \u5f20\u5b9e\u65f6\u5361\u7247\u3001AI \u76d1\u63a7\u4e0e\u660e\u4fe1\u7247 (:muelle)" },
+    /* T_D_MUELLE_MASCOT */ { L"Muelle Dock Mascot Companion", L"Muelle \u7a0b\u5e8f\u575e\u50cf\u7d20\u4f19\u4f34" },
+    /* T_D_MUELLE_MASCOT_H */ { L"reactive pixel-art companion (Crab/Cat/Fox/Capybara/Santa/Mochi) on the dock", L"\u5728\u7a0b\u5e8f\u575e\u4e0a\u663e\u793a\u53ef\u4e92\u52a8\u50cf\u7d20\u4f19\u4f34\u4e0e\u65c5\u884c\u660e\u4fe1\u7247" },
     /* shortcut names, in HK_TABLE order */
     { L"Open the file manager", L"\u6253\u5f00\u6587\u4ef6\u7ba1\u7406\u5668" },
     { L"Open Windows Explorer", L"\u6253\u5f00\u8d44\u6e90\u7ba1\u7406\u5668" },
@@ -22164,21 +22321,49 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 // 4.84.0: Tesla Open Deck dashboard desktop style
                 TeslaDeckPaint(mem, g, r.right, r.bottom);
             } else if (g_metroDesk && !g_apps.empty()) {
-                // 4.53.0: Win8-style tile grid on the right half of the desktop
-                int tileS = imin(120, imax(80, (r.right / 2 - 60) / 4));
-                int gap = 6, pad = 30;
-                int cols = imax(1, (r.right / 2 - 2 * pad + gap) / (tileS + gap));
+                // 4.53.0/4.86.0: Authentic Windows 8 Metro Start/Desktop Live Tiles on the right half
+                int tileS = imin(122, imax(84, (r.right / 2 - 64) / 4));
+                int gap = 8, pad = 32;
+                int cols = imax(2, (r.right / 2 - 2 * pad + gap) / (tileS + gap));
                 int ox = r.right - pad - cols * (tileS + gap) + gap;
                 int oy = pad + (g_barTop ? TASKBAR_H : 0);
+                // Metro header title
+                DrawTextC(g, L"Start", RGB(255, 255, 255), RectF((REAL)ox, (REAL)(oy - 4), 220.f, 34.f), 20.f, false);
+                oy += 38;
+                // Wide 2x1 Live Clock & Date tile + Wide 2x1 Live System tile in top row
+                int wideW = tileS * 2 + gap;
+                SYSTEMTIME mst; GetLocalTime(&mst);
+                wchar_t mtm[32] = {}, mdt[64] = {};
+                GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &mst, nullptr, mtm, 32);
+                GetDateFormatEx(LOCALE_NAME_USER_DEFAULT, DATE_LONGDATE, &mst, nullptr, mdt, 64, nullptr);
+                {
+                    SolidBrush b1(ToColor(RGB(0x00, 0x72, 0xC6))); g.FillRectangle(&b1, (INT)ox, (INT)oy, (INT)wideW, (INT)tileS);
+                    Pen p1(Color(75, 255, 255, 255), 1.f); g.DrawRectangle(&p1, (INT)ox, (INT)oy, (INT)(wideW - 1), (INT)(tileS - 1));
+                    DrawTextC(g, mtm, RGB(255, 255, 255), RectF((REAL)(ox + 12), (REAL)(oy + 12), (REAL)(wideW - 24), 42.f), 22.f, false);
+                    DrawTextC(g, mdt, RGB(215, 236, 255), RectF((REAL)(ox + 12), (REAL)(oy + tileS - 26), (REAL)(wideW - 24), 20.f), 8.5f, false);
+                }
+                if (cols >= 4) {
+                    int sx2 = ox + wideW + gap;
+                    SolidBrush b2(ToColor(RGB(0x00, 0x8A, 0x00))); g.FillRectangle(&b2, (INT)sx2, (INT)oy, (INT)wideW, (INT)tileS);
+                    Pen p2(Color(75, 255, 255, 255), 1.f); g.DrawRectangle(&p2, (INT)sx2, (INT)oy, (INT)(wideW - 1), (INT)(tileS - 1));
+                    DrawTextC(g, L"System Live", RGB(220, 255, 220), RectF((REAL)(sx2 + 12), (REAL)(oy + 8), (REAL)(wideW - 24), 18.f), 8.5f, true);
+                    DrawTextC(g, L"CPU " + std::to_wstring(g_cpuPct) + L"%   RAM " + std::to_wstring(g_memPct) + L"%",
+                              RGB(255, 255, 255), RectF((REAL)(sx2 + 12), (REAL)(oy + 34), (REAL)(wideW - 24), 28.f), 13.f, false);
+                    int bw2 = wideW - 24;
+                    FillRectC(g, RGB(0x00, 0x5A, 0x00), sx2 + 12, oy + tileS - 22, bw2, 5);
+                    FillRectC(g, RGB(0xA4, 0xF5, 0xA4), sx2 + 12, oy + tileS - 22, bw2 * imax(0, imin(100, g_cpuPct)) / 100, 5);
+                }
+                oy += tileS + gap;
                 int maxRows = imax(1, (r.bottom - oy - pad - (g_barTop ? 0 : TASKBAR_H) + gap) / (tileS + gap));
                 int cap = imin((int)g_apps.size(), cols * maxRows);
                 for (int i = 0; i < cap; ++i) {
                     int col = i % cols, row = i / cols;
                     int tx = ox + col * (tileS + gap), ty = oy + row * (tileS + gap);
                     COLORREF tc = MetroTileColor(i);
-                    { SolidBrush b(ToColor(tc)); g.FillRectangle(&b, tx, ty, tileS, tileS); }
+                    { SolidBrush b(ToColor(tc)); g.FillRectangle(&b, (INT)tx, (INT)ty, (INT)tileS, (INT)tileS); }
+                    { Pen p(Color(65, 255, 255, 255), 1.f); g.DrawRectangle(&p, (INT)tx, (INT)ty, (INT)(tileS - 1), (INT)(tileS - 1)); }
                     if (g_apps[i].icon) {
-                        int ic = imin(tileS - 32, 48);
+                        int ic = imin(tileS - 36, 48);
                         DrawIconEx(mem, tx + (tileS - ic) / 2, ty + (tileS - ic) / 2 - 8, g_apps[i].icon, ic, ic, 0, nullptr, DI_NORMAL);
                     }
                 }
@@ -22186,7 +22371,7 @@ static LRESULT CALLBACK DeskProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
                 for (int i = 0; i < cap; ++i) {
                     int col = i % cols, row = i / cols;
                     int tx = ox + col * (tileS + gap), ty = oy + row * (tileS + gap);
-                    DrawTextC(g, g_apps[i].label, RGB(255, 255, 255), RectF((REAL)(tx + 4), (REAL)(ty + tileS - 22), (REAL)(tileS - 8), 18.f), 8.f, false, StringAlignmentNear);
+                    DrawTextC(g, g_apps[i].label, RGB(255, 255, 255), RectF((REAL)(tx + 6), (REAL)(ty + tileS - 22), (REAL)(tileS - 12), 18.f), 8.5f, false, StringAlignmentNear);
                 }
             }
             if (!g_deskHideIcons && !g_teslaDesk && g_deskGroup == 4) for (auto& fe : g_fences) {   // 4.33.0: fence bodies - a translucent box with a grip in the corner
@@ -26312,7 +26497,7 @@ static const SetRow ST_ROWS[3][36] = {
         { T_RECENT,       T_RECENT_H,       4, 5 },   // 4.31.0: the Recent strip: hidden / 3 / 6 / 9 / 12
         { T_G_UIMODE,     T_G_UIMODE_H,     4, 7 },   // 4.19.0 / 4.59.0: all 7 start menu layouts
         { T_G_FM_PICK,    T_G_FM_H,         1, 0 },
-        { T_G_ERA,        T_G_ERA_H,        3, 13 },   // 4.80.0 / 4.84.0: era themes incl. Tesla Open Deck (ThemeCount)
+        { T_G_ERA,        T_G_ERA_H,        3, 16 },   // 4.80.0 / 4.86.0: 16 era themes incl. Win8 Metro & Muelle Dock
         { T_G_THEME_SOUND, T_G_THEME_SOUND_H, 0, 0 },  // 4.80.0
         { -1,             -1,               0, 0 },
     },
@@ -26325,7 +26510,7 @@ static const SetRow ST_ROWS[3][36] = {
         { T_T_VD,         T_T_VD_H,         4, 9 },
         { -1,             -1,               0, 0 },   // 4.36.0: the end of the list (the rows after it were drawn as phantoms)
     },
-    {   // Desktop (robustness, OpenPixel, ExtraDock & PowerToys options)
+    {   // Desktop (robustness, OpenPixel, ExtraDock, PowerToys & Muelle options)
         { T_D_CRASH,      T_D_CRASH_H,      0, 0 },
         { T_D_HANG,       -1,               0, 0 },
         { T_D_SAFE,       T_D_SAFE_H,       0, 0 },
@@ -26359,6 +26544,8 @@ static const SetRow ST_ROWS[3][36] = {
         { T_D_HIGHLIGHT,    T_D_HIGHLIGHT_H,    0, 0 }, // 4.85.0: Mouse Click Highlighter
         { T_D_CROSSHAIR,    T_D_CROSSHAIR_H,    0, 0 }, // 4.85.0: Mouse Pointer Crosshairs
         { T_D_AOTBORDER,    T_D_AOTBORDER_H,    0, 0 }, // 4.85.0: Always On Top colored border
+        { T_D_MUELLE,       T_D_MUELLE_H,       0, 0 }, // 4.86.0: Muelle Liquid-Glass Dock
+        { T_D_MUELLE_MASCOT, T_D_MUELLE_MASCOT_H, 0, 0 }, // 4.86.0: Muelle Dock Mascot Companion
         { -1,             -1,               0, 0 },   // the end of the list
     },
 };
@@ -26498,6 +26685,8 @@ static int ST_Value(int tab, int row) {
         if (row == 30) return g_ptHighlightOn ? 1 : 0;                        // 4.85.0: Mouse Click Highlighter
         if (row == 31) return g_ptCrosshairOn ? 1 : 0;                        // 4.85.0: Mouse Pointer Crosshairs
         if (row == 32) return g_ptAotBorderOn ? 1 : 0;                        // 4.85.0: Always On Top colored border
+        if (row == 33) return g_muelleOn ? 1 : 0;                             // 4.86.0: Muelle Liquid-Glass Dock
+        if (row == 34) return g_muelleMascotOn ? 1 : 0;                       // 4.86.0: Muelle Dock Mascot Companion
     }
     return 0;
 }
@@ -26543,6 +26732,8 @@ static void ST_ApplyToggle(int tab, int row) {
         case 30: g_ptHighlightOn = !g_ptHighlightOn; RegSetDword(L"PtMouseHighlight", g_ptHighlightOn ? 1 : 0); if (!g_ptHighlightOn) PtHighlightDestroy(); break;
         case 31: PtCrosshairApply(!g_ptCrosshairOn); break;
         case 32: g_ptAotBorderOn = !g_ptAotBorderOn; RegSetDword(L"PtAotBorder", g_ptAotBorderOn ? 1 : 0); if (!g_ptAotBorderOn) PtAotDestroyAll(); else PtAotRefreshAll(); break;
+        case 33: MuelleApply(!g_muelleOn, true); break;
+        case 34: g_muelleMascotOn = !g_muelleMascotOn; RegSetDword(L"MuelleMascotOn", g_muelleMascotOn ? 1 : 0); MuelleRender(); break;
         }
     }
 }
@@ -32030,7 +32221,7 @@ static void DockPaintImpl(HWND h, HDC dc, const RECT& cr) {
                         RECT t = DockWidgetRect(i);
                         FillRectC(g, bc.control, t.left + 1, t.top + 1, t.right - t.left - 2, t.bottom - t.top - 2);
                         DrawTextC(g, L"\uE7C5  Live", bc.muted, RectF((REAL)t.left, (REAL)t.top, (REAL)(t.right - t.left), (REAL)(t.bottom - t.top)),
-                                  8.5f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                                  8.5f, false, StringAlignmentCenter, false);
                     } else {
                         int slotW = DockPx() + DockGap();
                         HWND fg = GetForegroundWindow();
@@ -33238,6 +33429,8 @@ static std::wstring ClipReadText() {
     return out;
 }
 #include "feat_v485_powertoys.h"   // 4.85.0: Grab & Move / Resize + PowerToys Suite
+static void DrawIconG(Graphics& g, HICON ic, int x, int y, int sz);
+#include "feat_v486_muelle.h"      // 4.86.0: Muelle Liquid-Glass Dock, 8 Live Cards, Mascot & 50 Postcards
 // 4.36.0: {clipboard:2} is one line of the clipboard, {clipboard:2-4} a range of them - the "take the
 // address out of that block" case. Lines are 1-based and joined back with a newline.
 static std::wstring ClipLines(const std::wstring& src, int from, int to) {
@@ -35330,8 +35523,8 @@ static void BarRender(HWND h) {
         Graphics g(&bmp);
         g.Clear(Color(0, 0, 0, 0));
         g.SetTextRenderingHint(TextRenderingHintAntiAliasGridFit);
-        auto btnFill = [&](COLORREF col, int x, int y, int w, int h, BYTE al) {   // 4.39.0: the Windows 11 skin rounds hover fills into pills
-            if (g_barSkin == 4) FillRectRound(g, col, x, y, w, h, al); else FillRectC(g, col, x, y, w, h, al);
+        auto btnFill = [&](COLORREF col, int x, int y, int w, int h, BYTE al) {   // 4.39.0/4.86.0: Win11 crisp 5px rounded cards
+            if (g_barSkin == 4) FillRectRoundR(g, col, x + 1, y + 3, w - 2, h - 6, 5, al); else FillRectC(g, col, x, y, w, h, al);
         };
         // pass 1: backgrounds
         FillRectC(g, c.bg, 0, 0, W, H, A);
@@ -35346,10 +35539,28 @@ static void BarRender(HWND h) {
             AeroGlow(g, 0, 0, W, H, c.bg, 100, 2);
             AeroSweep(g, 0, 0, W, H, 100);
         }
+        // 4.86.0: Windows XP Luna recessed cyan/olive/silver notification tray well on the right!
+        if (BarLunaOn()) {
+            int trayX = RR.vol.left - 8;
+            if (g_trayChevRect.right > g_trayChevRect.left && g_trayChevRect.left - 4 < trayX) trayX = g_trayChevRect.left - 4;
+            for (const auto& tr : g_tray) if (!tr.hidden && tr.icon && tr.rc.left - 4 < trayX) trayX = tr.rc.left - 4;
+            int trayW = W - SHOWD_W - trayX;
+            if (trayW > 20) {
+                COLORREF wt = g_barSkin == 3 ? RGB(0xB4,0xC6,0x86) : (g_barSkin == 2 ? RGB(0xD2,0xD7,0xDF) : RGB(0x13,0x90,0xE8));
+                COLORREF wb = g_barSkin == 3 ? RGB(0x88,0xA0,0x58) : (g_barSkin == 2 ? RGB(0xAC,0xB4,0xC0) : RGB(0x0D,0x6F,0xC2));
+                LinearGradientBrush tb(Point(trayX, 0), Point(trayX, H), ToColor(wt), ToColor(wb));
+                g.FillRectangle(&tb, (INT)trayX, (INT)1, (INT)trayW, (INT)(H - 2));
+                FillRectC(g, g_barSkin == 3 ? RGB(0x6C,0x80,0x3E) : (g_barSkin == 2 ? RGB(0x7C,0x84,0x92) : RGB(0x09,0x4C,0x92)), trayX, 0, 1, H);
+                FillRectC(g, RGB(0xFF,0xFF,0xFF), trayX + 1, 1, trayW - 1, 1, 95);
+            }
+        }
         FillRectC(g, c.border, 0, g_barTop ? H - 1 : 0, W, 1, BA);
         const int sx = g_startRect.left;                   // the start tile follows the centred group when BarCenter is on
+        const int sw = g_startRect.right - g_startRect.left;
         if (g_themeStartStyle == 1) PaintBevel(g, sx + 2, 3, 72, H - 6, g_hotStart != 0, c.bg);   // 4.80.0 classic Start
-        else if (BarLunaOn() || g_barSkin == 5 || g_barSkin == 6) PaintLunaStartOrb(g, sx, 0, START_W, H, g_hotStart != 0);
+        else if (g_themeStartStyle == 4 || BarLunaOn()) PaintXpLunaStartPill(g, sx, 0, sw > 0 ? sw : START_W, H, g_hotStart != 0, g_barSkin);
+        else if (g_barSkin == 6) PaintWin7AeroOrb(g, sx, 0, START_W, H, g_hotStart != 0);
+        else if (g_barSkin == 5) PaintLunaStartOrb(g, sx, 0, START_W, H, g_hotStart != 0);
         else if (g_barSkin != 4 && g_themeStartStyle != 3) {
             FillRectC(g, g_hotStart ? Lighten(C_ACCENT) : C_ACCENT, sx + 4, 4, START_W - 4, H - 8);
             if (g_barAero) AeroBtnGlass(g, sx + 4, 4, START_W - 4, H - 8, g_hotStart ? 100 : 70, g_hotStart);
@@ -35440,6 +35651,15 @@ static void BarRender(HWND h) {
         if (g_themeStartStyle == 1) {                        // 4.80.0: flag glyph + bold "Start"
             DrawStartGlyph(g, sx + 2, 4, 22, H - 8, c.text);
             DrawTextC(g, L"Start", c.text, RectF((REAL)(sx + 24), 0, 44, (REAL)H), 10.f, true);
+        } else if (g_themeStartStyle == 4) {                 // 4.86.0: authentic XP Luna green "start" pill
+            // 4-color Windows flag on left + bold white "start"
+            int fx = sx + 8, fy = H / 2 - 7;
+            FillRectC(g, RGB(0xF2,0x50,0x22), fx, fy, 6, 6);
+            FillRectC(g, RGB(0x7F,0xBA,0x00), fx + 7, fy, 6, 6);
+            FillRectC(g, RGB(0x00,0xA4,0xEF), fx, fy + 7, 6, 6);
+            FillRectC(g, RGB(0xFF,0xB9,0x00), fx + 7, fy + 7, 6, 6);
+            DrawTextC(g, L"start", RGB(0x10, 0x3D, 0x0C), RectF((REAL)(sx + 26), 1.f, (REAL)(sw - 34), (REAL)H), 11.5f, true, StringAlignmentNear, false, L"Tahoma");
+            DrawTextC(g, L"start", RGB(0xFF, 0xFF, 0xFF), RectF((REAL)(sx + 25), 0.f, (REAL)(sw - 34), (REAL)H), 11.5f, true, StringAlignmentNear, false, L"Tahoma");
         } else if (g_themeStartStyle == 3) {                 // 4.80.0 macOS menu bar: star, app name, menus
             DrawTextC(g, L"\u2605", c.text, RectF((REAL)(sx + 6), 0, 22, (REAL)H), 13.f, true, StringAlignmentCenter);
             wchar_t app[128] = L"StarDesktop";
@@ -35451,9 +35671,22 @@ static void BarRender(HWND h) {
             const COLORREF tl[3] = { RGB(0xFF,0x5F,0x57), RGB(0xFE,0xBC,0x2E), RGB(0x28,0xC8,0x40) };
             for (int i = 0; i < 3; ++i) { SolidBrush tb(ToColor(tl[i]));
                 g.FillEllipse(&tb, (REAL)(W - SHOWD_W - 66 + i * 20), (REAL)(H / 2 - 6), 12.f, 12.f); }   // traffic lights (StarDesktop surface)
+        } else if (g_barSkin == 6) {                         // 4.86.0: Win7 Aero 4-color flag inside sapphire orb
+            int fx = sx + START_W / 2 - 7, fy = H / 2 - 7;
+            FillRectC(g, RGB(0xF2,0x50,0x22), fx, fy, 6, 6);
+            FillRectC(g, RGB(0x7F,0xBA,0x00), fx + 8, fy, 6, 6);
+            FillRectC(g, RGB(0x00,0xA4,0xEF), fx, fy + 8, 6, 6);
+            FillRectC(g, RGB(0xFF,0xB9,0x00), fx + 8, fy + 8, 6, 6);
+        } else if (g_barSkin == 4) {                         // 4.86.0: Windows 11 crisp 4-pane blue Fluent logo
+            int fx = sx + START_W / 2 - 9, fy = H / 2 - 9;
+            COLORREF w11Blue = g_hotStart ? RGB(0x60,0xCD,0xFF) : RGB(0x00,0x78,0xD4);
+            FillRectC(g, w11Blue, fx, fy, 8, 8);
+            FillRectC(g, Lighten(w11Blue), fx + 10, fy, 8, 8);
+            FillRectC(g, w11Blue, fx, fy + 10, 8, 8);
+            FillRectC(g, Lighten(w11Blue), fx + 10, fy + 10, 8, 8);
         } else
         DrawStartGlyph(g, sx, 4, START_W - 4, H - 8,
-                       (BarLunaOn() || g_barSkin == 5 || g_barSkin == 6) ? RGB(0xFF, 0xFF, 0xFF) : (g_barSkin == 4 ? c.text : RGB(0x20, 0x20, 0x20)));
+                       (BarLunaOn() || g_barSkin == 5 || g_barSkin == 6) ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x20, 0x20, 0x20));
         for (auto& b : g_btns) {
             if (b.over) continue;                                          // 4.31.0: behind the chevron
             bool active = b.hwnd && b.hwnd == fg;
@@ -35769,8 +36002,8 @@ static void SecRender(SecMon* s) {
         if (s->hotShowD) FillRectC(g, c.hover, W - SHOWD_W, 0, SHOWD_W, H, HA);
         FillRectC(g, c.border, W - SHOWD_W, 0, 1, H, BA);
         if (s->hotClock) FillRectC(g, c.hover, W - SHOWD_W - CLOCK_W, 2, CLOCK_W, H - 4, HA);
-        auto secFill = [&](COLORREF col, int x, int y, int w, int h, BYTE al) {   // 4.39.0: Windows 11 pills on this display too
-            if (g_barSkin == 4) FillRectRound(g, col, x, y, w, h, al); else FillRectC(g, col, x, y, w, h, al);
+        auto secFill = [&](COLORREF col, int x, int y, int w, int h, BYTE al) {   // 4.39.0/4.86.0: Win11 crisp 5px rounded cards
+            if (g_barSkin == 4) FillRectRoundR(g, col, x + 1, y + 3, w - 2, h - 6, 5, al); else FillRectC(g, col, x, y, w, h, al);
         };
         for (size_t k = 0; k < s->idx.size(); ++k) {
             Btn& b = g_btns[s->idx[k]]; const RECT& r = s->brc[k];
@@ -36422,7 +36655,7 @@ static LRESULT CALLBACK BarProcImpl(HWND h, UINT m, WPARAM w, LPARAM l) {
     case WM_TIMER:
         if (w == 2) {
             ThumbTick(); ChevStripTick(); BarAutoHideTick(); BarTipTick(h); HotCornerTick();
-            HkPeriodicSync(); PtPeriodicTick(); // 4.85.0: self-heal stuck modifiers & track AOT borders
+            HkPeriodicSync(); PtPeriodicTick(); MuelleTick(); // 4.85.0/4.86.0: modifier sync, AOT borders, Muelle dock
             static int s_lastFlashLit = -1;
             bool needFlashRepaint = false;
             int litNow = FlashIsLit() ? 1 : 0;
@@ -37122,63 +37355,111 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
         int fit = BodyRows();                                            // 4.20.0: the rows that physically fit above the footer
         int vis = showRes ? imax(0, imin((int)g_results.size() - g_resTop, imin(VisRows(), fit))) : 0;
         RECT fr = FieldRect();
-        if (g_win7 && !g_launch && !showRes) {                                // 4.19.0: Windows 7 / OpenShell two-column start menu
+        if (g_win7 && !g_launch && !showRes) {                                // 4.19.0/4.86.0: Authentic Windows 7 Aero Glass Start Menu
             int W = r.right, H = r.bottom;
             int nApp = (int)g_apps.size(), nJump = (int)g_jumps.size();
-            if (g_jumpTop > imax(0, nJump - Win7VisJumps())) g_jumpTop = imax(0, nJump - Win7VisJumps());   // a resize can leave the column scrolled past the end
-            {   // pass 1: header, columns, hover rows, search field, footer
+            if (g_jumpTop > imax(0, nJump - Win7VisJumps())) g_jumpTop = imax(0, nJump - Win7VisJumps());
+            const COLORREF W7_GLASS_TOP = RGB(0x2B, 0x45, 0x62), W7_GLASS_BOT = RGB(0x13, 0x22, 0x33);
+            const COLORREF W7_WHITE = RGB(0xFF, 0xFF, 0xFF), W7_INK = RGB(0x16, 0x1B, 0x24);
+            const COLORREF W7_RIGHT_TXT = RGB(0xF2, 0xF7, 0xFC), W7_RIGHT_MUT = RGB(0xB8, 0xCE, 0xE6);
+            {   // pass 1: Aero dark-glass outer frame, diagonal crystal streaks, white rounded inner left pane, hover pills, search box, footer
                 Graphics g(mem);
                 g.SetSmoothingMode(SmoothingModeAntiAlias);
-                FillRectC(g, C_PANEL, 0, 0, W, H);
-                if (g_menuAero) {                              // the same glass the classic menu wears
-                    AeroSheen(g, 0, 0, W, H, C_PANEL, 74, true);
-                    AeroGlow(g, 0, 0, W, H, C_PANEL, 80, 2);
-                    AeroSweep(g, 0, 0, W, H, 74);
+                LinearGradientBrush bg(Point(0, 0), Point(0, H), ToColor(W7_GLASS_TOP), ToColor(W7_GLASS_BOT));
+                g.FillRectangle(&bg, 0, 0, W, H);
+                // Authentic Aero diagonal glass reflection streaks
+                {
+                    PointF s1[4] = { { (REAL)(W * 0.08f), 0.f }, { (REAL)(W * 0.28f), 0.f }, { (REAL)(W * 0.06f), (REAL)H }, { -(REAL)(W * 0.14f), (REAL)H } };
+                    SolidBrush sb1(Color(24, 255, 255, 255)); g.FillPolygon(&sb1, s1, 4);
+                    PointF s2[4] = { { (REAL)(W * 0.56f), 0.f }, { (REAL)(W * 0.72f), 0.f }, { (REAL)(W * 0.42f), (REAL)H }, { (REAL)(W * 0.26f), (REAL)H } };
+                    SolidBrush sb2(Color(18, 210, 235, 255)); g.FillPolygon(&sb2, s2, 4);
+                    LinearGradientBrush topGl(Point(0, 0), Point(0, 56), Color(78, 255, 255, 255), Color(0, 255, 255, 255));
+                    g.FillRectangle(&topGl, 0, 0, W, 56);
                 }
-                FillRectC(g, C_ACCENT, 0, 0, W, 3);
-                // header: the start tile + shell name on the left, the account picture on the right
-                FillRectC(g, C_BG, 0, 3, W, MenuHdrH() - 3);
-                FillRectC(g, C_ACCENT, 12, 10, 30, 28);
-                { RECT u = Win7UserRect(); if (8200 == g_hotMenu) FillRectC(g, C_HOVER, u.left - 4, u.top - 4, u.right - u.left + 8, u.bottom - u.top + 8); }
-                { Pen p(ToColor(C_BORDER), 1.f); g.DrawLine(&p, 0.f, (REAL)(MenuHdrH() - 1), (REAL)W, (REAL)(MenuHdrH() - 1)); }
-                // column bodies
-                FillRectC(g, C_BORDER, Win7Split(), ColTop(), 1, Win7BodyH());
-                if (g_win7AllProg) {                           // expanded A-Z list in the left column
+                // Crisp white rounded left programs pane (iconic Win7 inner white sheet!)
+                int lpX = 7, lpY = ColTop() - 3, lpW = Win7Split() - 12, lpH = Win7BodyH() + 6;
+                FillRectRoundR(g, W7_WHITE, lpX, lpY, lpW, lpH, 5, 255);
+                StrokeRectRoundR(g, RGB(0x7A, 0x97, 0xB8), lpX, lpY, lpW, lpH, 5, 1.f, 220);
+
+                // Floating glass-framed User Portrait box at top-right
+                {
+                    RECT u = Win7UserRect();
+                    bool hot = (8200 == g_hotMenu);
+                    FillRectRoundR(g, hot ? RGB(0x4F, 0x82, 0xB8) : RGB(0x28, 0x42, 0x5E), u.left - 4, u.top - 4, u.right - u.left + 8, u.bottom - u.top + 8, 5, 235);
+                    StrokeRectRoundR(g, RGB(0xD6, 0xEB, 0xFF), u.left - 4, u.top - 4, u.right - u.left + 8, u.bottom - u.top + 8, 5, 1.2f, 210);
+                }
+
+                // Sky-blue Aero hover pill helper for left white pane
+                auto drawLeftHover = [&](RECT q) {
+                    int hx = q.left + 3, hy = q.top + 1, hw = q.right - q.left - 8, hh = q.bottom - q.top - 2;
+                    LinearGradientBrush hb(Point(hx, hy), Point(hx, hy + hh), ToColor(RGB(0xF2, 0xF8, 0xFF)), ToColor(RGB(0xD2, 0xE7, 0xFA)));
+                    GraphicsPath hp; RoundRectPath(hp, (REAL)hx, (REAL)hy, (REAL)hw, (REAL)hh, 4.f);
+                    g.FillPath(&hb, &hp);
+                    Pen hpRim(ToColor(RGB(0x7D, 0xA2, 0xCE)), 1.f);
+                    g.DrawPath(&hpRim, &hp);
+                };
+                if (g_win7AllProg) {
                     int vis = Win7VisIdle();
                     for (int v = 0; v < vis; ++v) {
                         int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
                         RECT q = Win7IdleRect(v);
-                        if (g_idleRows[vr].kind == IR_HEADER) { Pen p(ToColor(C_BORDER), 1.f); g.DrawLine(&p, (REAL)q.left, (REAL)q.top, (REAL)q.right, (REAL)q.top); }
-                        else if (5000 + vr == g_hotMenu) FillRectC(g, C_HOVER, q.left, q.top, q.right - q.left, q.bottom - q.top);
+                        if (g_idleRows[vr].kind == IR_HEADER) { Pen p(ToColor(RGB(0xD8, 0xE2, 0xEE)), 1.f); g.DrawLine(&p, (REAL)(q.left + 8), (REAL)q.top, (REAL)(q.right - 8), (REAL)q.top); }
+                        else if (5000 + vr == g_hotMenu) drawLeftHover(q);
                     }
-                } else {                                        // pinned programs + the All Programs expander
-                    for (int i = 0; i < Win7ProgVis(); ++i) if (8000 + i == g_hotMenu) { RECT q = Win7ProgRect(i); FillRectC(g, C_HOVER, q.left, q.top, q.right - q.left, q.bottom - q.top); }
-                    if (8100 == g_hotMenu) { RECT q = Win7AllProgRect(); FillRectC(g, C_HOVER, q.left, q.top, q.right - q.left, q.bottom - q.top); }
+                } else {
+                    for (int i = 0; i < Win7ProgVis(); ++i) if (8000 + i == g_hotMenu) drawLeftHover(Win7ProgRect(i));
+                    {
+                        RECT q = Win7AllProgRect();
+                        FillRectC(g, RGB(0xD9, 0xE3, 0xEE), q.left + 8, q.top - 1, q.right - q.left - 18, 1);
+                        if (8100 == g_hotMenu) drawLeftHover(q);
+                    }
                 }
-                for (int i = 0; i < nJump; ++i) if (7500 + i == g_hotMenu) { RECT q = Win7JumpRect(i); if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + Win7BodyH() + 2) FillRectC(g, C_HOVER, q.left, q.top, q.right - q.left, q.bottom - q.top); }
-                // 4.20.0: a thin scroll hint on the right edge of each column when its list is longer than the body
+                // Luminous translucent glass hover pill on right dark column
+                for (int i = 0; i < nJump; ++i) {
+                    if (7500 + i == g_hotMenu) {
+                        RECT q = Win7JumpRect(i);
+                        if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + Win7BodyH() + 2) {
+                            FillRectRoundR(g, RGB(0x7A, 0xBA, 0xF0), q.left + 3, q.top + 1, q.right - q.left - 8, q.bottom - q.top - 2, 4, 85);
+                            StrokeRectRoundR(g, RGB(0xC8, 0xE4, 0xFF), q.left + 3, q.top + 1, q.right - q.left - 8, q.bottom - q.top - 2, 4, 1.f, 150);
+                        }
+                    }
+                }
+                // Thin scroll hints
                 { int jv = Win7VisJumps();
                   if (nJump > jv) {
                       int trackH = Win7BodyH(), thumb = imax(24, trackH * jv / imax(1, nJump));
                       int ty = ColTop() + (trackH - thumb) * g_jumpTop / imax(1, nJump - jv);
-                      FillRectC(g, C_BORDER, W - 5, ColTop(), 3, trackH);
-                      FillRectC(g, C_MUTED, W - 5, ty, 3, thumb);
+                      FillRectC(g, RGB(0x30, 0x4C, 0x6A), W - 6, ColTop(), 3, trackH, 160);
+                      FillRectC(g, RGB(0xB8, 0xD6, 0xF2), W - 6, ty, 3, thumb, 220);
                   }
                   int pv = Win7ProgVis();
                   if (!g_win7AllProg && nApp > pv) {
                       int trackH = Win7BodyH() - MenuRowH(), thumb = imax(24, trackH * imax(1, pv) / imax(1, nApp));
-                      FillRectC(g, C_BORDER, Win7Split() - 5, ColTop(), 3, trackH);
-                      FillRectC(g, C_MUTED, Win7Split() - 5, ColTop(), 3, thumb);
+                      FillRectC(g, RGB(0xE2, 0xE8, 0xF0), Win7Split() - 10, ColTop(), 3, trackH);
+                      FillRectC(g, RGB(0x98, 0xAE, 0xC6), Win7Split() - 10, ColTop(), 3, thumb);
                   } }
-                // search field at the bottom, clear of the resize grip
-                FillRectC(g, C_CONTROL, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top);
-                { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, (INT)fr.left, (INT)fr.top, (INT)(fr.right - fr.left - 1), (INT)(fr.bottom - fr.top - 1)); }
-                { Pen p(ToColor(C_MUTED), 2.f); int cx = fr.left + 18, cy = (fr.top + fr.bottom) / 2 - 1;
-                  g.DrawEllipse(&p, cx - 6, cy - 6, 11, 11); g.DrawLine(&p, cx + 3, cy + 4, cx + 8, cy + 9); }
-                // footer
-                FillRectC(g, C_BG, 0, H - MenuFootH(), W, MenuFootH());
-                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }
-                for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); FillRectC(g, 2000 + i == g_hotMenu ? (i >= 2 ? RGB(0x7F,0x1D,0x1D) : C_HOVER) : C_CONTROL, q.left, q.top, q.right - q.left, q.bottom - q.top); }
+                // Classic white inset Win7 search field at the bottom
+                FillRectRoundR(g, W7_WHITE, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 3, 255);
+                StrokeRectRoundR(g, RGB(0x64, 0x82, 0xA4), fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 3, 1.f, 230);
+                { Pen p(ToColor(RGB(0x52, 0x72, 0x94)), 1.8f); int cx = fr.left + 17, cy = (fr.top + fr.bottom) / 2 - 1;
+                  g.DrawEllipse(&p, (INT)(cx - 5), (INT)(cy - 5), (INT)10, (INT)10); g.DrawLine(&p, (INT)(cx + 3), (INT)(cy + 3), (INT)(cx + 7), (INT)(cy + 7)); }
+                // Glossy dark Aero glass footer + beveled Aero power buttons
+                LinearGradientBrush ft(Point(0, H - MenuFootH()), Point(0, H), ToColor(RGB(0x1D, 0x32, 0x4A)), ToColor(RGB(0x0E, 0x1B, 0x2B)));
+                g.FillRectangle(&ft, 0, H - MenuFootH(), W, MenuFootH());
+                FillRectC(g, RGB(0x6C, 0x98, 0xC6), 0, H - MenuFootH(), W, 1, 130);
+                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectRoundR(g, RGB(0x70, 0xA8, 0xDF), fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top, 4, 110); }
+                for (int i = 0; i < 4; ++i) {
+                    RECT q = PowerRect(i); bool hot = (2000 + i == g_hotMenu);
+                    COLORREF ptTop = hot ? (i >= 2 ? RGB(0xB8, 0x3A, 0x32) : RGB(0x4E, 0x86, 0xBE)) : RGB(0x38, 0x56, 0x76);
+                    COLORREF ptBot = hot ? (i >= 2 ? RGB(0x78, 0x1D, 0x18) : RGB(0x28, 0x52, 0x82)) : RGB(0x1E, 0x33, 0x4A);
+                    LinearGradientBrush pb(Point(q.left, q.top), Point(q.left, q.bottom), ToColor(ptTop), ToColor(ptBot));
+                    GraphicsPath pp; RoundRectPath(pp, (REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top), 3.f);
+                    g.FillPath(&pb, &pp);
+                    StrokeRectRoundR(g, RGB(0x88, 0xB4, 0xDF), q.left, q.top, q.right - q.left, q.bottom - q.top, 3, 1.f, 180);
+                }
+                // Luminous Aero inner glass rim + dark outer frame
+                StrokeRectRoundR(g, RGB(0xC8, 0xE6, 0xFF), 1, 1, W - 2, H - 2, 7, 1.f, 145);
+                StrokeRectRoundR(g, RGB(0x10, 0x20, 0x32), 0, 0, W, H, 7, 1.f, 235);
             }
             // pass 2: icons (GDI)
             {
@@ -37213,104 +37494,145 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (!g_jumps[i].icon) g_jumps[i].icon = KindIcon(RK_FOLDER);
                     DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
                 }
-                { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? C_TEXT : C_MUTED, C_BG); }
-                { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, 7001 == g_hotMenu ? C_ACCENT : C_ACCENT, 2); }   // the Win7 layout is active: the glyph shows two columns
-                { RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? C_ACCENT : C_MUTED); }
-                { RECT u = Win7UserRect(); DrawUserGlyph(mem, u, C_MUTED, C_CONTROL, C_BORDER); }
+                { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? W7_RIGHT_TXT : W7_RIGHT_MUT, RGB(0x16, 0x26, 0x38)); }
+                { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, RGB(0x60, 0xCD, 0xFF), 2); }
+                { RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? RGB(0x60, 0xCD, 0xFF) : W7_RIGHT_MUT); }
+                { RECT u = Win7UserRect(); DrawUserGlyph(mem, u, RGB(0x36, 0x58, 0x80), RGB(0xE8, 0xF2, 0xFC), RGB(0x7A, 0xA8, 0xD6)); }
             }
             {   // pass 3: text
                 Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
                 wchar_t user[128] = L""; DWORD un = 128; GetUserNameW(user, &un);
-                DrawStartGlyph(g, 12, 10, 30, 28);
-                DrawTextC(g, L"StarDesktop", C_TEXT, RectF(52.f, 5.f, (REAL)(Win7UserRect().left - 60), 22.f), 12.f, true);
-                DrawTextC(g, std::wstring(user) + L"   v" + MS_VER_WSTR, C_MUTED, RectF(52.f, 26.f, (REAL)(Win7UserRect().left - 60), 18.f), 9.f);
+                PaintWin7AeroOrb(g, 10, 6, 36, 36, false);
+                DrawTextC(g, user, W7_RIGHT_TXT, RectF(54.f, 6.f, (REAL)(Win7UserRect().left - 64), 22.f), 11.5f, true);
+                DrawTextC(g, L"Windows 7 Aero  \u00B7  v" + std::wstring(MS_VER_WSTR), W7_RIGHT_MUT, RectF(54.f, 26.f, (REAL)(Win7UserRect().left - 64), 16.f), 8.5f);
                 if (g_win7AllProg) {
                     int vis = Win7VisIdle();
                     for (int v = 0; v < vis; ++v) {
                         int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
                         const IdleRow& row = g_idleRows[vr];
                         RECT q = Win7IdleRect(v);
-                        if (row.kind == IR_HEADER) DrawTextC(g, row.label, C_ACCENT, RectF((REAL)q.left + 10, (REAL)q.top, (REAL)(q.right - q.left) - 16, (REAL)MenuRowH()), 9.f, true);
-                        else DrawEntryRow(g, g_apps[row.appIdx], q, 5000 + vr == g_hotMenu);
+                        if (row.kind == IR_HEADER) DrawTextC(g, row.label, RGB(0x1E, 0x52, 0x8E), RectF((REAL)q.left + 12, (REAL)q.top, (REAL)(q.right - q.left) - 20, (REAL)MenuRowH()), 9.f, true);
+                        else DrawTextC(g, g_apps[row.appIdx].label, W7_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.f);
                     }
                 } else {
-                    for (int i = 0; i < Win7ProgVis(); ++i) { RECT q = Win7ProgRect(i); DrawTextC(g, g_apps[i].label, C_TEXT, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f); }
+                    for (int i = 0; i < Win7ProgVis(); ++i) { RECT q = Win7ProgRect(i); DrawTextC(g, g_apps[i].label, W7_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.f); }
                     { RECT q = Win7AllProgRect();
-                      DrawTextC(g, L"All Programs", C_TEXT, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f, true);
-                      DrawTextC(g, L"\uE76B", C_MUTED, RectF((REAL)(q.right - 22), (REAL)q.top, 18, (REAL)MenuRowH()), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets"); }
+                      DrawTextC(g, L"All Programs", W7_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.f, true);
+                      DrawTextC(g, L"\uE76C", RGB(0x28, 0x5E, 0x98), RectF((REAL)(q.right - 26), (REAL)q.top, 18, (REAL)MenuRowH()), 9.f, false, StringAlignmentCenter); }
                 }
                 for (int i = 0; i < nJump; ++i) {
                     RECT q = Win7JumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + Win7BodyH()) continue;
-                    DrawTextC(g, g_jumps[i].label, C_TEXT, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f);
-                    DrawTextC(g, L"\uE76C", C_MUTED, RectF((REAL)(q.right - 22), (REAL)q.top, 18, (REAL)MenuRowH()), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                    DrawTextC(g, g_jumps[i].label, W7_RIGHT_TXT, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.f);
+                    DrawTextC(g, L"\uE76C", W7_RIGHT_MUT, RectF((REAL)(q.right - 22), (REAL)q.top, 18, (REAL)MenuRowH()), 8.5f, false, StringAlignmentCenter);
                 }
-                for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); DrawTextC(g, g_power[i].label, C_TEXT, RectF((REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top)), 10, false, StringAlignmentCenter); }
-                DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, C_MUTED);   // 4.17.0: resize handle
+                for (int i = 0; i < 4; ++i) { RECT q = PowerRect(i); DrawTextC(g, g_power[i].label, W7_RIGHT_TXT, RectF((REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top)), 9.5f, false, StringAlignmentCenter); }
+                DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, W7_RIGHT_MUT);
             }
             BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
             /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
-        if (g_xp && !g_launch && !showRes) {                                   // 4.42.0: the Windows XP two-column start menu
+        if (g_xp && !g_launch && !showRes) {                                   // 4.42.0/4.86.0: Authentic Windows XP Luna Start Menu (Blue / Olive / Silver)
             int W = r.right, H = r.bottom;
             int nJump = (int)g_jumps.size();
             if (g_jumpTop > imax(0, nJump - XpVisJumps())) g_jumpTop = imax(0, nJump - XpVisJumps());
-            const COLORREF XP_HDR_TOP = RGB(0x2E, 0x5C, 0xB8), XP_HDR_BOT = RGB(0x1B, 0x39, 0x8F);
-            const COLORREF XP_L_TOP = RGB(0xF0, 0xF6, 0xFD), XP_L_BOT = RGB(0xC9, 0xDA, 0xF2);
-            const COLORREF XP_R_TOP = RGB(0xD6, 0xE4, 0xF7), XP_R_BOT = RGB(0xAE, 0xC6, 0xE8);
-            const COLORREF XP_HOT = RGB(0x2F, 0x63, 0xC8), XP_LINE = RGB(0x8F, 0xAC, 0xDC);
-            const COLORREF XP_INK = RGB(0x10, 0x18, 0x30);
-            {   // pass 1: the Luna blue header, the two columns, hover rows, the green pill, the footer
+            bool isOlive  = (g_barSkin == 3);
+            bool isSilver = (g_barSkin == 2);
+            const COLORREF XP_HDR_TOP = isOlive ? RGB(0xA4, 0xB8, 0x72) : (isSilver ? RGB(0xC2, 0xC6, 0xD2) : RGB(0x2A, 0x72, 0xDE));
+            const COLORREF XP_HDR_MID = isOlive ? RGB(0x83, 0x9C, 0x4E) : (isSilver ? RGB(0x96, 0x9B, 0xAB) : RGB(0x16, 0x58, 0xC4));
+            const COLORREF XP_HDR_BOT = isOlive ? RGB(0x69, 0x82, 0x3A) : (isSilver ? RGB(0x78, 0x7D, 0x8E) : RGB(0x13, 0x42, 0xA6));
+            const COLORREF XP_L_BG    = RGB(0xFF, 0xFF, 0xFF);
+            const COLORREF XP_R_BG    = isOlive ? RGB(0xEB, 0xF0, 0xDD) : (isSilver ? RGB(0xE8, 0xEA, 0xF0) : RGB(0xD3, 0xE5, 0xFA));
+            const COLORREF XP_HOT     = isOlive ? RGB(0x88, 0xA0, 0x50) : (isSilver ? RGB(0x6E, 0x78, 0x90) : RGB(0x31, 0x6A, 0xC5));
+            const COLORREF XP_LINE    = isOlive ? RGB(0xB2, 0xC2, 0x90) : (isSilver ? RGB(0xB4, 0xB8, 0xC6) : RGB(0x95, 0xBD, 0xED));
+            const COLORREF XP_INK     = RGB(0x18, 0x1E, 0x28);
+            const COLORREF XP_NAVY    = isOlive ? RGB(0x2F, 0x3F, 0x16) : (isSilver ? RGB(0x22, 0x26, 0x36) : RGB(0x0A, 0x24, 0x6A));
+            {   // pass 1: glossy rounded-top Luna header, orange accent divider, pure white left pane, pastel right pane, green All Programs, Luna footer
                 Graphics g(mem);
                 g.SetSmoothingMode(SmoothingModeAntiAlias);
-                LinearGradientBrush hd(Point(0, 0), Point(0, MenuHdrH()), ToColor(XP_HDR_TOP), ToColor(XP_HDR_BOT));
+                // Glossy 3-stop Luna header
+                Color hStops[3] = { ToColor(XP_HDR_TOP), ToColor(XP_HDR_MID), ToColor(XP_HDR_BOT) };
+                REAL hPos[3] = { 0.f, 0.48f, 1.f };
+                LinearGradientBrush hd(Point(0, 0), Point(0, MenuHdrH()), hStops[0], hStops[2]);
+                hd.SetInterpolationColors(hStops, hPos, 3);
                 g.FillRectangle(&hd, 0, 0, W, MenuHdrH());
-                { RECT u = XpUserRect(); if (8200 == g_hotMenu) { SolidBrush hb(ToColor(Mix(XP_HDR_TOP, RGB(255, 255, 255), 35))); g.FillRectangle(&hb, (INT)(u.left - 3), (INT)(u.top - 3), (INT)(u.right - u.left + 6), (INT)(u.bottom - u.top + 6)); } }
-                FillRectC(g, XP_HDR_BOT, 0, MenuHdrH() - 1, W, 1);
-                LinearGradientBrush lc(Point(0, ColTop()), Point(0, ColTop() + XpBodyH()), ToColor(XP_L_TOP), ToColor(XP_L_BOT));
-                g.FillRectangle(&lc, 0, ColTop(), XpSplit(), XpBodyH());
-                LinearGradientBrush rc(Point(0, ColTop()), Point(0, ColTop() + XpBodyH()), ToColor(XP_R_TOP), ToColor(XP_R_BOT));
-                g.FillRectangle(&rc, XpSplit(), ColTop(), W - XpSplit(), XpBodyH());
-                FillRectC(g, XP_LINE, XpSplit(), ColTop(), 1, XpBodyH());
+                // Soft top gloss streak across Luna header
+                LinearGradientBrush hGl(Point(0, 0), Point(0, MenuHdrH() / 2), Color(95, 255, 255, 255), Color(0, 255, 255, 255));
+                g.FillRectangle(&hGl, 0, 0, W, MenuHdrH() / 2);
+                // 3D white-framed User Avatar box
+                {
+                    RECT u = XpUserRect();
+                    bool hot = (8200 == g_hotMenu);
+                    FillRectRoundR(g, hot ? RGB(0xFF, 0xF3, 0xC8) : RGB(0xFF, 0xFF, 0xFF), u.left - 3, u.top - 3, u.right - u.left + 6, u.bottom - u.top + 6, 4, 255);
+                    StrokeRectRoundR(g, XP_HDR_BOT, u.left - 3, u.top - 3, u.right - u.left + 6, u.bottom - u.top + 6, 4, 1.f, 220);
+                }
+                // Iconic Windows XP orange/gold 2px divider strip right under the header!
+                LinearGradientBrush og(Point(0, MenuHdrH() - 2), Point(W, MenuHdrH() - 2), ToColor(RGB(0xE0, 0x86, 0x00)), ToColor(RGB(0xFF, 0xD2, 0x68)));
+                g.FillRectangle(&og, 0, MenuHdrH() - 2, W, 2);
+                // Left pure white programs pane & right pastel Luna system places pane
+                FillRectC(g, XP_L_BG, 0, ColTop() - 8, XpSplit(), XpBodyH() + 16);
+                FillRectC(g, XP_R_BG, XpSplit(), ColTop() - 8, W - XpSplit(), XpBodyH() + 16);
+                FillRectC(g, XP_LINE, XpSplit(), ColTop() - 8, 1, XpBodyH() + 16);
                 auto hotRow = [&](RECT q, bool hot, bool sel) {
-                    if (sel) { FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top); Pen p(ToColor(RGB(255, 255, 255), 130), 1.f); g.DrawRectangle(&p, (INT)q.left, (INT)q.top, (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1)); }
-                    else if (hot) FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 160);
+                    if (sel || hot) FillRectRoundR(g, XP_HOT, q.left + 3, q.top + 1, q.right - q.left - 6, q.bottom - q.top - 2, 3, sel ? 255 : 230);
                 };
                 if (g_win7AllProg) {
                     int vis = XpVisIdle();
                     for (int v = 0; v < vis; ++v) {
                         int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
                         RECT q = XpIdleRect(v);
-                        if (g_idleRows[vr].kind == IR_HEADER) { Pen p(ToColor(XP_LINE), 1.f); g.DrawLine(&p, (REAL)q.left + 4, (REAL)q.top, (REAL)q.right - 4, (REAL)q.top); }
+                        if (g_idleRows[vr].kind == IR_HEADER) { Pen p(ToColor(XP_LINE), 1.f); g.DrawLine(&p, (REAL)(q.left + 6), (REAL)q.top, (REAL)(q.right - 6), (REAL)q.top); }
                         else hotRow(q, 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel);
                     }
                 } else {
                     for (int i = 0; i < XpPinnedVis(); ++i) hotRow(XpProgRect(i), 8000 + i == g_hotMenu, false);
-                    FillRectC(g, XP_LINE, 6, ColTop() + XpPinnedVis() * MenuRowH() + MenuRowH() / 2, XpSplit() - 14, 1);   // the separator XP drew under the pinned programs
+                    // Subtle fading XP separator line between pinned and recently used programs
+                    LinearGradientBrush sep(Point(10, 0), Point(XpSplit() - 10, 0), Color(20, 150, 175, 210), Color(210, 150, 175, 210));
+                    g.FillRectangle(&sep, 10, ColTop() + XpPinnedVis() * MenuRowH() + MenuRowH() / 2, XpSplit() - 24, 1);
                     for (int i = 0; i < imin(XpRecentCount(), 5); ++i) {
                         int vr = g_idleRecFirst + i;
                         if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) hotRow(XpRecentRect(i), 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel);
                     }
-                    { RECT q = XpAllProgRect();                                        // the green All Programs pill
-                      bool hot = 8100 == g_hotMenu;
-                      RECT pill = { q.left + 4, q.top + 2, q.right - 4, q.bottom - 2 };
-                      LinearGradientBrush pg(Point(0, pill.top), Point(0, pill.bottom), ToColor(hot ? Lighten(RGB(0x9B, 0xD1, 0x76)) : RGB(0x9B, 0xD1, 0x76)), ToColor(hot ? Lighten(RGB(0x54, 0x96, 0x3C)) : RGB(0x54, 0x96, 0x3C)));
-                      g.FillRectangle(&pg, (INT)(pill.left), (INT)(pill.top), (INT)(pill.right - pill.left), (INT)(pill.bottom - pill.top));
-                      Pen rim(ToColor(RGB(0x2E, 0x5C, 0x24)), 1.f);
-                      g.DrawRectangle(&rim, (INT)(pill.left), (INT)(pill.top), (INT)(pill.right - pill.left - 1), (INT)(pill.bottom - pill.top - 1)); }
+                    // Authentic XP "All Programs" row with iconic green circular right-arrow badge!
+                    {
+                        RECT q = XpAllProgRect();
+                        bool hot = (8100 == g_hotMenu);
+                        FillRectC(g, RGB(0xD5, 0xDF, 0xEC), q.left + 8, q.top - 2, q.right - q.left - 16, 1);
+                        if (hot) FillRectRoundR(g, XP_HOT, q.left + 3, q.top + 1, q.right - q.left - 6, q.bottom - q.top - 2, 3, 235);
+                        int bx = q.right - 30, by = q.top + (q.bottom - q.top - 20) / 2;
+                        LinearGradientBrush gb(Point(bx, by), Point(bx, by + 20), ToColor(RGB(0x6E, 0xD2, 0x56)), ToColor(RGB(0x2B, 0x8F, 0x24)));
+                        g.FillEllipse(&gb, bx, by, 20, 20);
+                        Pen gr(ToColor(RGB(0x1D, 0x62, 0x18)), 1.f);
+                        g.DrawEllipse(&gr, bx, by, 20, 20);
+                        PointF tri[3] = { { (REAL)(bx + 8), (REAL)(by + 5) }, { (REAL)(bx + 15), (REAL)(by + 10) }, { (REAL)(bx + 8), (REAL)(by + 15) } };
+                        SolidBrush tw(Color(255, 255, 255, 255));
+                        g.FillPolygon(&tw, tri, 3);
+                    }
                 }
-                for (int i = 0; i < nJump; ++i) if (7500 + i == g_hotMenu) { RECT q = XpJumpRect(i); if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + XpBodyH() + 2) FillRectC(g, XP_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 160); }
-                LinearGradientBrush ft(Point(0, H - MenuFootH()), Point(0, H), ToColor(XP_L_BOT), ToColor(XP_R_BOT));
+                for (int i = 0; i < nJump; ++i) if (7500 + i == g_hotMenu) { RECT q = XpJumpRect(i); if (q.top >= ColTop() - 2 && q.bottom <= ColTop() + XpBodyH() + 2) FillRectRoundR(g, XP_HOT, q.left + 3, q.top + 1, q.right - q.left - 6, q.bottom - q.top - 2, 3, 230); }
+                // Glossy Luna blue/olive/silver footer matching the header!
+                LinearGradientBrush ft(Point(0, H - MenuFootH()), Point(0, H), ToColor(XP_HDR_TOP), ToColor(XP_HDR_BOT));
                 g.FillRectangle(&ft, 0, H - MenuFootH(), W, MenuFootH());
-                FillRectC(g, XP_LINE, 0, H - MenuFootH(), W, 1);
-                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }
-                for (int i = 0; i < 2; ++i) {                                          // Log Off / Turn Off, the XP way
+                FillRectC(g, RGB(0xFF, 0xFF, 0xFF), 0, H - MenuFootH(), W, 1, 95);
+                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectRoundR(g, RGB(0xFF, 0xFF, 0xFF), fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top, 4, 65); }
+                // Iconic amber Log Off + crimson Turn Off icon buttons
+                for (int i = 0; i < 2; ++i) {
                     RECT q = XpPowerRect(i);
                     bool hot = (i == 0 ? 2001 : 2003) == g_hotMenu;
-                    FillRectC(g, hot ? (i == 0 ? RGB(0xF7, 0xC4, 0x74) : RGB(0xF0, 0xA0, 0x90)) : RGB(0xE9, 0xF1, 0xFB), q.left, q.top, q.right - q.left, q.bottom - q.top);
-                    Pen pe(ToColor(hot ? (i == 0 ? RGB(0xB0, 0x74, 0x18) : RGB(0x9E, 0x3A, 0x28)) : XP_LINE), 1.f);
-                    g.DrawRectangle(&pe, (INT)(q.left), (INT)(q.top), (INT)(q.right - q.left - 1), (INT)(q.bottom - q.top - 1));
+                    if (hot) FillRectRoundR(g, RGB(0xFF, 0xFF, 0xFF), q.left, q.top, q.right - q.left, q.bottom - q.top, 4, 60);
+                    int ix = q.left + 4, iy = q.top + (q.bottom - q.top - 22) / 2;
+                    COLORREF icTop = (i == 0) ? RGB(0xFF, 0xCE, 0x48) : RGB(0xF0, 0x58, 0x42);
+                    COLORREF icBot = (i == 0) ? RGB(0xD8, 0x86, 0x0C) : RGB(0xB8, 0x22, 0x14);
+                    LinearGradientBrush ib(Point(ix, iy), Point(ix, iy + 22), ToColor(icTop), ToColor(icBot));
+                    GraphicsPath ip; RoundRectPath(ip, (REAL)ix, (REAL)iy, 22.f, 22.f, 4.f);
+                    g.FillPath(&ib, &ip);
+                    Pen ipRim(Color(210, 255, 255, 255), 1.f);
+                    g.DrawPath(&ipRim, &ip);
+                    DrawVectorGlyph(g, i == 0 ? 0xE72E : 0xE7E8, RGB(255, 255, 255), RectF((REAL)ix, (REAL)iy, 22.f, 22.f), 10.f);
                 }
+                // Crisp outer Luna border
+                Pen outPen(ToColor(XP_HDR_BOT), 2.f);
+                g.DrawRectangle(&outPen, 0, 0, W - 1, H - 1);
             }
             // pass 2: icons (GDI)
             {
@@ -37350,17 +37672,18 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (!g_jumps[i].icon) g_jumps[i].icon = KindIcon(RK_FOLDER);
                     DrawIconEx(mem, q.left + 8, q.top + (MenuRowH() - 24) / 2, g_jumps[i].icon, 24, 24, 0, nullptr, DI_NORMAL);
                 }
-                { RECT u = XpUserRect(); DrawUserGlyph(mem, u, RGB(0xC9, 0xDA, 0xF2), RGB(0xEA, 0xF1, 0xFB), XP_HDR_BOT); }
-                { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? XP_HDR_BOT : RGB(0x40, 0x50, 0x70), XP_L_BOT); }
-                { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, 7001 == g_hotMenu ? XP_HDR_BOT : RGB(0x40, 0x50, 0x70), 2); }
-                { RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? XP_HDR_BOT : RGB(0x40, 0x50, 0x70)); }
+                { RECT u = XpUserRect(); DrawUserGlyph(mem, u, RGB(0x2A, 0x62, 0xB8), RGB(0xE8, 0xF1, 0xFC), RGB(0x98, 0xB6, 0xDC)); }
+                { RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, RGB(255, 255, 255), XP_HDR_BOT); }
+                { RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, RGB(255, 255, 255), 2); }
+                { RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, RGB(255, 255, 255)); }
             }
             {   // pass 3: text
                 Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
                 wchar_t user[128] = L""; DWORD un = 128; GetUserNameW(user, &un);
-                DrawTextC(g, user, RGB(255, 255, 255), RectF((REAL)(XpUserRect().right + 12), 8.f, (REAL)(W - XpUserRect().right - 24), (REAL)MenuHdrH()), 13.f, true);
-                auto rowText = [&](const std::wstring& s, RECT q, bool hot, bool sel) {
-                    DrawTextC(g, s, (hot || sel) ? RGB(255, 255, 255) : XP_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f);
+                DrawTextC(g, user, RGB(0x0B, 0x22, 0x54), RectF((REAL)(XpUserRect().right + 13), 9.f, (REAL)(W - XpUserRect().right - 24), (REAL)MenuHdrH() - 10.f), 13.f, true);
+                DrawTextC(g, user, RGB(255, 255, 255), RectF((REAL)(XpUserRect().right + 12), 8.f, (REAL)(W - XpUserRect().right - 24), (REAL)MenuHdrH() - 10.f), 13.f, true);
+                auto rowText = [&](const std::wstring& s, RECT q, bool hot, bool sel, bool bold = false) {
+                    DrawTextC(g, s, (hot || sel) ? RGB(255, 255, 255) : XP_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.f, bold);
                 };
                 if (g_win7AllProg) {
                     int vis = XpVisIdle();
@@ -37368,25 +37691,25 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                         int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
                         const IdleRow& row = g_idleRows[vr];
                         RECT q = XpIdleRect(v);
-                        if (row.kind == IR_HEADER) DrawTextC(g, row.label, RGB(0x40, 0x58, 0x98), RectF((REAL)q.left + 10, (REAL)q.top, (REAL)(q.right - q.left) - 16, (REAL)MenuRowH()), 9.f, true);
+                        if (row.kind == IR_HEADER) DrawTextC(g, row.label, XP_NAVY, RectF((REAL)q.left + 10, (REAL)q.top, (REAL)(q.right - q.left) - 16, (REAL)MenuRowH()), 9.f, true);
                         else rowText(g_apps[row.appIdx].label, q, 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel);
                     }
                 } else {
-                    for (int i = 0; i < XpPinnedVis(); ++i) { RECT q = XpProgRect(i); rowText(g_apps[i].label, q, 8000 + i == g_hotMenu, false); }
+                    for (int i = 0; i < XpPinnedVis(); ++i) { RECT q = XpProgRect(i); rowText(g_apps[i].label, q, 8000 + i == g_hotMenu, false, i < 2); }
                     for (int i = 0; i < imin(XpRecentCount(), 5); ++i) {
                         int vr = g_idleRecFirst + i;
                         if (vr >= 0 && vr < (int)g_idleRows.size() && g_idleRows[vr].kind == IR_APP) { RECT q = XpRecentRect(i); rowText(g_apps[g_idleRows[vr].appIdx].label, q, 5000 + vr == g_hotMenu, 5000 + vr == g_idleSel); }
                     }
                     { RECT q = XpAllProgRect();
-                      DrawTextC(g, L"All Programs", RGB(255, 255, 255), RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f, true);
-                      DrawTextC(g, L"\uE76B", RGB(255, 255, 255), RectF((REAL)(q.right - 22), (REAL)q.top, 18, (REAL)MenuRowH()), 9.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets"); }
+                      bool hot = (8100 == g_hotMenu);
+                      DrawTextC(g, L"All Programs", hot ? RGB(255, 255, 255) : XP_INK, RectF((REAL)q.left + 12, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.f, true, StringAlignmentFar); }
                 }
                 for (int i = 0; i < nJump; ++i) {
                     RECT q = XpJumpRect(i); if (q.top < ColTop() || q.bottom > ColTop() + XpBodyH()) continue;
-                    DrawTextC(g, g_jumps[i].label, 7500 + i == g_hotMenu ? RGB(255, 255, 255) : XP_INK, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.5f);
+                    DrawTextC(g, g_jumps[i].label, 7500 + i == g_hotMenu ? RGB(255, 255, 255) : XP_NAVY, RectF((REAL)q.left + 40, (REAL)q.top, (REAL)(q.right - q.left) - 48, (REAL)MenuRowH()), 10.f, i < 4);
                 }
                 const wchar_t* xpBtn[2] = { L"Log Off", L"Turn Off" };
-                for (int i = 0; i < 2; ++i) { RECT q = XpPowerRect(i); DrawTextC(g, xpBtn[i], XP_INK, RectF((REAL)q.left, (REAL)q.top, (REAL)(q.right - q.left), (REAL)(q.bottom - q.top)), 10, false, StringAlignmentCenter); }
+                for (int i = 0; i < 2; ++i) { RECT q = XpPowerRect(i); DrawTextC(g, xpBtn[i], RGB(255, 255, 255), RectF((REAL)(q.left + 28), (REAL)q.top, (REAL)(q.right - q.left - 30), (REAL)(q.bottom - q.top)), 9.5f, false, StringAlignmentNear); }
                 DrawGrip(mem, MenuBaseW() - GRIP, MenuHeight() - MenuFootH() - GRIP, GRIP, XP_LINE);
             }
             { wchar_t shotp[MAX_PATH] = {}; if (GetEnvironmentVariableW(L"ST_MENUXP_SHOT", shotp, MAX_PATH) && shotp[0]) {   // ST_MENUXP_SHOT=<file.png>: a picture for eyeballing
@@ -37496,107 +37819,170 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
             /* BackBuf reused */
             EndPaint(h, &ps); return 0;
         }
-        if (g_win11 && !g_launch && !showRes) { // 4.45.0: the Windows 11 centered start menu
+        if (g_win11 && !g_launch && !showRes) { // 4.45.0/4.86.0: Authentic Windows 11 Mica Fluent Start Menu
             int W = r.right, H = r.bottom;
             bool light = ShellIsLight();
-            COLORREF W11_BG = light ? RGB(0xFA, 0xFA, 0xFA) : RGB(0x20, 0x20, 0x20);
-            COLORREF W11_CARD = light ? RGB(0xEE, 0xEE, 0xF2) : RGB(0x2B, 0x2B, 0x2B);
-            COLORREF W11_HOT = light ? RGB(0xDF, 0xE2, 0xE8) : RGB(0x38, 0x38, 0x38);
-            COLORREF W11_TXT = light ? RGB(0x1F, 0x1F, 0x1F) : RGB(0xF3, 0xF3, 0xF3);
-            COLORREF W11_MUT = light ? RGB(0x6A, 0x70, 0x7A) : RGB(0x9A, 0xA2, 0xAE);
-            COLORREF W11_EDGE = light ? RGB(0xD4, 0xD6, 0xDC) : RGB(0x3E, 0x3E, 0x42);
-            { // pass 1: background, search pill, pinned & recommended headers, footer
+            COLORREF W11_BG   = light ? RGB(0xF6, 0xF7, 0xFB) : RGB(0x20, 0x22, 0x28);
+            COLORREF W11_CARD = light ? RGB(0xEC, 0xEF, 0xF5) : RGB(0x19, 0x1B, 0x20);
+            COLORREF W11_PILL = light ? RGB(0xFF, 0xFF, 0xFF) : RGB(0x2A, 0x2D, 0x35);
+            COLORREF W11_HOT  = light ? RGB(0xE2, 0xE7, 0xF0) : RGB(0x34, 0x38, 0x42);
+            COLORREF W11_TXT  = light ? RGB(0x1A, 0x1C, 0x20) : RGB(0xF5, 0xF6, 0xFA);
+            COLORREF W11_MUT  = light ? RGB(0x5E, 0x66, 0x74) : RGB(0x9C, 0xA4, 0xB4);
+            COLORREF W11_EDGE = light ? RGB(0xD4, 0xD9, 0xE2) : RGB(0x3A, 0x3E, 0x48);
+            { // pass 1: Mica rounded surface, search pill, All apps button, hover cards, footer
                 Graphics g(mem);
                 g.SetSmoothingMode(SmoothingModeAntiAlias);
-                FillRectRound(g, W11_BG, 0, 0, W, H, 255);
-                Pen borderPen(ToColor(W11_EDGE), 1.f);
-                GraphicsPath bp; RoundRectPath(bp, 0.5f, 0.5f, (REAL)W - 1.f, (REAL)H - 1.f, 8.f);
-                g.DrawPath(&borderPen, &bp);
+                // Clean 10px rounded Mica card (fixes the old giant-oval FillRectRound bug!)
+                FillRectRoundR(g, W11_BG, 0, 0, W, H, 10, 255);
+                // Subtle Mica top-edge light bloom
+                LinearGradientBrush micaTop(Point(0, 0), Point(0, 72), Color(light ? 120 : 22, 255, 255, 255), Color(0, 255, 255, 255));
+                g.FillRectangle(&micaTop, 1, 1, W - 2, 70);
 
+                // Search pill with Fluent bottom accent hairline
                 RECT fr = Win11FieldRect();
-                FillRectRound(g, W11_CARD, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 255);
-                GraphicsPath sp; RoundRectPath(sp, (REAL)fr.left, (REAL)fr.top, (REAL)(fr.right - fr.left), (REAL)(fr.bottom - fr.top), 6.f);
-                g.DrawPath(&borderPen, &sp);
+                FillRectRoundR(g, W11_PILL, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 16, 255);
+                StrokeRectRoundR(g, W11_EDGE, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 16, 1.f, 220);
+                FillRectRoundR(g, C_ACCENT, fr.left + 14, fr.bottom - 2, (fr.right - fr.left) - 28, 2, 1, 220);
 
-                int nApp = imin(18, (int)g_apps.size());
-                for (int i = 0; i < nApp; ++i) {
-                    if (8000 + i == g_hotMenu) {
-                        RECT q = Win11PinRect(i);
-                        FillRectRound(g, W11_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 200);
+                // "All apps >" / "< Back" pill button
+                RECT ar = { W - 118, 56, W - 28, 82 };
+                FillRectRoundR(g, 8100 == g_hotMenu ? W11_HOT : W11_PILL, ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top, 5, 255);
+                StrokeRectRoundR(g, W11_EDGE, ar.left, ar.top, ar.right - ar.left, ar.bottom - ar.top, 5, 1.f, 200);
+
+                if (g_win7AllProg) {
+                    int vis = Win11VisAllApps();
+                    for (int v = 0; v < vis; ++v) {
+                        int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                        RECT q = Win11AllAppsRect(v);
+                        if (g_idleRows[vr].kind == IR_APP && 5000 + vr == g_hotMenu)
+                            FillRectRoundR(g, W11_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 6, 240);
+                    }
+                    // Thin scrollbar for All apps list
+                    int total = (int)g_idleRows.size();
+                    if (total > vis) {
+                        int trackY = 92, trackH = H - WIN11_FOOT - 102;
+                        int thumb = imax(24, trackH * vis / imax(1, total));
+                        int ty = trackY + (trackH - thumb) * g_idleTop / imax(1, total - vis);
+                        FillRectRoundR(g, W11_EDGE, W - 14, trackY, 4, trackH, 2, 120);
+                        FillRectRoundR(g, W11_MUT, W - 14, ty, 4, thumb, 2, 220);
+                    }
+                } else {
+                    int nApp = imin(18, (int)g_apps.size());
+                    for (int i = 0; i < nApp; ++i) {
+                        if (8000 + i == g_hotMenu) {
+                            RECT q = Win11PinRect(i);
+                            FillRectRoundR(g, W11_HOT, q.left + 2, q.top + 2, q.right - q.left - 4, q.bottom - q.top - 4, 6, 240);
+                        }
+                    }
+                    int nRec = imin(6, (int)g_jumps.size());
+                    for (int i = 0; i < nRec; ++i) {
+                        if (7500 + i == g_hotMenu) {
+                            RECT q = Win11RecRect(i);
+                            FillRectRoundR(g, W11_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 6, 240);
+                        }
                     }
                 }
-                int nRec = imin(6, (int)g_jumps.size());
-                for (int i = 0; i < nRec; ++i) {
-                    if (7500 + i == g_hotMenu) {
-                        RECT q = Win11RecRect(i);
-                        FillRectRound(g, W11_HOT, q.left, q.top, q.right - q.left, q.bottom - q.top, 200);
-                    }
-                }
+
+                // Bottom footer bar (only bottom corners rounded!)
                 int footY = H - WIN11_FOOT;
-                FillRectRound(g, W11_CARD, 0, footY, W, WIN11_FOOT, 255);
-                g.DrawLine(&borderPen, 0.f, (REAL)footY, (REAL)W, (REAL)footY);
+                FillRectRoundHalf(g, W11_CARD, 0, footY, W, WIN11_FOOT, 10, false, 255);
+                FillRectC(g, W11_EDGE, 0, footY, W, 1, 200);
 
                 RECT ur = Win11UserRect();
-                if (8200 == g_hotMenu) FillRectRound(g, W11_HOT, ur.left - 4, ur.top - 2, ur.right - ur.left + 8, ur.bottom - ur.top + 4, 200);
-
+                if (8200 == g_hotMenu) FillRectRoundR(g, W11_HOT, ur.left - 4, ur.top - 2, ur.right - ur.left + 8, ur.bottom - ur.top + 4, 6, 230);
                 RECT pr = Win11PowerRect();
-                if (2000 == g_hotMenu) FillRectRound(g, W11_HOT, pr.left - 4, pr.top - 2, pr.right - pr.left + 8, pr.bottom - pr.top + 4, 200);
+                if (2000 == g_hotMenu) FillRectRoundR(g, W11_HOT, pr.left - 4, pr.top - 2, pr.right - pr.left + 8, pr.bottom - pr.top + 4, 6, 230);
+
+                // Clean outer Fluent border
+                StrokeRectRoundR(g, W11_EDGE, 0, 0, W, H, 10, 1.f, 235);
             }
             { // pass 2: icons (GDI)
-                int nApp = imin(18, (int)g_apps.size());
-                for (int i = 0; i < nApp; ++i) {
-                    HICON ic = g_apps[i].icon;
-                    if (!ic && !g_apps[i].path.empty()) ic = g_apps[i].icon = IconForPath(g_apps[i].path, true);
-                    if (!ic) ic = KindIcon(RK_APP);
-                    if (ic) {
-                        RECT q = Win11PinRect(i);
-                        int ix = q.left + (q.right - q.left - 32) / 2, iy = q.top + 6;
-                        DrawIconEx(mem, ix, iy, ic, 32, 32, 0, nullptr, DI_NORMAL);
+                if (g_win7AllProg) {
+                    int vis = Win11VisAllApps();
+                    for (int v = 0; v < vis; ++v) {
+                        int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                        if (g_idleRows[vr].kind == IR_APP) {
+                            int ai = g_idleRows[vr].appIdx;
+                            if (!g_apps[ai].icon && !g_apps[ai].path.empty()) g_apps[ai].icon = IconForPath(g_apps[ai].path, true);
+                            if (!g_apps[ai].icon) g_apps[ai].icon = KindIcon(RK_APP);
+                            RECT q = Win11AllAppsRect(v);
+                            DrawIconEx(mem, q.left + 10, q.top + 4, g_apps[ai].icon, 24, 24, 0, nullptr, DI_NORMAL);
+                        }
                     }
-                }
-                int nRec = imin(6, (int)g_jumps.size());
-                for (int i = 0; i < nRec; ++i) {
-                    HICON ic = g_jumps[i].icon;
-                    if (!ic && !g_jumps[i].target.empty()) ic = g_jumps[i].icon = IconForPath(g_jumps[i].target, true);
-                    if (!ic) ic = KindIcon(RK_FOLDER);
-                    if (ic) {
-                        RECT q = Win11RecRect(i);
-                        DrawIconEx(mem, q.left + 8, q.top + (WIN11_ROW - 24) / 2, ic, 24, 24, 0, nullptr, DI_NORMAL);
+                } else {
+                    int nApp = imin(18, (int)g_apps.size());
+                    for (int i = 0; i < nApp; ++i) {
+                        HICON ic = g_apps[i].icon;
+                        if (!ic && !g_apps[i].path.empty()) ic = g_apps[i].icon = IconForPath(g_apps[i].path, true);
+                        if (!ic) ic = KindIcon(RK_APP);
+                        if (ic) {
+                            RECT q = Win11PinRect(i);
+                            int ix = q.left + (q.right - q.left - 32) / 2, iy = q.top + 7;
+                            DrawIconEx(mem, ix, iy, ic, 32, 32, 0, nullptr, DI_NORMAL);
+                        }
+                    }
+                    int nRec = imin(6, (int)g_jumps.size());
+                    for (int i = 0; i < nRec; ++i) {
+                        HICON ic = g_jumps[i].icon;
+                        if (!ic && !g_jumps[i].target.empty()) ic = g_jumps[i].icon = IconForPath(g_jumps[i].target, true);
+                        if (!ic) ic = KindIcon(RK_FOLDER);
+                        if (ic) {
+                            RECT q = Win11RecRect(i);
+                            DrawIconEx(mem, q.left + 8, q.top + (WIN11_ROW - 24) / 2, ic, 24, 24, 0, nullptr, DI_NORMAL);
+                        }
                     }
                 }
                 RECT ur = Win11UserRect();
                 DrawUserGlyph(mem, ur, W11_MUT, W11_HOT, W11_EDGE);
             }
-            { // pass 3: text
+            { // pass 3: crisp text + vector icons (zero tofu!)
                 Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
                 RECT fr = Win11FieldRect();
-                DrawTextC(g, L"\uE721", W11_MUT, RectF((REAL)fr.left + 12, (REAL)fr.top + 10, 20.f, 20.f), 11.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
-                DrawTextC(g, L"Type here to search", W11_MUT, RectF((REAL)fr.left + 38, (REAL)fr.top + 10, (REAL)(fr.right - fr.left - 50), 20.f), 10.f);
-
-                DrawTextC(g, L"Pinned", W11_TXT, RectF(32.f, 60.f, 120.f, 20.f), 10.5f, true);
-                DrawTextC(g, L"All apps \uE76C", W11_MUT, RectF((REAL)W - 120.f, 60.f, 92.f, 20.f), 9.f, false, StringAlignmentFar, false, L"Segoe MDL2 Assets");
-
-                int nApp = imin(18, (int)g_apps.size());
-                for (int i = 0; i < nApp; ++i) {
-                    RECT q = Win11PinRect(i);
-                    DrawTextC(g, g_apps[i].label, W11_TXT, RectF((REAL)q.left + 2, (REAL)q.top + 42, (REAL)(q.right - q.left - 4), 26.f), 8.5f, false, StringAlignmentCenter);
+                DrawTextC(g, L"\uE721", W11_MUT, RectF((REAL)fr.left + 12, (REAL)fr.top + 8, 20.f, 20.f), 11.f, false, StringAlignmentCenter);
+                if (!g_edit || GetWindowTextLengthW(g_edit) == 0) {
+                    DrawTextC(g, L"Search for apps, settings, and documents", W11_MUT, RectF((REAL)fr.left + 38, (REAL)fr.top + 8, (REAL)(fr.right - fr.left - 50), 20.f), 9.5f);
                 }
 
-                DrawTextC(g, L"Recommended", W11_TXT, RectF(32.f, 304.f, 140.f, 20.f), 10.5f, true);
+                DrawTextC(g, g_win7AllProg ? L"All apps" : L"Pinned", W11_TXT, RectF(32.f, 58.f, 160.f, 22.f), 10.5f, true);
+                RECT ar = { W - 118, 56, W - 28, 82 };
+                DrawTextC(g, g_win7AllProg ? L"\uE76B  Back" : L"All apps  \uE76C", W11_TXT,
+                          RectF((REAL)ar.left + 4, (REAL)ar.top, (REAL)(ar.right - ar.left - 8), (REAL)(ar.bottom - ar.top)), 8.5f, false, StringAlignmentCenter);
 
-                int nRec = imin(6, (int)g_jumps.size());
-                for (int i = 0; i < nRec; ++i) {
-                    RECT q = Win11RecRect(i);
-                    DrawTextC(g, g_jumps[i].label, W11_TXT, RectF((REAL)q.left + 38, (REAL)q.top + 4, (REAL)(q.right - q.left - 42), 18.f), 9.5f, true);
-                    DrawTextC(g, L"Recent item", W11_MUT, RectF((REAL)q.left + 38, (REAL)q.top + 22, (REAL)(q.right - q.left - 42), 16.f), 8.f);
+                if (g_win7AllProg) {
+                    int vis = Win11VisAllApps();
+                    for (int v = 0; v < vis; ++v) {
+                        int vr = g_idleTop + v; if (vr >= (int)g_idleRows.size()) break;
+                        const IdleRow& row = g_idleRows[vr];
+                        RECT q = Win11AllAppsRect(v);
+                        if (row.kind == IR_HEADER) {
+                            DrawTextC(g, row.label, C_ACCENT, RectF((REAL)(q.left + 10), (REAL)q.top, (REAL)(q.right - q.left - 20), (REAL)(q.bottom - q.top)), 9.5f, true);
+                        } else {
+                            DrawTextC(g, g_apps[row.appIdx].label, W11_TXT, RectF((REAL)(q.left + 44), (REAL)q.top, (REAL)(q.right - q.left - 52), (REAL)(q.bottom - q.top)), 9.5f, false);
+                        }
+                    }
+                } else {
+                    int nApp = imin(18, (int)g_apps.size());
+                    for (int i = 0; i < nApp; ++i) {
+                        RECT q = Win11PinRect(i);
+                        DrawTextC(g, g_apps[i].label, W11_TXT, RectF((REAL)q.left + 3, (REAL)q.top + 43, (REAL)(q.right - q.left - 6), 24.f), 8.2f, false, StringAlignmentCenter);
+                    }
+
+                    DrawTextC(g, L"Recommended", W11_TXT, RectF(32.f, 302.f, 160.f, 20.f), 10.5f, true);
+                    int nRec = imin(6, (int)g_jumps.size());
+                    for (int i = 0; i < nRec; ++i) {
+                        RECT q = Win11RecRect(i);
+                        DrawTextC(g, g_jumps[i].label, W11_TXT, RectF((REAL)q.left + 38, (REAL)q.top + 4, (REAL)(q.right - q.left - 44), 18.f), 9.2f, true);
+                        std::wstring sub = g_jumps[i].target.empty() ? L"Quick access" : L"Pinned place";
+                        DrawTextC(g, sub, W11_MUT, RectF((REAL)q.left + 38, (REAL)q.top + 22, (REAL)(q.right - q.left - 44), 16.f), 7.8f);
+                    }
                 }
 
                 RECT ur = Win11UserRect();
                 wchar_t un[64] = L"User"; DWORD unLen = 64; GetUserNameW(un, &unLen);
-                DrawTextC(g, un, W11_TXT, RectF((REAL)ur.left + 36, (REAL)ur.top + 4, (REAL)(ur.right - ur.left - 40), 24.f), 9.5f, true);
+                DrawTextC(g, un, W11_TXT, RectF((REAL)ur.left + 38, (REAL)ur.top + 4, (REAL)(ur.right - ur.left - 42), 24.f), 9.5f, true);
 
                 RECT pr = Win11PowerRect();
-                DrawTextC(g, L"\uE7E8", W11_TXT, RectF((REAL)pr.left, (REAL)pr.top + 2, (REAL)(pr.right - pr.left), (REAL)(pr.bottom - pr.top - 4)), 13.f, false, StringAlignmentCenter, false, L"Segoe MDL2 Assets");
+                DrawTextC(g, L"\uE7E8", W11_TXT, RectF((REAL)pr.left, (REAL)pr.top + 2, (REAL)(pr.right - pr.left), (REAL)(pr.bottom - pr.top - 4)), 13.f, false, StringAlignmentCenter);
             }
             BitBlt(dc, ps.rcPaint.left, ps.rcPaint.top, ps.rcPaint.right-ps.rcPaint.left, ps.rcPaint.bottom-ps.rcPaint.top, mem, ps.rcPaint.left, ps.rcPaint.top, SRCCOPY);
             /* BackBuf reused */
@@ -37687,33 +38073,35 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 Graphics g(mem);
                 g.SetSmoothingMode(SmoothingModeAntiAlias);
                 int W = r.right, H = r.bottom;
-                LinearGradientBrush br(Point(0, 0), Point(0, H), ToColor(RGB(0x1B, 0x37, 0x48)), ToColor(RGB(0x0A, 0x1A, 0x2A)));
+                // Authentic Windows 8 Metro teal/navy geometric ribbon backdrop
+                LinearGradientBrush br(Point(0, 0), Point(W, H), ToColor(RGB(0x0B, 0x3D, 0x5C)), ToColor(RGB(0x06, 0x1A, 0x2E)));
                 g.FillRectangle(&br, 0, 0, W, H);
-                static const int bkN = 10;
-                static const int bkX[10] = { 60, 220, 380, 540, 700, 90, 320, 500, 660, 760 };
-                static const int bkY[10] = { 60, 140,  80, 180, 100, 320, 380, 280, 360, 240 };
-                static const int bkR[10] = { 70, 100,  60,  90,  80, 110,  70, 100,  80,  60 };
-                static const int bkA[10] = { 30,  22,  20,  26,  20,  24,  22,  20,  26,  18 };
-                for (int i = 0; i < bkN; ++i) { SolidBrush bb(ToColor(RGB(0xC9, 0xE4, 0xF0), (BYTE)bkA[i])); g.FillEllipse(&bb, bkX[i] - bkR[i], bkY[i] - bkR[i], 2 * bkR[i], 2 * bkR[i]); }
-                FillRectC(g, C_CONTROL, fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top);
-                { Pen p(ToColor(C_BORDER), 1.f); g.DrawRectangle(&p, (INT)fr.left, (INT)fr.top, (INT)(fr.right - fr.left - 1), (INT)(fr.bottom - fr.top - 1)); }
-                { Pen p(ToColor(C_MUTED), 2.f); int cx = fr.left + 18, cy = (fr.top + fr.bottom) / 2 - 1;
-                  g.DrawEllipse(&p, cx - 6, cy - 6, 11, 11); g.DrawLine(&p, cx + 3, cy + 4, cx + 8, cy + 9); }
+                {
+                    PointF rib1[4] = { { (REAL)(W * 0.45f), 0.f }, { (REAL)(W * 0.78f), 0.f }, { (REAL)(W * 0.52f), (REAL)H }, { (REAL)(W * 0.18f), (REAL)H } };
+                    SolidBrush rb1(Color(22, 0x45, 0xB8, 0xE6)); g.FillPolygon(&rb1, rib1, 4);
+                    PointF rib2[4] = { { (REAL)(W * 0.72f), 0.f }, { (REAL)W, 0.f }, { (REAL)(W * 0.85f), (REAL)H }, { (REAL)(W * 0.56f), (REAL)H } };
+                    SolidBrush rb2(Color(18, 0x7A, 0xD8, 0xF5)); g.FillPolygon(&rb2, rib2, 4);
+                }
+                FillRectC(g, RGB(0x10, 0x2A, 0x3E), fr.left, fr.top, fr.right - fr.left, fr.bottom - fr.top, 235);
+                { Pen p(ToColor(RGB(0x4A, 0x90, 0xB8)), 1.f); g.DrawRectangle(&p, (INT)fr.left, (INT)fr.top, (INT)(fr.right - fr.left - 1), (INT)(fr.bottom - fr.top - 1)); }
+                { Pen p(ToColor(RGB(0xB8, 0xDC, 0xEC)), 1.8f); int cx = fr.left + 17, cy = (fr.top + fr.bottom) / 2 - 1;
+                  g.DrawEllipse(&p, (INT)(cx - 5), (INT)(cy - 5), (INT)10, (INT)10); g.DrawLine(&p, (INT)(cx + 3), (INT)(cy + 3), (INT)(cx + 7), (INT)(cy + 7)); }
                 FillRectC(g, C_ACCENT, 0, 0, W, 3);
                 // tiles
                 int ts = MetroTileSize(), n = (int)g_apps.size();
                 for (int i = 0; i < n; ++i) {
                     RECT tr = MetroTileRect(i);
                     if (tr.bottom <= MetroTilesY() - 4 || tr.top >= MenuHeight() - MenuFootH()) continue;
+                    bool hot = (6000 + i == g_hotMenu);
                     COLORREF base = MetroTileColor(i);
-                    if (6000 + i == g_hotMenu) base = Mix(base, RGB(255, 255, 255), 90);
+                    if (hot) base = Mix(base, RGB(255, 255, 255), 45);
                     SolidBrush tb(ToColor(base)); g.FillRectangle(&tb, (INT)tr.left, (INT)tr.top, (INT)(tr.right - tr.left), (INT)(tr.bottom - tr.top));
-                    { Pen p(ToColor(RGB(255, 255, 255), 35), 1.f); g.DrawRectangle(&p, (INT)tr.left, (INT)tr.top, (INT)(tr.right - tr.left - 1), (INT)(tr.bottom - tr.top - 1)); }
+                    { Pen p(ToColor(RGB(255, 255, 255), hot ? 225 : 48), hot ? 2.f : 1.f); g.DrawRectangle(&p, (INT)tr.left, (INT)tr.top, (INT)(tr.right - tr.left - 1), (INT)(tr.bottom - tr.top - 1)); }
                 }
                 // footer (power buttons)
-                FillRectC(g, C_BG, 0, H - MenuFootH(), W, MenuFootH());
-                // 4.20.0: no accent block here - it used to be painted on top of the first power button
-                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, C_HOVER, fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }   // 4.18.0 footer icons
+                FillRectC(g, RGB(0x07, 0x16, 0x24), 0, H - MenuFootH(), W, MenuFootH());
+                FillRectC(g, RGB(0x28, 0x58, 0x7A), 0, H - MenuFootH(), W, 1);
+                for (int i = 0; i < 3; ++i) { RECT fi = FootIconRect(i); if (7000 + i == g_hotMenu) FillRectC(g, RGB(0x18, 0x48, 0x6A), fi.left, fi.top, fi.right - fi.left, fi.bottom - fi.top); }
             }
             // pass 2: tile icons (GDI)
             {
@@ -37724,29 +38112,31 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                     if (!g_apps[i].icon && !g_apps[i].path.empty()) g_apps[i].icon = IconForPath(g_apps[i].path, true);
                     if (!g_apps[i].icon) g_apps[i].icon = KindIcon(RK_APP);
                     if (g_apps[i].icon) {
-                        int ic = imin(MetroTileSize() - 40, 80);
+                        int ic = imin(MetroTileSize() - 40, 64);
                         DrawIconEx(mem, tr.left + (tr.right - tr.left - ic) / 2, tr.top + (tr.bottom - tr.top - ic) / 2 - 8, g_apps[i].icon, ic, ic, 0, nullptr, DI_NORMAL);
                     }
                 }
             }
             if (!g_launch) {                                 // 4.18.0: footer glyphs (light on the dark Metro strip)
-                RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? RGB(255, 255, 255) : RGB(0xC9, 0xE4, 0xF0), C_BG);
+                RECT gg = FootIconRect(0); DrawGearGlyph(mem, gg, 7000 == g_hotMenu ? RGB(255, 255, 255) : RGB(0xC9, 0xE4, 0xF0), RGB(0x07, 0x16, 0x24));
                 RECT gt = FootIconRect(1); DrawScreenGlyph(mem, gt, RGB(0xC9, 0xE4, 0xF0), 1);
                 RECT gl = FootIconRect(2); DrawGridGlyph(mem, gl, 7002 == g_hotMenu ? RGB(255, 255, 255) : RGB(0xC9, 0xE4, 0xF0));
             }
             {   // pass 3: tile labels + header / footer text
                 Graphics g(mem); g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-                // "Start" header on the left, user name on the right
-                DrawTextC(g, L"Start", RGB(255, 255, 255), RectF(18.f, 6.f, 200.f, (REAL)MenuHdrH()), 32.f, true);
+                // Crisp Windows 8 "Start" header on the left, user name + live clock on the right
+                DrawTextC(g, L"Start", RGB(255, 255, 255), RectF(18.f, 6.f, 200.f, (REAL)MenuHdrH()), 28.f, false);
                 wchar_t user[128] = L""; DWORD un = 128; GetUserNameW(user, &un);
-                DrawTextC(g, user, RGB(220, 230, 240), RectF((REAL)(r.right - 200), 14.f, 188.f, 22.f), 11.f, true, StringAlignmentFar);
-                DrawTextC(g, std::wstring(L"v") + MS_VER_WSTR, RGB(150, 170, 180), RectF((REAL)(r.right - 200), 36.f, 188.f, 18.f), 8.f, false, StringAlignmentFar);
+                SYSTEMTIME mst; GetLocalTime(&mst);
+                wchar_t mtm[32] = {}; GetTimeFormatEx(LOCALE_NAME_USER_DEFAULT, TIME_NOSECONDS, &mst, nullptr, mtm, 32);
+                DrawTextC(g, user, RGB(238, 246, 252), RectF((REAL)(r.right - 220), 10.f, 204.f, 22.f), 11.f, true, StringAlignmentFar);
+                DrawTextC(g, std::wstring(mtm) + L"  \u00B7  CPU " + std::to_wstring(g_cpuPct) + L"%", RGB(165, 210, 232), RectF((REAL)(r.right - 220), 32.f, 204.f, 18.f), 8.5f, false, StringAlignmentFar);
                 int ts = MetroTileSize(), n = (int)g_apps.size();
                 for (int i = 0; i < n; ++i) {
                     RECT tr = MetroTileRect(i);
                     if (tr.bottom <= MetroTilesY() - 4 || tr.top >= MenuHeight() - MenuFootH()) continue;
-                    RectF lr((REAL)tr.left + 6, (REAL)(tr.bottom - 22), (REAL)(tr.right - tr.left) - 12, 20.f);
-                    DrawTextC(g, g_apps[i].label, RGB(255, 255, 255), lr, 9.f, true, StringAlignmentNear, true);
+                    RectF lr((REAL)tr.left + 8, (REAL)(tr.bottom - 24), (REAL)(tr.right - tr.left) - 16, 20.f);
+                    DrawTextC(g, g_apps[i].label, RGB(255, 255, 255), lr, 8.8f, false, StringAlignmentNear, false);
                 }
                 int total = MetroRowsTotal(), visRows = MetroVisRows();
                 if (total > visRows) {
@@ -37922,6 +38312,9 @@ static LRESULT CALLBACK MenuProcInner(HWND h, UINT m, WPARAM w, LPARAM l) {
                 int maxTop = imax(0, (int)g_jumps.size() - XpVisJumps());
                 SmoothScrollBy(g_jumpTop, -d, maxTop, h);          // 4.55.0
             }
+        } else if (g_win11 && !g_launch && g_win7AllProg) { // 4.86.0: scroll Windows 11 All apps A-Z list
+            int maxTop = imax(0, (int)g_idleRows.size() - Win11VisAllApps());
+            SmoothScrollBy(g_idleTop, -d * 3, maxTop, h);
         } else if (g_vista && !g_launch) {           // 4.42.0: the program list (the Recent strip until the expander is pressed)
             int rows = g_win7AllProg ? (int)g_idleRows.size() : XpRecentCount();
             int maxTop = imax(0, rows - VistaVisIdle());
@@ -43796,6 +44189,53 @@ static int RunSelfTest() {
                 L"4.85.0 Advanced Paste transforms, Quick Accent lookup, and Image Resizer spec parser work", L"");
     }
 
+    STAdd(L"4.86.0 Zero-Tofu Vector Glyphs, XP/7/8/11 Desktop Polish & Muelle Liquid-Glass Dock");
+    {
+        // 1. Zero-tofu icon splitter & vector glyph coverage (fixes "All apps \uE76C", "\uE7C5  Live", emojis & MDL2)
+        UiGlyphSplit s1 = UiSplitIconText(L"All apps  \uE76C");
+        UiGlyphSplit s2 = UiSplitIconText(L"\uE7C5  Live");
+        UiGlyphSplit s3 = UiSplitIconText(L"\U0001F319 Dark");
+        UiGlyphSplit s4 = UiSplitIconText(L"\uE7E8");
+        bool glyphOk = (!s1.pureIcon && s1.trailIcon == 0xE76C && s1.cleanText == L"All apps") &&
+                       (!s2.pureIcon && s2.leadIcon == 0xE7C5 && s2.cleanText == L"Live") &&
+                       (!s3.pureIcon && s3.leadIcon == 0x1F319 && s3.cleanText == L"Dark") &&
+                       (s4.pureIcon && s4.leadIcon == 0xE7E8) &&
+                       IsVectorIconCodepoint(0xE850) && IsVectorIconCodepoint(0xE9C4) && IsVectorIconCodepoint(0x229E);
+        STCheck(glyphOk, L"4.86.0 UiSplitIconText & DrawVectorGlyph intercept MDL2, symbols & emoji without tofu squares", L"");
+
+        // 2. Windows 11 Start Menu All apps toggle & hit-testing
+        bool o11 = g_win11, o7a = g_win7AllProg, ol = g_launch;
+        std::wstring oq = g_query;
+        g_win11 = true; g_win7 = g_xp = g_vista = g_metro = g_win10 = false;
+        g_launch = false; g_query.clear(); g_win7AllProg = false;
+        int hitBtn = MenuHit(WIN11_W - 60, 68);
+        g_win7AllProg = true;
+        int hitBack = MenuHit(WIN11_W - 60, 68);
+        bool allAppsOk = (hitBtn == 8100 && hitBack == 8100 && Win11VisAllApps() >= 8);
+        g_win11 = o11; g_win7AllProg = o7a; g_launch = ol; g_query = oq;
+        STCheck(allAppsOk, L"4.86.0 Windows 11 Start Menu All apps / Back toggle and A-Z list geometry work", L"");
+
+        // 3. Era Themes: Win8 Metro, Muelle Dark, Muelle Light + preserved Tesla Deck IDs
+        bool themeOk = (ThemeCount() == 16) &&
+                       (ThemeIdByKey(L"tesla-deck") == 11) && (ThemeIdByKey(L"tesla-light") == 12) &&
+                       (ThemeIdByKey(L"win8") == 13) && (ThemeIdByKey(L"muelle-dark") == 14) && (ThemeIdByKey(L"muelle-light") == 15);
+        STCheck(themeOk, L"4.86.0 Era themes include Windows 8 Metro, Muelle Dark & Muelle Light (16 total, IDs preserved)", L"");
+
+        // 4. Muelle magnification curve, AI providers, 6 mascots & 50 collectible travel postcards
+        float m0 = MuelleMagFactor(0.f), mMid = MuelleMagFactor(60.f), mFar = MuelleMagFactor(300.f);
+        bool magOk = (m0 > 1.50f && mMid > 1.25f && mMid < m0 && mFar == 1.f);
+        ULONGLONG savedBits = g_muellePostBits;
+        int savedCur = g_muellePostCur;
+        g_muellePostBits = 1ULL;
+        int cnt0 = MuellePostcardsCount();
+        g_muellePostBits = (1ULL << 50) - 1ULL;
+        int cntAll = MuellePostcardsCount();
+        g_muellePostBits = savedBits; g_muellePostCur = savedCur;
+        bool muelleOk = magOk && cnt0 == 1 && cntAll == 50 &&
+                        wcslen(g_muellePostcards[49].city) > 0 && wcslen(g_muelleMascotNames[5]) > 0;
+        STCheck(muelleOk, L"4.86.0 Muelle Gaussian magnification, 6 pixel-art mascots & 50 travel postcards verified", L"");
+    }
+
     STAdd(L"4.74.0 Instant Logon & ShellDesktopSwitchEvent Readiness");
     {
         const wchar_t* testEvName = L"Local\\StarDesktop_SelfTest_ShellSwitch_474";
@@ -43949,6 +44389,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     g_teslaDesk = RegGetDword(L"TeslaDeck", 0) != 0;   // 4.84.0: Tesla Open Deck dashboard on desktop
     if (g_teslaDesk) g_metroDesk = false;
     PtLoadSettings();                                  // 4.85.0: Grab & Move + PowerToys Suite settings
+    MuelleLoadSettings();                              // 4.86.0: Muelle Liquid-Glass Dock & Companion settings
     g_menuAero = RegGetDword(L"MenuAero", 0) != 0;
     g_aeroTint = (int)RegGetDword(L"AeroTint", 0); if (g_aeroTint < 0 || g_aeroTint >= 5) g_aeroTint = 0;
     g_barSkin = (int)RegGetDword(L"BarSkin", 0); if (g_barSkin < 0 || g_barSkin > SkinCount()) g_barSkin = 0;   // 4.39.0
@@ -44170,6 +44611,7 @@ int WINAPI wWinMain(HINSTANCE hi, HINSTANCE, PWSTR, int) {
     while (GetMessageW(&msg, nullptr, 0, 0)) { SoReset(); TranslateMessage(&msg); DispatchMessageW(&msg); }
 
     NoteShutDown();                                        // 4.20.0: the text of every open note goes to the registry
+    MuelleShutdown();                                      // 4.86.0: clean up Muelle dock/popovers before GdiplusShutdown
     PtShutdown();                                          // 4.85.0: clean up PowerToys overlays before GdiplusShutdown
     VdSlideStop();                                         // 4.72.0: clean up Space slide overlay if active
     DimWinStop(true);                                       // 4.75.0: no window stays dimmed after exit/restart

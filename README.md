@@ -12,7 +12,7 @@
 ![StarDesktop UltraSearch & UltraFind](screenshots/stardesktop-4.77.0.png)
 
 <p align="center">
-  <a href="https://github.com/testednation/StarDesktop/releases/tag/v4.85.0"><img src="https://img.shields.io/badge/release-v4.85.0-blue?style=flat-square" alt="Release v4.85.0"></a>
+  <a href="https://github.com/testednation/StarDesktop/releases/tag/v4.86.0"><img src="https://img.shields.io/badge/release-v4.86.0-blue?style=flat-square" alt="Release v4.86.0"></a>
   <img src="https://img.shields.io/badge/platform-Windows%20XP%20SP3%20%E2%80%93%2011%20(x64%20%26%20x86)-0078D6?style=flat-square" alt="Windows XP SP3 to 11">
   <img src="https://img.shields.io/badge/stack-C%2B%2B%20%7C%20Win32%20%7C%20GDI%2B-informational?style=flat-square" alt="C++ Win32 GDI+">
   <img src="https://img.shields.io/badge/dependencies-Zero%20external%20DLLs-brightgreen?style=flat-square" alt="Zero DLLs">
@@ -46,9 +46,9 @@
 
 ---
 
-## Download (`v4.85.0`)
+## Download (`v4.86.0`)
 
-Grab the latest zero-dependency release binaries (`StarDesktop.exe` x64, `StarDesktop32.exe` x86, `StarDesktopXP.exe` XP SP3, portable ZIPs, and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/testednation/StarDesktop/releases/tag/v4.85.0) or [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases):
+Grab the latest zero-dependency release binaries (`StarDesktop.exe` x64, `StarDesktop32.exe` x86, `StarDesktopXP.exe` XP SP3, portable ZIPs, and `SHA256SUMS.txt`) from [GitHub Releases](https://github.com/testednation/StarDesktop/releases/tag/v4.86.0) or [GitLab Releases](https://gitlab.com/ibay770/stardesktop/-/releases):
 
 > **Try safely first:** Run `StarDesktop.exe` as a normal app before setting it as your default Windows shell. Press **`Ctrl+Alt+Shift+R`** at any time to immediately restore Windows Explorer and exit StarDesktop, or **`Ctrl+Alt+R`** to restart StarDesktop.
 
@@ -56,6 +56,10 @@ Grab the latest zero-dependency release binaries (`StarDesktop.exe` x64, `StarDe
 
 ## Highlights
 
+- **Zero-Tofu Vector Glyphs, Authentic XP/7/8/11 Desktop Polish & Muelle Liquid-Glass Dock (`4.86.0`):**
+  - **Zero missing-glyph squares (`feat_v486_ui_polish.h`):** Pure GDI+ vector glyph renderer replaces every `Segoe MDL2 Assets` icon, geometric symbol, and emoji across Start Menus, Taskbars, Quick Settings, Calendar, Settings, Dock, and Tutorial — eliminating tofu boxes on Windows XP, 7, 8, 10, 11, and Wine (including fixing `"All apps"` and `"Live"` strings).
+  - **Authentic Windows XP, 7, 8 & 11 polish:** Fixed the Windows 11 Start Menu giant-oval bug and implemented centered floating rounded Mica Fluent cards + working scrollable **All apps ▸ / ◂ Back** view; upgraded **Windows XP Luna (Blue/Olive/Silver)** with glossy rounded-top header, orange divider, pure white left column, green circular **All Programs ▸**, amber/red Log Off & Turn Off buttons, rounded green **"start"** taskbar pill, and recessed cyan tray well; upgraded **Windows 7 Aero Glass** with dark crystal glass reflections, pure white rounded inner programs pane, sky-blue hover pills, and glowing sapphire Aero Start orb; added **Windows 8 - Metro** era theme + wide Live Clock/Date & System tiles.
+  - **Muelle Liquid-Glass Dock (`feat_v486_muelle.h`, `:muelle` / `muelle-dark` / `muelle-light`):** Translucent Liquid-Glass floating dock (bottom/left/right edge) with smooth Gaussian hover magnification, click-active-to-minimize, Downloads Stack, Recycle Bin drag-and-drop recycling, all **8 Live Dock Cards** (AI Usage monitor for Claude Code / Codex / Gemini CLI / Antigravity / OpenCode, System Monitor, System Status, File Shelf, Clock, Weather, Media equalizer, Your Phrases), **6 reactive pixel-art Dock Mascot Companions** (Crab, Cat, Fox, Capybara, Santa, Mochi), and **50 Collectible Travel Postcards**.
 - **Typing-Safe Keyboard Hook + Grab & Move + PowerToys Suite (`4.85.0`):**
   - **Fixed keys activating flyouts & StarDesktop when typing:** Self-healing physical modifier tracking (`WinKeyTapState::SyncPhysical` + `HkModifierState` on every keypress, 100 ms tick, and `WM_WTSSESSION_CHANGE` lock/unlock) eliminates stuck `Win`/`Ctrl`/`Alt`/switcher/key-capture states; strict Left-Alt-only exclusion prevents AltGr international typing from firing `Ctrl+Alt+*` or `Alt+Space`; non-blocking `GetGUIThreadInfo` typing guards stop `Ctrl+Left/Right`, `Ctrl+Shift+T/R`, `F1/F2`, and Double-Esc from hijacking text boxes, icon renames, browsers, and editors.
   - **Grab & Move + Grab & Resize (`Left Alt + Left-Drag` / `Right-Drag` anywhere, `:grabmove`):** Move any window from anywhere inside its body (auto-unmaximizes cleanly, snaps into FancyZones with `Shift`), or Right-Drag to resize from the nearest 3×3 edge/corner quadrant.
