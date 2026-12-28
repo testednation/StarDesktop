@@ -1,5 +1,12 @@
 # StarDesktop changelog
 
+## 4.86.1
+- **Visual Polish & Cross-Locale Fixes:**
+  - **Windows 11 Start Menu Footer Avatar:** Anchored the user avatar circle cleanly to the left of the account name so it never overlaps username text.
+  - **Muelle Liquid-Glass Dock Hover Magnification & Phrases Card:** Precomputed per-slot magnified icon widths so hovered dock icons expand smoothly without overlapping adjacent icons; widened the **Your Phrases** Live Dock Card with clean text fit (`"Build something great"`).
+  - **Quick Accent Cross-Locale Fix (`feat_v485_powertoys.h`):** Switched `PtAccentCandidates` uppercase conversion from C-runtime `towupper` to Win32 `CharUpperBuffW` so uppercase accented letters work reliably across all system locales.
+  - **Wine 9.0 Showcase Screenshots:** Added self-test showcase capture (`ST_V486_SHOT_DIR`) and verified `1280×720` screenshots for Windows 11 Mica, Windows XP Luna, Windows 7 Aero Glass, Windows 8 Metro, and Muelle Liquid-Glass Dock.
+
 ## 4.86.0
 - **Zero-Tofu Vector Glyph Engine (`feat_v486_ui_polish.h` + `DrawTextC`):**
   - Eliminates all missing-glyph squares (`□` tofu boxes) across Start Menus, Taskbars, Quick Settings, Calendar, Settings, Notifications, Toasts, Dock, and Tutorial on Windows XP, 7, 8, 10, 11, and Wine.
